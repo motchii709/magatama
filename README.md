@@ -28,3 +28,28 @@ python tools/convert_mgtm.py --model-dir E:\LLM\models\qwen3.5-9b --output E:\LL
 # 4. Verify 3-stage SHA-256 integrity
 .\rust\target\release\magatama.exe verify E:\LLM\models\qwen3.5-9b-magatama-v1.mgtm
 ```
+
+
+## Measured End-to-End Hardware Verification (`mot1-main`, GTX 1650 4 GB VRAM) `[実測]`
+
+### 1. Real `Qwen/Qwen3.5-9B` -> `.mgtm` v1 Binary
+- **Output size**: `3,872,976,768 bytes` (`3.607 GiB`), **442 tensors** (`333` `model.visual.*` hard-excluded, `15` `mtp.*` included).
+- **Memory placement**: `DEVICE_VRAM = 2,662.85 MiB` (`2.600 GiB`), `HOST_PINNED (embed_tokens Q8_0) = 1,030.62 MiB` (`1.006 GiB`).
+- **Zero-dependency Rust CLI 3-stage SHA-256 verification**: `PASS [FULL-SHA256]` (peak RAM `7.9 MiB`).
+
+### 2. Rust FFI -> `magatama_cuda.dll` (`64K` & `256K` Context)
+| Mode | Quant | Batch `M` | GEMM Latency | Bandwidth / Compute | `width_diff` | KV4 Residency | PCIe DMA Prefetch |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- | :--- |
+| `64K` (`65,536`) | `Q2_DP4A` | 16 | `0.6520 ms` | `2.470 TOPS` | `0.0e0` | `576.0 MiB` (`100%-VRAM`) | `0.00 ms` |
+| `256K` (`262,144`) | `Q2_DP4A` | 16 | `0.6611 ms` | `2.436 TOPS` | `0.0e0` | `576 MiB` VRAM + `1,728 MiB` Host | `13.27 GB/s` (`17.07 ms/layer`) |
+| `256K` (`262,144`) | `Q3_DP4A` | 16 | `0.7827 ms` | `2.058 TOPS` | `0.0e0` | `576 MiB` VRAM + `1,728 MiB` Host | `13.35 GB/s` (`16.97 ms/layer`) |
+| `256K` (`262,144`) | `Q4_DP4A` | 16 | `0.6574 ms` | `2.450 TOPS` | `0.0e0` | `576 MiB` VRAM + `1,728 MiB` Host | `13.32 GB/s` (`17.01 ms/layer`) |
+| `256K` (`262,144`) | `Q4_DP4A` | 1 | `0.1617 ms` | **`160.5 GB/s`** | `0.0e0` | `576 MiB` VRAM + `1,728 MiB` Host | `13.32 GB/s` (`17.01 ms/layer`) |
+
+### 3. Gate 4 Real-Model Fidelity (`BF16` vs `.mgtm` v1, 74 tensors streamed on GTX 1650)
+- **`lm_head.weight` (`Q4_DP4A`)**: **KL Divergence = `0.006111`**, **Top-1 = `90.62%`**, **Top-5 = `81.25%`**.
+- **`Q8_0` (`embed_tokens`)**: Mean Cosine = `0.999986`, SNR = `45.40 dB`.
+- **`Q4_DP4A`**: Mean Output Cosine = `0.989001`, SNR = `17.88 dB`.
+- **`Q3_DP4A`**: Mean Output Cosine = `0.975531`, SNR = `13.09 dB`.
+- **`Q2_DP4A`**: Mean Output Cosine = `0.936243`, SNR = `9.03 dB`.
+- **`FP16` / `FP32` (norms & SSM params)**: Mean Cosine = `1.000000` (exact).
