@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Low-RAM Disk-Streaming Qwen3.5-9B -> `.mgtm` (v1) Converter (Peak RAM < 1.2 GB)."""
+"""Low-RAM Disk-Streaming Qwen3.5-9B -> `.mgtm` (v1) Converter (Peak RAM < 1.5 GB)."""
 from __future__ import annotations
-import argparse, gc, hashlib, json, re, shutil, time
+import argparse, gc, hashlib, json, re, shutil, struct, time
 from pathlib import Path
 from typing import Dict, List, Tuple
 import numpy as np
@@ -63,16 +63,14 @@ def encode_chunked(t_pt: torch.Tensor, dtype: MgtmDtype, chunk_rows: int = 4096)
 
 def convert_model(model_dir: Path, out_path: Path, body_dtype: MgtmDtype, embed_dtype: MgtmDtype) -> None:
     t0 = time.time()
-    weight_map: Dict[str, str] = json.loads((model_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"]
+    wmap: Dict[str, str] = json.loads((model_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"]
     hf_cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
-    shard_to_names: Dict[str, List[str]] = {}
-    visual_skipped = 0
-    for name, shard in weight_map.items():
+    shard_to_names, visual_skipped = {}, 0
+    for name, shard in wmap.items():
         if name.startswith("model.visual.") or ".visual." in name:
             visual_skipped += 1; continue
         shard_to_names.setdefault(shard, []).append(name)
     total_tensors = sum(len(v) for v in shard_to_names.values())
-    print(f"[convert] {total_tensors} text/MTP tensors across {len(shard_to_names)} shards (excluded {visual_skipped} visual)", flush=True)
     stage_dir = out_path.parent / (out_path.stem + ".mgtm_stage")
     if stage_dir.exists(): shutil.rmtree(stage_dir)
     stage_dir.mkdir(parents=True, exist_ok=True)
@@ -81,7 +79,6 @@ def convert_model(model_dir: Path, out_path: Path, body_dtype: MgtmDtype, embed_
     vram_cur = host_cur = done = 0
     with open(vram_tmp, "wb") as fv, open(host_tmp, "wb") as fh:
         for shard_name in sorted(shard_to_names):
-            print(f"[convert] Shard {shard_name} ({len(shard_to_names[shard_name])} tensors)...", flush=True)
             with safe_open(str(model_dir / shard_name), framework="pt", device="cpu") as sf:
                 for name in sorted(shard_to_names[shard_name]):
                     dtype, loc, role, lidx = classify_tensor(name, body_dtype, embed_dtype)
@@ -89,62 +86,59 @@ def convert_model(model_dir: Path, out_path: Path, body_dtype: MgtmDtype, embed_
                     shape = tuple(int(x) for x in t_pt.shape)
                     payload = encode_chunked(t_pt, dtype, chunk_rows=4096)
                     del t_pt
-                    t_sha = hashlib.sha256(payload).digest()
-                    nbytes = len(payload)
-                    pad = align_up(nbytes, MGTM_ALIGN_BYTES) - nbytes
-                    rec = {"name": name, "dtype": dtype, "location": loc, "role": role, "layer_idx": lidx, "shape": shape, "nbytes": nbytes, "sha256": t_sha}
+                    nb = len(payload)
+                    padded = align_up(nb, MGTM_ALIGN_BYTES)
+                    pad = padded - nb
+                    rec = {"name": name, "dtype": dtype, "location": loc, "role": role, "layer_idx": lidx, "shape": shape, "nbytes": nb, "padded": padded, "sha256": hashlib.sha256(payload).digest()}
                     if loc == MgtmLocation.DEVICE_VRAM:
                         rec["rel_offset"] = vram_cur; fv.write(payload)
                         if pad: fv.write(b"\x00" * pad)
-                        vram_cur += nbytes + pad; vram_recs.append(rec)
+                        vram_cur += padded; vram_recs.append(rec)
                     else:
                         rec["rel_offset"] = host_cur; fh.write(payload)
                         if pad: fh.write(b"\x00" * pad)
-                        host_cur += nbytes + pad; host_recs.append(rec)
+                        host_cur += padded; host_recs.append(rec)
                     del payload; done += 1
-                    if done % 25 == 0 or done == total_tensors or nbytes > 50_000_000:
-                        print(f"  [{done:3d}/{total_tensors}] {name:50s} {dtype.name:7s} {nbytes/1048576:6.1f} MiB | VRAM={vram_cur/1048576:6.1f} Host={host_cur/1048576:6.1f} ({time.time()-t0:.1f}s)", flush=True)
+                    if done % 25 == 0 or done == total_tensors or nb > 50_000_000:
+                        print(f"  [{done:3d}/{total_tensors}] {name:50s} {dtype.name:7s} {nb/1048576:6.1f} MiB | VRAM={vram_cur/1048576:6.1f} Host={host_cur/1048576:6.1f} ({time.time()-t0:.1f}s)", flush=True)
             gc.collect()
     all_recs = vram_recs + host_recs
     meta = {"format": "magatama-mgtm-v1", "model_id": "Qwen/Qwen3.5-9B", "architecture": "qwen3_5_hybrid", "visual_excluded_count": visual_skipped, "text_config": hf_cfg.get("text_config", hf_cfg), "body_dtype": body_dtype.name, "embed_dtype": embed_dtype.name, "max_ctx_supported": 262144, "vram_bytes": vram_cur, "host_bytes": host_cur}
     meta_bytes = json.dumps(meta, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    meta_sha = hashlib.sha256(meta_bytes).digest()
     name_blobs = [r["name"].encode("utf-8") for r in all_recs]
     strtab = b"".join(b + b"\x00" for b in name_blobs)
     meta_off = MGTM_HEADER_SIZE
-    desc_off = align_up(meta_off + len(meta_bytes), MGTM_ALIGN_BYTES)
-    desc_size = len(all_recs) * MGTM_TENSOR_DESC_SIZE
-    str_off = align_up(desc_off + desc_size, MGTM_ALIGN_BYTES)
+    dir_off = align_up(meta_off + len(meta_bytes), MGTM_ALIGN_BYTES)
+    dir_size = len(all_recs) * MGTM_TENSOR_DESC_SIZE
+    str_off = align_up(dir_off + dir_size, MGTM_ALIGN_BYTES)
     vram_off = align_up(str_off + len(strtab), MGTM_ALIGN_BYTES)
     host_off = align_up(vram_off + vram_cur, MGTM_ALIGN_BYTES)
     file_size = host_off + host_cur
-    descs, name_cur = bytearray(), 0
+    dir_bytes, name_cur = bytearray(), 0
     for r, nb in zip(all_recs, name_blobs):
         abs_off = (vram_off if r["location"] == MgtmLocation.DEVICE_VRAM else host_off) + r["rel_offset"]
-        s4 = list(r["shape"]) + [1] * (4 - len(r["shape"]))
-        descs += TENSOR_DESC_STRUCT.pack(name_cur, len(nb), int(r["dtype"]), int(r["location"]), int(r["role"]), len(r["shape"]), int(r["layer_idx"]), int(MgtmTensorFlags.NONE), s4[0], s4[1], s4[2], s4[3], abs_off, r["nbytes"], dtype_group_size(r["dtype"]), 0, r["sha256"], b"\x00"*16)
+        s4 = list(r["shape"]) + [0] * (4 - len(r["shape"]))
+        dir_bytes.extend(TENSOR_DESC_STRUCT.pack(name_cur, len(nb), int(r["dtype"]), len(r["shape"]), int(r["location"]), int(r["role"]), dtype_group_size(r["dtype"]), int(MgtmTensorFlags.NONE), int(r["layer_idx"]), s4[0], s4[1], s4[2], s4[3], abs_off, r["nbytes"], r["padded"], r["sha256"], b"\x00"*16))
         name_cur += len(nb) + 1
-    flags = MgtmHeaderFlags.HAS_MTP_HEAD | MgtmHeaderFlags.VISUAL_EXCLUDED | MgtmHeaderFlags.EMBED_HOST_PINNED
+    flags = MgtmHeaderFlags.HAS_MTP | MgtmHeaderFlags.HAS_HOST_EMBED | MgtmHeaderFlags.VISION_EXCLUDED | MgtmHeaderFlags.HAS_TENSOR_SHA256
+    hdr_prefix = struct.pack("<8sIIIIQQQQQQQQQQQ", MGTM_MAGIC, MGTM_FORMAT_VERSION, MGTM_HEADER_SIZE, int(flags), len(all_recs), file_size, meta_off, len(meta_bytes), dir_off, dir_size, str_off, len(strtab), vram_off, vram_cur, host_off, host_cur)
+    h_meta = hashlib.sha256()
+    h_meta.update(hdr_prefix); h_meta.update(meta_bytes); h_meta.update(dir_bytes); h_meta.update(strtab)
+    header_meta_sha256 = h_meta.digest()
     def pack_hdr(fsha: bytes) -> bytes:
-        return HEADER_STRUCT.pack(MGTM_MAGIC, MGTM_FORMAT_VERSION, MGTM_HEADER_SIZE, int(flags), MGTM_ALIGN_BYTES, 0, file_size, len(all_recs), meta_off, len(meta_bytes), desc_off, desc_size, str_off, len(strtab), vram_off, vram_cur, host_off, host_cur, meta_sha, fsha, b"\x00"*72)
-    print(f"[convert] Assembling {out_path} ({file_size/1048576:.1f} MiB)...", flush=True)
+        return HEADER_STRUCT.pack(MGTM_MAGIC, MGTM_FORMAT_VERSION, MGTM_HEADER_SIZE, int(flags), len(all_recs), file_size, meta_off, len(meta_bytes), dir_off, dir_size, str_off, len(strtab), vram_off, vram_cur, host_off, host_cur, header_meta_sha256, fsha, b"\x00"*80)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    h = hashlib.sha256()
-    def wh(f, b: bytes): f.write(b); h.update(b)
-    def pad_to(f, c: int, t: int) -> int:
-        if t > c: wh(f, b"\x00"*(t-c))
-        return t
+    h_file = hashlib.sha256()
+    def wh(f, b: bytes): f.write(b); h_file.update(b)
     with open(out_path, "wb") as fout:
-        wh(fout, pack_hdr(b"\x00"*32)); cur = MGTM_HEADER_SIZE
-        wh(fout, meta_bytes); cur += len(meta_bytes)
-        cur = pad_to(fout, cur, desc_off); wh(fout, bytes(descs)); cur += len(descs)
-        cur = pad_to(fout, cur, str_off); wh(fout, strtab); cur += len(strtab)
-        cur = pad_to(fout, cur, vram_off)
-        for tmp, tgt in ((vram_tmp, host_off), (host_tmp, file_size)):
+        wh(fout, pack_hdr(b"\x00"*32)); wh(fout, meta_bytes)
+        wh(fout, b"\x00"*(dir_off-(meta_off+len(meta_bytes)))); wh(fout, bytes(dir_bytes))
+        wh(fout, b"\x00"*(str_off-(dir_off+dir_size))); wh(fout, strtab)
+        wh(fout, b"\x00"*(vram_off-(str_off+len(strtab))))
+        for tmp in (vram_tmp, host_tmp):
             with open(tmp, "rb") as fin:
-                while buf := fin.read(16*1024*1024): wh(fout, buf); cur += len(buf)
-            cur = pad_to(fout, cur, tgt)
-    fsha = h.digest()
+                while buf := fin.read(16*1024*1024): wh(fout, buf)
+    fsha = h_file.digest()
     with open(out_path, "r+b") as fout: fout.seek(0); fout.write(pack_hdr(fsha))
     shutil.rmtree(stage_dir, ignore_errors=True)
     print(f"[DONE] {out_path} | tensors={len(all_recs)} | VRAM={vram_cur/1048576:.2f} MiB | Host={host_cur/1048576:.2f} MiB | Total={file_size/1048576:.2f} MiB | sha256={fsha.hex()} | elapsed={time.time()-t0:.1f}s", flush=True)
