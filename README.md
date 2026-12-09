@@ -1,8 +1,30 @@
-# Magatama
+# Magatama (勾玉) — Low-VRAM & Non-Tensor-Core LLM Inference Engine
 
-**GTX 1650 (`sm_75` / 4 GB VRAM / Tensor Core 非搭載) 特化の、完全オープン・説明可能・検証可能な爆速ローカル LLM 推論エンジン**
+**Magatama (勾玉)** is an open-source, 100% explainable, verifiable local LLM inference engine targeting **low-VRAM and non-Tensor-Core GPUs where even RustingStrata is heavy** (`sm_61+` `__dp4a`: GTX 1050 Ti / GTX 1060 3GB / GTX 1650 / 1660 / RTX 2050 / RTX 3050 Laptop 4GB, plus future Vulkan/WGPU compute backends behind the C99 ABI).
 
-- ターゲットモデル: `Qwen/Qwen3.5-9B`（Apache-2.0, 32層ハイブリッド Gated DeltaNet + Gated Full Attention + 同梱 1層 MTP ヘッド）
-- 設計思想: YASAKANI に触発された垂直統合（独自 `__dp4a` ネイティブ量子化フォーマット × 専用 CUDA カーネル × CUDA Graph × 広幅一括検証）
-- 量子化アルゴリズム: **GSQ-RCO**（Gumbel-Softmax Quantization + Riemannian Constrained Optimization）による厳密バイト予算割り当て
-- ライセンス: Apache License 2.0（開発段階は Private Repo、準備完了後に公開）
+## Target Model & Architecture (`Qwen/Qwen3.5-9B`)
+- **Hybrid 32-layer architecture**: 24 Gated DeltaNet layers (`O(1)` constant state = `49.5 MiB` regardless of context length) + 8 Gated Full Attention layers + 1-layer built-in `mtp.*` speculative head (`model.visual.*` hard-excluded).
+- **User-Selectable Context (`512..=262,144` / 256K)**: Users can configure any context length via `--ctx` (`4k`, `64k`, `256k`, etc.). Benchmarks default to **256K** (`64K+` recommended):
+  - `64K` KV4 (8 Full-Attention layers, 9.0 KiB/tok) = **`576 MiB`** (100% VRAM-resident on 4 GB GPUs).
+  - `256K` KV4 = **`2,304 MiB` (2.25 GiB)** via VRAM hot ring + `HOST_PINNED` cold pages prefetched asynchronously during the 3 intervening DeltaNet layers (or 100% VRAM-resident on 8 GB+ GPUs).
+- **Custom `__dp4a` Quantization + GSQ-RCO**: `Q2_DP4A` (2.25 bpw, G=64), `Q3_DP4A` (3.125 bpw, G=128), `Q4_DP4A` (4.125 bpw, G=128), `embed_tokens` in `HOST_PINNED` `Q8_0`/`FP16`.
+
+## Measured GTX 1650 (`sm_75`, CUDA 13.5) Kernel Results `[実測]`
+- **ptxas 0-byte spill CI gate**: **45/45** GEMM kernel instances + **6/6** DeltaNet kernel instances (`sm_75/sm_86/sm_89`) verified **0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads**.
+- **Bit-exact width invariance (`wide_check`)**: `width_diff = 0.0e+00` across all 15 `(Q2/Q3/Q4_DP4A × M=1,2,4,8,16)` configurations.
+- **Peak CUDA Graph throughput (`N=12288, K=4096`)**: `Q2_DP4A` `M=16`: **3.249 TOPS** (`0.0310 ms/tok`), `Q4_DP4A` `M=1`: **165.7 GB/s** (`0.1566 ms`).
+
+## Quick Start
+```powershell
+# 1. Build CUDA shared library + 0-spill CI gate (auto-detects CUDA 12.x sm_61..89 vs 13.x sm_75..89)
+.\build.ps1 -BuildBench
+
+# 2. Build zero-dependency Rust CLI (verify / inspect / bench / chat / serve)
+cd rust && cargo test && cargo build --release
+
+# 3. Convert Qwen/Qwen3.5-9B -> .mgtm v1 (low-RAM streaming, excludes model.visual.*)
+python tools/convert_mgtm.py --model-dir E:\LLM\models\qwen3.5-9b --output E:\LLM\models\qwen3.5-9b-magatama-v1.mgtm
+
+# 4. Verify 3-stage SHA-256 integrity
+.\rust\target\release\magatama.exe verify E:\LLM\models\qwen3.5-9b-magatama-v1.mgtm
+```

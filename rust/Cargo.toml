@@ -1,0 +1,19 @@
+[package]
+name = "magatama"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Magatama (勾玉): Open-source low-VRAM / non-Tensor-Core (sm_61+) local LLM inference engine"
+
+[lib]
+name = "magatama"
+path = "src/lib.rs"
+
+[[bin]]
+name = "magatama"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
