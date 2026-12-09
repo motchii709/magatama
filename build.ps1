@@ -80,7 +80,7 @@ function Test-PtxasSpillGate {
 $Sources = New-Object System.Collections.Generic.List[string]
 $EngineCu = Join-Path $RootDir "src\magatama_engine.cu"
 if (Test-Path $EngineCu) { $Sources.Add($EngineCu) }
-foreach ($rel in @("src\mtp_step.cu", "kernels\deltanet_step.cu", "kernels\attn_kv4.cu")) {
+foreach ($rel in @("src\magatama_model.cu", "src\mtp_step.cu", "kernels\deltanet_step.cu", "kernels\attn_kv4.cu")) {
     $full = Join-Path $RootDir $rel
     if (Test-Path $full) { $Sources.Add($full) }
 }

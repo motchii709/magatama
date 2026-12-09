@@ -41,6 +41,17 @@ typedef struct MgtmBenchResult {
     int32_t  tiered_kv_active;
 } MgtmBenchResult;
 
+typedef struct MgtmModelInfo {
+    int32_t  num_layers;
+    int32_t  hidden_size;
+    int32_t  vocab_size;
+    int32_t  max_ctx;
+    uint64_t vram_weights_bytes;
+    uint64_t vram_state_kv_bytes;
+    uint64_t host_embed_bytes;
+    uint64_t free_vram_after_load;
+} MgtmModelInfo;
+
 MGTM_API int32_t magatama_get_device_info(int32_t device_id, MgtmDeviceInfo* out_info);
 
 MGTM_API int32_t magatama_gemm_dp4a_v4(
@@ -58,16 +69,35 @@ MGTM_API int32_t magatama_gemm_dp4a_v4(
     void* cuda_stream
 );
 
-/* Runs real CUDA Graph __dp4a GEMM + real KV4 (512..262144 ctx) VRAM/Host-Pinned DMA benchmark */
 MGTM_API int32_t magatama_run_bench(
     int32_t device_id,
-    int32_t fmt,       /* 2=Q2_DP4A, 3=Q3_DP4A, 4=Q4_DP4A */
-    int32_t M,         /* 1, 2, 4, 8, 16 */
-    int32_t N,         /* e.g. 12288 */
-    int32_t K,         /* e.g. 4096 */
-    int32_t ctx_len,   /* user-selectable 512..262144 (64K-256K recommended for bench) */
+    int32_t fmt,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t ctx_len,
     int32_t iters,
     MgtmBenchResult* out_result
+);
+
+MGTM_API int32_t magatama_model_load(
+    const char* mgtm_path,
+    int32_t max_ctx,
+    void** out_handle,
+    MgtmModelInfo* out_info
+);
+
+MGTM_API void magatama_model_free(void* handle);
+
+MGTM_API int32_t magatama_model_reset(void* handle);
+
+MGTM_API int32_t magatama_model_step(
+    void* handle,
+    int32_t token_id,
+    int32_t pos,
+    int32_t compute_logits,
+    int32_t* out_next_token,
+    float* out_step_ms
 );
 
 #ifdef __cplusplus

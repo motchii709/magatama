@@ -53,3 +53,25 @@ python tools/convert_mgtm.py --model-dir E:\LLM\models\qwen3.5-9b --output E:\LL
 - **`Q3_DP4A`**: Mean Output Cosine = `0.975531`, SNR = `13.09 dB`.
 - **`Q2_DP4A`**: Mean Output Cosine = `0.936243`, SNR = `9.03 dB`.
 - **`FP16` / `FP32` (norms & SSM params)**: Mean Cosine = `1.000000` (exact).
+
+
+### 4. Full 32-Layer End-to-End Text Generation (`magatama_model.cu` on GTX 1650 4 GB VRAM) `[実測]`
+- **ptxas 0-Spill CI Gate**: **126/126** kernel instances (`sm_75`, `sm_86`, `sm_89`) verified **0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads**.
+- **Recommended 4 GB VRAM Profile (`q4h`: `Q4_DP4A` Attention + `lm_head`, `Q3_DP4A` MLP, `Q8_0` Host Embed)**:
+  - **Size**: `4.266 GiB` total (`3,337.19 MiB` VRAM weights + `1,030.62 MiB` Host embed), `PASS [FULL-SHA256]` (`53de27b54176c25c...`).
+  - **Measured Speed (`ctx=1024`, full 32 layers)**: **Decode GPU = `23.60 tok/s` (`42.37 ms/tok`)**, **Decode Wall = `23.51 tok/s`**.
+  - **Verified English Output** (`"The capital of France is"`):
+    > `Paris, and it is also the largest city in France.`
+  - **Verified Japanese Chat Output** (`"こんにちは！自己紹介を短くお願いします。"`):
+    > `こんにちは！私は Qwen3.5 です。自己紹介を短く：私はアリババクラウドの Qwen3.5 です。<|im_end|>`
+- **Ultra-Low-VRAM Profiles (speed reference)**:
+  - `q3` (All-`Q3_DP4A`, `2,967.94 MiB` VRAM): **Decode GPU = `28.85 tok/s` (`34.66 ms/tok`)**.
+  - `v1` (`Q2_DP4A` MLP, `2,662.85 MiB` VRAM): **Decode GPU = `33.11 tok/s` (`ctx=4096`) / `35.93 tok/s` (`ctx=512`)**.
+
+```powershell
+# Convert recommended Q4-Attn/LMHead + Q3-MLP profile (~3.26 GiB VRAM)
+python tools/convert_mgtm_q4h.py --model-dir E:\LLM\models\qwen3.5-9b --output E:\LLM\models\qwen3.5-9b-magatama-q4h.mgtm
+
+# Run end-to-end 32-layer chat on GTX 1650 (4 GB VRAM)
+python tools/run_chat.py --mgtm E:\LLM\models\qwen3.5-9b-magatama-q4h.mgtm --max-ctx 1024 --prompt "こんにちは！自己紹介を短くお願いします。"
+```
