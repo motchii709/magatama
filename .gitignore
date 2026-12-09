@@ -1,0 +1,10 @@
+*.exe
+*.obj
+*.exp
+*.lib
+*.pdb
+*.bin
+*.mgtm
+__pycache__/
+.vscode/
+build/
