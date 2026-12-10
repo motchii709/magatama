@@ -186,6 +186,85 @@ void gemm_dp4a_multirow_kernel(
     }
 }
 
+// Dedicated M=1 decode GEMV kernel: zero shared memory, zero __syncthreads(),
+// L1-broadcast X_q8 + unrolled K-tile loop to hide DRAM latency on sm_75.
+template <QuantFmt FMT, int ROW_TILE, int MIN_BLOCKS>
+__global__ __launch_bounds__(128, MIN_BLOCKS)
+void gemv_dp4a_m1_kernel(
+    const WeightView W,
+    const int4*  __restrict__ X_q8,
+    const float* __restrict__ X_s,
+    float*       __restrict__ Y_out,
+    int N,
+    int K
+) {
+    constexpr int WARPS_PER_BLOCK = 4;
+    constexpr int GROUPS_PER_TILE = (FMT == QuantFmt::Q2_DP4A) ? 8 : 4;
+    constexpr int GROUP_SHIFT     = (FMT == QuantFmt::Q2_DP4A) ? 2 : 3;
+    constexpr int ODD_BIAS        = (FMT == QuantFmt::Q2_DP4A) ? 3 :
+                                    (FMT == QuantFmt::Q3_DP4A) ? 7 : 15;
+
+    const int tid      = threadIdx.x;
+    const int warp_id  = tid >> 5;
+    const int lane     = tid & 31;
+    const int g_in_t   = lane >> GROUP_SHIFT;
+    const int base_row = (blockIdx.x * WARPS_PER_BLOCK + warp_id) * ROW_TILE;
+    if (base_row >= N) return;
+    const int K_tiles  = K >> 9;
+
+    float acc[ROW_TILE];
+    #pragma unroll
+    for (int r = 0; r < ROW_TILE; ++r) acc[r] = 0.0f;
+
+    #pragma unroll 4
+    for (int kt = 0; kt < K_tiles; ++kt) {
+        const int4  xv   = __ldg(X_q8 + kt * 32 + lane);
+        const float sx_m = __ldg(X_s  + kt * GROUPS_PER_TILE + g_in_t);
+
+        int32_t sumx = 0;
+        sumx = __dp4a(0x01010101, xv.x, sumx);
+        sumx = __dp4a(0x01010101, xv.y, sumx);
+        sumx = __dp4a(0x01010101, xv.z, sumx);
+        sumx = __dp4a(0x01010101, xv.w, sumx);
+        const int32_t bias_term = ODD_BIAS * sumx;
+
+        #pragma unroll
+        for (int r = 0; r < ROW_TILE; ++r) {
+            const int row = base_row + r;
+            if (ROW_TILE == 1 || row < N) {
+                int32_t w[4];
+                float sw;
+                load_and_unpack_16w<FMT>(W, row, kt, lane, K_tiles, w, sw);
+
+                int32_t dot_q = 0;
+                dot_q = __dp4a(w[0], xv.x, dot_q);
+                dot_q = __dp4a(w[1], xv.y, dot_q);
+                dot_q = __dp4a(w[2], xv.z, dot_q);
+                dot_q = __dp4a(w[3], xv.w, dot_q);
+
+                const int32_t dot = (dot_q << 1) - bias_term;
+                const float scale = __fmul_rn(sw, sx_m);
+                acc[r] = __fmaf_rn(__int2float_rn(dot), scale, acc[r]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < ROW_TILE; ++r) {
+        const int row = base_row + r;
+        if (ROW_TILE == 1 || row < N) {
+            float val = acc[r];
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                val = __fadd_rn(val, __shfl_down_sync(0xffffffffu, val, offset));
+            }
+            if (lane == 0) {
+                Y_out[row] = val;
+            }
+        }
+    }
+}
+
 template <QuantFmt FMT>
 inline void launch_gemm_dp4a_v4(
     const WeightView& W,
@@ -207,7 +286,16 @@ inline void launch_gemm_dp4a_v4(
     };
 
     switch (M) {
-        case 1:  launch(std::integral_constant<int,1>{}, std::integral_constant<int,1>{},  std::integral_constant<int,8>{}); break;
+        case 1: {
+            constexpr int R = 1;
+            constexpr int MB = 8;
+            dim3 grid((N + 4 * R - 1) / (4 * R));
+            dim3 block(128);
+            gemv_dp4a_m1_kernel<FMT, R, MB><<<grid, block, 0, stream>>>(
+                W, X_q8, X_s, Y_out, N, K
+            );
+            break;
+        }
         case 2:  launch(std::integral_constant<int,2>{}, std::integral_constant<int,2>{},  std::integral_constant<int,4>{}); break;
         case 4:  launch(std::integral_constant<int,4>{}, std::integral_constant<int,4>{},  std::integral_constant<int,4>{}); break;
         case 8:  launch(std::integral_constant<int,4>{}, std::integral_constant<int,8>{},  std::integral_constant<int,2>{}); break;

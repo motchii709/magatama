@@ -138,6 +138,8 @@ struct Qwen35Model {
     // Activation scratch buffers
     float* h_embed_pinned = nullptr; // [4096]
     int32_t* h_tok_pinned = nullptr; // [1]
+    int32_t* h_pos_pinned = nullptr; // [1]
+    int32_t* d_pos = nullptr;        // [1]
     float* d_x = nullptr;            // [4096]
     float* d_norm = nullptr;         // [4096]
     float* d_qkv = nullptr;          // [8192]
@@ -153,7 +155,15 @@ struct Qwen35Model {
     float* d_logits = nullptr;       // [248320]
     int4*  d_x_q8 = nullptr;         // [12288 / 16]
     float* d_x_s = nullptr;          // [12288 / 64]
+    float* d_arg_v = nullptr;        // [32]
+    int32_t* d_arg_i = nullptr;      // [32]
     int32_t* d_next_tok = nullptr;   // [1]
+
+    // Persistent timing events & CUDA Graphs
+    cudaEvent_t ev0 = nullptr;
+    cudaEvent_t ev1 = nullptr;
+    cudaGraphExec_t graph_logits_exec = nullptr;
+    cudaGraphExec_t graph_nologits_exec = nullptr;
 };
 
 
@@ -205,54 +215,137 @@ __global__ void quantize_act_q8_kernel(
     x_q8[base + tid] = (int8_t)q;
 }
 
-// Gemma-style RMSNorm: y[i] = x[i] * rsqrt(mean(x^2) + eps) * (1.0f + w[i])
-__global__ void rmsnorm_gemma_kernel(
-    const float* __restrict__ x,
+// Fused [optional residual_add] + Gemma RMSNorm + Q8 quantization (+ optional FP32 norm write)
+// Single block of 256 threads; G is 64 or 128.
+template <int G>
+__global__ void rmsnorm_gemma_quant_q8_kernel(
+    float* __restrict__ x,
+    const float* __restrict__ add_src, // nullable
     const half* __restrict__ w,
-    float* __restrict__ y,
+    float* __restrict__ y_fp32,        // nullable
+    int8_t* __restrict__ x_q8,
+    float* __restrict__ x_s,
     int dim,
     float eps
 ) {
     __shared__ float ssum[8];
+    __shared__ float smax[4][4];
     const int tid = threadIdx.x;
+
     float sum = 0.0f;
-    for (int i = tid; i < dim; i += blockDim.x) {
+    for (int i = tid; i < dim; i += 256) {
         float v = x[i];
+        if (add_src) {
+            v += add_src[i];
+            x[i] = v;
+        }
         sum += v * v;
     }
     sum = warp_reduce_sum(sum);
     if ((tid & 31) == 0) ssum[tid >> 5] = sum;
     __syncthreads();
     if (tid < 32) {
-        float t = (tid < (blockDim.x >> 5)) ? ssum[tid] : 0.0f;
+        float t = (tid < 8) ? ssum[tid] : 0.0f;
         t = warp_reduce_sum(t);
         if (tid == 0) ssum[0] = rsqrtf(t / (float)dim + eps);
     }
     __syncthreads();
-    float inv_rms = ssum[0];
-    for (int i = tid; i < dim; i += blockDim.x) {
-        y[i] = x[i] * inv_rms * (1.0f + __half2float(__ldg(w + i)));
+    const float inv_rms = ssum[0];
+
+    constexpr int GROUPS_PER_ITER = 256 / G;
+    constexpr int WARPS_PER_GRP   = G / 32;
+    const int grp_in_blk  = tid / G;
+    const int lane_in_grp = tid % G;
+    const int warp_in_grp = lane_in_grp >> 5;
+
+    for (int base = 0; base < dim; base += 256) {
+        int i = base + tid;
+        float val = x[i] * inv_rms * (1.0f + __half2float(__ldg(w + i)));
+        if (y_fp32) y_fp32[i] = val;
+
+        float amax = warp_reduce_max(fabsf(val));
+        if ((lane_in_grp & 31) == 0) smax[grp_in_blk][warp_in_grp] = amax;
+        __syncthreads();
+        if (lane_in_grp == 0) {
+            float m = smax[grp_in_blk][0];
+            #pragma unroll
+            for (int k = 1; k < WARPS_PER_GRP; ++k) m = fmaxf(m, smax[grp_in_blk][k]);
+            float s = fmaxf(m / 127.0f, 1e-8f);
+            smax[grp_in_blk][0] = s;
+            x_s[(base / G) + grp_in_blk] = s;
+        }
+        __syncthreads();
+        float s = smax[grp_in_blk][0];
+        int q = __float2int_rn(val / s);
+        q = max(-127, min(127, q));
+        x_q8[i] = (int8_t)q;
+        __syncthreads();
     }
 }
 
-// Small FP16 matvec: y[N] = W_fp16[N, K] * x[K] (1 warp per output row)
-__global__ void fp16_matvec_kernel(
-    const half* __restrict__ W,
+// Fused SwiGLU + Q8 group quantization (zero intermediate global write)
+// Grid: INTER / G blocks, Block: G threads (64 or 128)
+__global__ void swiglu_quant_q8_kernel(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    int8_t* __restrict__ x_q8,
+    float* __restrict__ x_s,
+    int G
+) {
+    const int g = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int idx = g * G + tid;
+    float gv = gate[idx];
+    float v = (gv / (1.0f + expf(-gv))) * up[idx];
+    float amax = fabsf(v);
+
+    __shared__ float smax[4];
+    amax = warp_reduce_max(amax);
+    if ((tid & 31) == 0) smax[tid >> 5] = amax;
+    __syncthreads();
+    if (tid < 32) {
+        int nwarps = G >> 5;
+        float m = (tid < nwarps) ? smax[tid] : 0.0f;
+        m = warp_reduce_max(m);
+        if (tid == 0) smax[0] = fmaxf(m / 127.0f, 1e-8f);
+    }
+    __syncthreads();
+    float s = smax[0];
+    if (tid == 0) x_s[g] = s;
+    int q = __float2int_rn(v / s);
+    q = max(-127, min(127, q));
+    x_q8[idx] = (int8_t)q;
+}
+
+// Fused small FP16 matvec for DeltaNet in_proj_a & in_proj_b (reads x once)
+__global__ void fp16_matvec_ab_kernel(
+    const half* __restrict__ Wa,
+    const half* __restrict__ Wb,
     const float* __restrict__ x,
-    float* __restrict__ y,
+    float* __restrict__ ya,
+    float* __restrict__ yb,
     int N,
     int K
 ) {
     const int row = blockIdx.x;
     if (row >= N) return;
     const int lane = threadIdx.x;
-    const half* wrow = W + (size_t)row * K;
-    float acc = 0.0f;
+    const half* wa_row = Wa + (size_t)row * K;
+    const half* wb_row = Wb + (size_t)row * K;
+    float acc_a = 0.0f;
+    float acc_b = 0.0f;
+    #pragma unroll 4
     for (int k = lane; k < K; k += 32) {
-        acc = fmaf(__half2float(__ldg(wrow + k)), x[k], acc);
+        float xv = __ldg(x + k);
+        acc_a = fmaf(__half2float(__ldg(wa_row + k)), xv, acc_a);
+        acc_b = fmaf(__half2float(__ldg(wb_row + k)), xv, acc_b);
     }
-    acc = warp_reduce_sum(acc);
-    if (lane == 0) y[row] = acc;
+    acc_a = warp_reduce_sum(acc_a);
+    acc_b = warp_reduce_sum(acc_b);
+    if (lane == 0) {
+        ya[row] = acc_a;
+        yb[row] = acc_b;
+    }
 }
 
 // Causal depthwise conv1d (kernel=4) + SiLU + state shift
@@ -278,7 +371,7 @@ __global__ void deltanet_conv_silu_kernel(
     qkv[c] = v / (1.0f + expf(-v));
 }
 
-// Gated DeltaNet recurrence + fused RMSNormGated(o, norm_w, z)
+// Gated DeltaNet recurrence + fused RMSNormGated(o, norm_w, z) + fused Q8 quant
 // Grid: 32 blocks (one per V-head), Block: 128 threads (j = 0..127)
 __global__ void deltanet_recurrence_gated_norm_kernel(
     const float* __restrict__ qkv,       // [8192]: Q[2048], K[2048], V[4096]
@@ -289,7 +382,9 @@ __global__ void deltanet_recurrence_gated_norm_kernel(
     const float* __restrict__ dt_bias,   // [32]
     const float* __restrict__ lin_norm,  // [128] (NOT +1)
     float* __restrict__ ssm_state,       // [32 * 128 * 128]
-    float* __restrict__ attn_out         // [4096]
+    int8_t* __restrict__ x_q8,           // [4096]
+    float* __restrict__ x_s,             // [4096 / group_size]
+    int group_size                       // 64 or 128
 ) {
     const int h = blockIdx.x;
     const int j = threadIdx.x; // 0..127
@@ -334,6 +429,7 @@ __global__ void deltanet_recurrence_gated_norm_kernel(
 
     float* Sh = ssm_state + h * 16384; // 128 * 128
     float v_pred = 0.0f;
+    #pragma unroll 4
     for (int i = 0; i < 128; ++i) {
         v_pred = fmaf(Sh[i * 128 + j], sk[i], v_pred);
     }
@@ -343,6 +439,7 @@ __global__ void deltanet_recurrence_gated_norm_kernel(
     float delta = beta * (vh - v_pred);
 
     float out_j = 0.0f;
+    #pragma unroll 4
     for (int i = 0; i < 128; ++i) {
         float s_new = fmaf(sk[i], delta, alpha * Sh[i * 128 + j]);
         Sh[i * 128 + j] = s_new;
@@ -361,7 +458,26 @@ __global__ void deltanet_recurrence_gated_norm_kernel(
     __syncthreads();
     float zv = z[h * 128 + j];
     float silu_z = zv / (1.0f + expf(-zv));
-    attn_out[h * 128 + j] = (out_j * sbuf[0] * lin_norm[j]) * silu_z;
+    float val = (out_j * sbuf[0] * lin_norm[j]) * silu_z;
+
+    // Fused Q8 quantization (group_size = 128 or 64)
+    float amax = warp_reduce_max(fabsf(val));
+    if ((j & 31) == 0) sbuf[j >> 5] = amax;
+    __syncthreads();
+    float sc;
+    if (group_size == 128) {
+        float m = fmaxf(fmaxf(sbuf[0], sbuf[1]), fmaxf(sbuf[2], sbuf[3]));
+        sc = fmaxf(m / 127.0f, 1e-8f);
+        if (j == 0) x_s[h] = sc;
+    } else {
+        int half_id = j >> 6;
+        float m = fmaxf(sbuf[half_id * 2], sbuf[half_id * 2 + 1]);
+        sc = fmaxf(m / 127.0f, 1e-8f);
+        if ((j & 63) == 0) x_s[h * 2 + half_id] = sc;
+    }
+    int q = __float2int_rn(val / sc);
+    q = max(-127, min(127, q));
+    x_q8[h * 128 + j] = (int8_t)q;
 }
 
 // Full Attention Q/K Gemma RMSNorm + Partial RoPE (rotary_dim=64, theta=1e7) + KV cache store
@@ -374,8 +490,9 @@ __global__ void full_attn_qknorm_rope_cache_kernel(
     const half* __restrict__ k_norm_w,
     half* __restrict__ k_cache,      // [max_ctx, 4, 256]
     half* __restrict__ v_cache,      // [max_ctx, 4, 256]
-    int pos
+    const int32_t* __restrict__ d_pos
 ) {
+    const int pos = *d_pos;
     const int b = blockIdx.x;
     const int d = threadIdx.x; // 0..255
     __shared__ float ssum[8];
@@ -427,9 +544,12 @@ __global__ void full_attn_decode_kernel(
     const float* __restrict__ q_and_gate, // [16, 2, 256]
     const half* __restrict__ k_cache,     // [max_ctx, 4, 256]
     const half* __restrict__ v_cache,     // [max_ctx, 4, 256]
-    float* __restrict__ attn_out,         // [16, 256]
-    int seq_len
+    int8_t* __restrict__ x_q8,            // [4096]
+    float* __restrict__ x_s,              // [4096 / group_size]
+    int group_size,                       // 64 or 128
+    const int32_t* __restrict__ d_pos
 ) {
+    const int seq_len = (*d_pos) + 1;
     const int qh = blockIdx.x;
     const int d = threadIdx.x; // 0..255
     const int kh = qh >> 2;    // GQA 16:4
@@ -469,15 +589,27 @@ __global__ void full_attn_decode_kernel(
     }
 
     float out_val = (acc / l_sum) * (1.0f / (1.0f + expf(-gate_d)));
-    attn_out[qh * 256 + d] = out_val;
-}
 
-__global__ void swiglu_kernel(float* __restrict__ gate, const float* __restrict__ up, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        float g = gate[i];
-        gate[i] = (g / (1.0f + expf(-g))) * up[i];
+    // Fused Q8 quantization (group_size = 128 or 64)
+    float amax = warp_reduce_max(fabsf(out_val));
+    if ((d & 31) == 0) ssum[d >> 5] = amax;
+    __syncthreads();
+    float sc;
+    if (group_size == 128) {
+        int sub = d >> 7;
+        float m = fmaxf(fmaxf(ssum[sub * 4 + 0], ssum[sub * 4 + 1]),
+                        fmaxf(ssum[sub * 4 + 2], ssum[sub * 4 + 3]));
+        sc = fmaxf(m / 127.0f, 1e-8f);
+        if ((d & 127) == 0) x_s[qh * 2 + sub] = sc;
+    } else {
+        int sub = d >> 6;
+        float m = fmaxf(ssum[sub * 2 + 0], ssum[sub * 2 + 1]);
+        sc = fmaxf(m / 127.0f, 1e-8f);
+        if ((d & 63) == 0) x_s[qh * 4 + sub] = sc;
     }
+    int q = __float2int_rn(out_val / sc);
+    q = max(-127, min(127, q));
+    x_q8[qh * 256 + d] = (int8_t)q;
 }
 
 __global__ void residual_add_kernel(float* __restrict__ x, const float* __restrict__ y, int n) {
@@ -485,30 +617,55 @@ __global__ void residual_add_kernel(float* __restrict__ x, const float* __restri
     if (i < n) x[i] += y[i];
 }
 
-// Single-block argmax over vocab logits [VOCAB] (256 threads)
-__global__ void argmax_kernel(const float* __restrict__ logits, int n, int32_t* __restrict__ out_idx) {
+// 2-stage multi-block argmax over vocab logits [VOCAB] (28 blocks x 256 threads -> 1 block x 32 threads)
+__global__ void argmax_stage1_kernel(
+    const float* __restrict__ logits,
+    int n,
+    float* __restrict__ block_vals,
+    int32_t* __restrict__ block_idxs
+) {
     __shared__ float sval[256];
     __shared__ int32_t sidx[256];
-    int tid = threadIdx.x;
+    const int tid = threadIdx.x;
+    const int stride_g = gridDim.x * blockDim.x;
     float best_v = -1e30f;
     int32_t best_i = 0;
-    for (int i = tid; i < n; i += blockDim.x) {
-        float v = logits[i];
+    for (int i = blockIdx.x * blockDim.x + tid; i < n; i += stride_g) {
+        float v = __ldg(logits + i);
         if (v > best_v) { best_v = v; best_i = i; }
     }
     sval[tid] = best_v;
     sidx[tid] = best_i;
     __syncthreads();
-    for (int stride = 128; stride > 0; stride >>= 1) {
-        if (tid < stride) {
-            if (sval[tid + stride] > sval[tid]) {
-                sval[tid] = sval[tid + stride];
-                sidx[tid] = sidx[tid + stride];
-            }
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s && sval[tid + s] > sval[tid]) {
+            sval[tid] = sval[tid + s];
+            sidx[tid] = sidx[tid + s];
         }
         __syncthreads();
     }
-    if (tid == 0) *out_idx = sidx[0];
+    if (tid == 0) {
+        block_vals[blockIdx.x] = sval[0];
+        block_idxs[blockIdx.x] = sidx[0];
+    }
+}
+
+__global__ void argmax_stage2_kernel(
+    const float* __restrict__ block_vals,
+    const int32_t* __restrict__ block_idxs,
+    int num_blocks,
+    int32_t* __restrict__ out_idx
+) {
+    const int lane = threadIdx.x;
+    float v = (lane < num_blocks) ? block_vals[lane] : -1e30f;
+    int32_t idx = (lane < num_blocks) ? block_idxs[lane] : 0;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xffffffffu, v, off);
+        int32_t oi = __shfl_down_sync(0xffffffffu, idx, off);
+        if (ov > v) { v = ov; idx = oi; }
+    }
+    if (lane == 0) *out_idx = idx;
 }
 
 
@@ -732,6 +889,8 @@ MGTM_API int32_t magatama_model_load(
     // Allocate scratch buffers
     cudaMallocHost(&m->h_embed_pinned, Qwen35Model::HIDDEN * sizeof(float));
     cudaMallocHost(&m->h_tok_pinned, sizeof(int32_t));
+    cudaMallocHost(&m->h_pos_pinned, sizeof(int32_t));
+    cudaMalloc(&m->d_pos, sizeof(int32_t));
     cudaMalloc(&m->d_x, Qwen35Model::HIDDEN * sizeof(float));
     cudaMalloc(&m->d_norm, Qwen35Model::HIDDEN * sizeof(float));
     cudaMalloc(&m->d_qkv, 8192 * sizeof(float));
@@ -747,7 +906,11 @@ MGTM_API int32_t magatama_model_load(
     cudaMalloc(&m->d_logits, Qwen35Model::VOCAB * sizeof(float));
     cudaMalloc(&m->d_x_q8, (Qwen35Model::INTER / 16) * sizeof(int4));
     cudaMalloc(&m->d_x_s, (Qwen35Model::INTER / 64) * sizeof(float));
+    cudaMalloc(&m->d_arg_v, 32 * sizeof(float));
+    cudaMalloc(&m->d_arg_i, 32 * sizeof(int32_t));
     cudaMalloc(&m->d_next_tok, sizeof(int32_t));
+    cudaEventCreate(&m->ev0);
+    cudaEventCreate(&m->ev1);
 
     magatama_model_reset(m);
 
@@ -781,6 +944,10 @@ MGTM_API void magatama_model_free(void* handle) {
     using namespace magatama;
     if (!handle) return;
     auto* m = static_cast<Qwen35Model*>(handle);
+    if (m->graph_logits_exec) cudaGraphExecDestroy(m->graph_logits_exec);
+    if (m->graph_nologits_exec) cudaGraphExecDestroy(m->graph_nologits_exec);
+    if (m->ev0) cudaEventDestroy(m->ev0);
+    if (m->ev1) cudaEventDestroy(m->ev1);
     if (m->d_vram_slab) cudaFree(m->d_vram_slab);
     if (m->h_host_slab) std::free(m->h_host_slab);
     if (m->d_ssm_slab) cudaFree(m->d_ssm_slab);
@@ -788,6 +955,8 @@ MGTM_API void magatama_model_free(void* handle) {
     if (m->d_kv_slab) cudaFree(m->d_kv_slab);
     if (m->h_embed_pinned) cudaFreeHost(m->h_embed_pinned);
     if (m->h_tok_pinned) cudaFreeHost(m->h_tok_pinned);
+    if (m->h_pos_pinned) cudaFreeHost(m->h_pos_pinned);
+    if (m->d_pos) cudaFree(m->d_pos);
     if (m->d_x) cudaFree(m->d_x);
     if (m->d_norm) cudaFree(m->d_norm);
     if (m->d_qkv) cudaFree(m->d_qkv);
@@ -803,9 +972,98 @@ MGTM_API void magatama_model_free(void* handle) {
     if (m->d_logits) cudaFree(m->d_logits);
     if (m->d_x_q8) cudaFree(m->d_x_q8);
     if (m->d_x_s) cudaFree(m->d_x_s);
+    if (m->d_arg_v) cudaFree(m->d_arg_v);
+    if (m->d_arg_i) cudaFree(m->d_arg_i);
     if (m->d_next_tok) cudaFree(m->d_next_tok);
     if (m->stream) cudaStreamDestroy(m->stream);
     delete m;
+}
+
+static inline void launch_rmsnorm_quant(
+    magatama::Qwen35Model* m,
+    const float* add_src,
+    const half* w,
+    float* y_fp32,
+    int G
+) {
+    using namespace magatama;
+    if (G == 64) {
+        rmsnorm_gemma_quant_q8_kernel<64><<<1, 256, 0, m->stream>>>(
+            m->d_x, add_src, w, y_fp32, reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s,
+            Qwen35Model::HIDDEN, Qwen35Model::RMS_EPS
+        );
+    } else {
+        rmsnorm_gemma_quant_q8_kernel<128><<<1, 256, 0, m->stream>>>(
+            m->d_x, add_src, w, y_fp32, reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s,
+            Qwen35Model::HIDDEN, Qwen35Model::RMS_EPS
+        );
+    }
+}
+
+static void record_forward_kernels(magatama::Qwen35Model* m, bool compute_logits) {
+    using namespace magatama;
+    for (int l = 0; l < Qwen35Model::NUM_LAYERS; ++l) {
+        const auto& L = m->layers[l];
+        const float* prev_proj = (l == 0) ? nullptr : m->d_proj;
+
+        if (!L.is_full_attn) {
+            int g_qkv = (L.in_proj_qkv.dtype == 10) ? 64 : 128;
+            launch_rmsnorm_quant(m, prev_proj, L.input_layernorm, m->d_norm, g_qkv);
+            launch_linear_prequant(m, L.in_proj_qkv, m->d_qkv);
+            if (L.in_proj_z.dtype != L.in_proj_qkv.dtype) {
+                quantize_x(m, m->d_norm, Qwen35Model::HIDDEN, (L.in_proj_z.dtype == 10) ? 64 : 128);
+            }
+            launch_linear_prequant(m, L.in_proj_z, m->d_z);
+            fp16_matvec_ab_kernel<<<32, 32, 0, m->stream>>>(
+                L.in_proj_a, L.in_proj_b, m->d_norm, m->d_a, m->d_b, 32, Qwen35Model::HIDDEN
+            );
+
+            deltanet_conv_silu_kernel<<<8192 / 256, 256, 0, m->stream>>>(m->d_qkv, L.conv1d_w, L.conv_state, 8192);
+            int g_out = (L.out_proj.dtype == 10) ? 64 : 128;
+            deltanet_recurrence_gated_norm_kernel<<<32, 128, 0, m->stream>>>(
+                m->d_qkv, m->d_z, m->d_a, m->d_b, L.A_log, L.dt_bias, L.lin_norm, L.ssm_state,
+                reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_out
+            );
+            launch_linear_prequant(m, L.out_proj, m->d_proj);
+        } else {
+            int g_q = (L.q_proj.dtype == 10) ? 64 : 128;
+            launch_rmsnorm_quant(m, prev_proj, L.input_layernorm, nullptr, g_q);
+            launch_linear_prequant(m, L.q_proj, m->d_qkv);
+            launch_linear_prequant(m, L.k_proj, m->d_k);
+            launch_linear_prequant(m, L.v_proj, m->d_v);
+
+            full_attn_qknorm_rope_cache_kernel<<<20, 256, 0, m->stream>>>(
+                m->d_qkv, m->d_k, m->d_v, L.q_norm, L.k_norm, L.k_cache, L.v_cache, m->d_pos
+            );
+            int g_o = (L.o_proj.dtype == 10) ? 64 : 128;
+            full_attn_decode_kernel<<<16, 256, 0, m->stream>>>(
+                m->d_qkv, L.k_cache, L.v_cache,
+                reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_o, m->d_pos
+            );
+            launch_linear_prequant(m, L.o_proj, m->d_proj);
+        }
+
+        // Fused residual_add + post_attn_layernorm + Q8 quant -> MLP (SwiGLU)
+        int g_mlp = (L.gate_proj.dtype == 10) ? 64 : 128;
+        launch_rmsnorm_quant(m, m->d_proj, L.post_attn_layernorm, nullptr, g_mlp);
+        launch_linear_prequant(m, L.gate_proj, m->d_mlp_gate);
+        launch_linear_prequant(m, L.up_proj, m->d_mlp_up);
+
+        int g_dn = (L.down_proj.dtype == 10) ? 64 : 128;
+        swiglu_quant_q8_kernel<<<Qwen35Model::INTER / g_dn, g_dn, 0, m->stream>>>(
+            m->d_mlp_gate, m->d_mlp_up, reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_dn
+        );
+        launch_linear_prequant(m, L.down_proj, m->d_proj);
+    }
+
+    if (compute_logits) {
+        int g_lm = (m->lm_head.dtype == 10) ? 64 : 128;
+        launch_rmsnorm_quant(m, m->d_proj, m->d_final_norm, nullptr, g_lm);
+        launch_linear_prequant(m, m->lm_head, m->d_logits);
+        argmax_stage1_kernel<<<28, 256, 0, m->stream>>>(m->d_logits, Qwen35Model::VOCAB, m->d_arg_v, m->d_arg_i);
+        argmax_stage2_kernel<<<1, 32, 0, m->stream>>>(m->d_arg_v, m->d_arg_i, 28, m->d_next_tok);
+        cudaMemcpyAsync(m->h_tok_pinned, m->d_next_tok, sizeof(int32_t), cudaMemcpyDeviceToHost, m->stream);
+    }
 }
 
 MGTM_API int32_t magatama_model_step(
@@ -821,12 +1079,22 @@ MGTM_API int32_t magatama_model_step(
     auto* m = static_cast<Qwen35Model*>(handle);
     if (pos < 0 || pos >= m->max_ctx) return -2;
 
-    cudaEvent_t ev0, ev1;
-    cudaEventCreate(&ev0);
-    cudaEventCreate(&ev1);
-    cudaEventRecord(ev0, m->stream);
+    const bool want_logits = (compute_logits != 0);
+    cudaGraphExec_t& exec_ref = want_logits ? m->graph_logits_exec : m->graph_nologits_exec;
 
-    // 1. Dequantize Q8_0 embedding row on CPU -> H2D async
+    // Lazy-capture CUDA Graph on first use (eliminates ~300 WDDM launches/tok)
+    if (!exec_ref) {
+        cudaGraph_t graph = nullptr;
+        if (cudaStreamBeginCapture(m->stream, cudaStreamCaptureModeGlobal) == cudaSuccess) {
+            record_forward_kernels(m, want_logits);
+            if (cudaStreamEndCapture(m->stream, &graph) == cudaSuccess && graph) {
+                cudaGraphInstantiate(&exec_ref, graph, nullptr, nullptr, 0);
+                cudaGraphDestroy(graph);
+            }
+        }
+    }
+
+    // 1. Dequantize Q8_0 embedding row on CPU -> H2D async + pos H2D async
     const int8_t* qrow = m->h_embed_q + (size_t)token_id * Qwen35Model::HIDDEN;
     const uint16_t* srow = m->h_embed_s + (size_t)token_id * (Qwen35Model::HIDDEN / 32);
     for (int g = 0; g < Qwen35Model::HIDDEN / 32; ++g) {
@@ -836,77 +1104,25 @@ MGTM_API int32_t magatama_model_step(
             m->h_embed_pinned[base + i] = (float)qrow[base + i] * sc;
         }
     }
+    *(m->h_pos_pinned) = pos;
+
+    cudaEventRecord(m->ev0, m->stream);
     cudaMemcpyAsync(m->d_x, m->h_embed_pinned, Qwen35Model::HIDDEN * sizeof(float), cudaMemcpyHostToDevice, m->stream);
+    cudaMemcpyAsync(m->d_pos, m->h_pos_pinned, sizeof(int32_t), cudaMemcpyHostToDevice, m->stream);
 
-    // 2. 32 Hybrid Layers
-    for (int l = 0; l < Qwen35Model::NUM_LAYERS; ++l) {
-        const auto& L = m->layers[l];
-        rmsnorm_gemma_kernel<<<1, 256, 0, m->stream>>>(m->d_x, L.input_layernorm, m->d_norm, Qwen35Model::HIDDEN, Qwen35Model::RMS_EPS);
-
-        if (!L.is_full_attn) {
-            // Gated DeltaNet
-            quantize_x(m, m->d_norm, Qwen35Model::HIDDEN, (L.in_proj_qkv.dtype == 10) ? 64 : 128);
-            launch_linear_prequant(m, L.in_proj_qkv, m->d_qkv);
-            if (L.in_proj_z.dtype != L.in_proj_qkv.dtype) {
-                quantize_x(m, m->d_norm, Qwen35Model::HIDDEN, (L.in_proj_z.dtype == 10) ? 64 : 128);
-            }
-            launch_linear_prequant(m, L.in_proj_z, m->d_z);
-            fp16_matvec_kernel<<<32, 32, 0, m->stream>>>(L.in_proj_a, m->d_norm, m->d_a, 32, Qwen35Model::HIDDEN);
-            fp16_matvec_kernel<<<32, 32, 0, m->stream>>>(L.in_proj_b, m->d_norm, m->d_b, 32, Qwen35Model::HIDDEN);
-
-            deltanet_conv_silu_kernel<<<8192 / 256, 256, 0, m->stream>>>(m->d_qkv, L.conv1d_w, L.conv_state, 8192);
-            deltanet_recurrence_gated_norm_kernel<<<32, 128, 0, m->stream>>>(
-                m->d_qkv, m->d_z, m->d_a, m->d_b, L.A_log, L.dt_bias, L.lin_norm, L.ssm_state, m->d_attn_out
-            );
-            quantize_x(m, m->d_attn_out, Qwen35Model::HIDDEN, (L.out_proj.dtype == 10) ? 64 : 128);
-            launch_linear_prequant(m, L.out_proj, m->d_proj);
-        } else {
-            // Gated Full Attention (GQA 16:4 + Partial RoPE 64)
-            quantize_x(m, m->d_norm, Qwen35Model::HIDDEN, (L.q_proj.dtype == 10) ? 64 : 128);
-            launch_linear_prequant(m, L.q_proj, m->d_qkv);
-            launch_linear_prequant(m, L.k_proj, m->d_k);
-            launch_linear_prequant(m, L.v_proj, m->d_v);
-
-            full_attn_qknorm_rope_cache_kernel<<<20, 256, 0, m->stream>>>(
-                m->d_qkv, m->d_k, m->d_v, L.q_norm, L.k_norm, L.k_cache, L.v_cache, pos
-            );
-            full_attn_decode_kernel<<<16, 256, 0, m->stream>>>(
-                m->d_qkv, L.k_cache, L.v_cache, m->d_attn_out, pos + 1
-            );
-            quantize_x(m, m->d_attn_out, Qwen35Model::HIDDEN, (L.o_proj.dtype == 10) ? 64 : 128);
-            launch_linear_prequant(m, L.o_proj, m->d_proj);
-        }
-        residual_add_kernel<<<Qwen35Model::HIDDEN / 256, 256, 0, m->stream>>>(m->d_x, m->d_proj, Qwen35Model::HIDDEN);
-
-        // MLP (SwiGLU)
-        rmsnorm_gemma_kernel<<<1, 256, 0, m->stream>>>(m->d_x, L.post_attn_layernorm, m->d_norm, Qwen35Model::HIDDEN, Qwen35Model::RMS_EPS);
-        quantize_x(m, m->d_norm, Qwen35Model::HIDDEN, (L.gate_proj.dtype == 10) ? 64 : 128);
-        launch_linear_prequant(m, L.gate_proj, m->d_mlp_gate);
-        launch_linear_prequant(m, L.up_proj, m->d_mlp_up);
-        swiglu_kernel<<<Qwen35Model::INTER / 256, 256, 0, m->stream>>>(m->d_mlp_gate, m->d_mlp_up, Qwen35Model::INTER);
-        quantize_x(m, m->d_mlp_gate, Qwen35Model::INTER, (L.down_proj.dtype == 10) ? 64 : 128);
-        launch_linear_prequant(m, L.down_proj, m->d_proj);
-        residual_add_kernel<<<Qwen35Model::HIDDEN / 256, 256, 0, m->stream>>>(m->d_x, m->d_proj, Qwen35Model::HIDDEN);
+    if (exec_ref) {
+        cudaGraphLaunch(exec_ref, m->stream);
+    } else {
+        record_forward_kernels(m, want_logits);
     }
 
-    // 3. Final Norm + LM Head (only when requested)
-    if (compute_logits) {
-        rmsnorm_gemma_kernel<<<1, 256, 0, m->stream>>>(m->d_x, m->d_final_norm, m->d_norm, Qwen35Model::HIDDEN, Qwen35Model::RMS_EPS);
-        quantize_x(m, m->d_norm, Qwen35Model::HIDDEN, (m->lm_head.dtype == 10) ? 64 : 128);
-        launch_linear_prequant(m, m->lm_head, m->d_logits);
-        argmax_kernel<<<1, 256, 0, m->stream>>>(m->d_logits, Qwen35Model::VOCAB, m->d_next_tok);
-        cudaMemcpyAsync(m->h_tok_pinned, m->d_next_tok, sizeof(int32_t), cudaMemcpyDeviceToHost, m->stream);
-    }
-
-    cudaEventRecord(ev1, m->stream);
-    cudaEventSynchronize(ev1);
+    cudaEventRecord(m->ev1, m->stream);
+    cudaEventSynchronize(m->ev1);
     float ms = 0.0f;
-    cudaEventElapsedTime(&ms, ev0, ev1);
-    cudaEventDestroy(ev0);
-    cudaEventDestroy(ev1);
+    cudaEventElapsedTime(&ms, m->ev0, m->ev1);
 
     if (out_step_ms) *out_step_ms = ms;
-    if (out_next_token) *out_next_token = compute_logits ? *(m->h_tok_pinned) : -1;
+    if (out_next_token) *out_next_token = want_logits ? *(m->h_tok_pinned) : -1;
     return 0;
 }
 

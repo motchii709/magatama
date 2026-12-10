@@ -125,6 +125,40 @@ def pack_q3_dp4a_gpu(fin, data_off: int, st_dtype: str, shape: Tuple[int, ...], 
 
 
 @torch.no_grad()
+def pack_q2_dp4a_gpu(fin, data_off: int, st_dtype: str, shape: Tuple[int, ...], device: torch.device) -> bytes:
+    rows, cols = shape
+    elem_b = 2 if st_dtype in ("BF16", "F16") else 4
+    chunk = 16384
+    ql_parts, sc_parts = [], []
+    fin.seek(data_off)
+    for r0 in range(0, rows, chunk):
+        rc = min(chunk, rows - r0)
+        raw = fin.read(rc * cols * elem_b)
+        arr = raw_to_f32_np(raw, st_dtype, (rc, cols))
+        g = torch.from_numpy(arr).to(device=device, dtype=torch.float32).reshape(-1, 64)
+        amax = g.abs().amax(dim=1, keepdim=True)
+        s = torch.clamp(amax / 3.0, min=1e-8)
+        for _ in range(3):
+            u = torch.clamp(torch.round((g / s + 3.0) * 0.5), 0.0, 3.0)
+            c = 2.0 * u - 3.0
+            denom = (c * c).sum(dim=1, keepdim=True)
+            numer = (g * c).sum(dim=1, keepdim=True)
+            s = torch.where(denom > 1e-12, torch.clamp(numer / denom, min=1e-8), s)
+        scales_f16 = s.to(torch.float16).reshape(-1)
+        scales_eff = scales_f16.to(torch.float32)[:, None]
+        q = torch.clamp(torch.round((g / torch.clamp(scales_eff, min=1e-12) + 3.0) * 0.5), 0.0, 3.0).to(torch.int32)
+        q16 = q.reshape(-1, 4, 4)
+        ql = torch.zeros(q16.shape[0], dtype=torch.int32, device=device)
+        for sub in range(4):
+            for lane in range(4):
+                v = q16[:, sub, lane]
+                ql |= (v & 0x3) << (lane * 8 + sub * 2)
+        ql_parts.append(ql.cpu().numpy().view(np.uint32))
+        sc_parts.append(scales_f16.cpu().numpy())
+    return np.concatenate(ql_parts).tobytes() + np.concatenate(sc_parts).tobytes()
+
+
+@torch.no_grad()
 def pack_q8_0_gpu(fin, data_off: int, st_dtype: str, shape: Tuple[int, ...], device: torch.device) -> bytes:
     rows, cols = shape
     elem_b = 2 if st_dtype in ("BF16", "F16") else 4
@@ -145,7 +179,7 @@ def pack_q8_0_gpu(fin, data_off: int, st_dtype: str, shape: Tuple[int, ...], dev
     return np.concatenate(q_parts).tobytes() + np.concatenate(sc_parts).tobytes()
 
 
-def classify_tensor(name: str, shape: Tuple[int, ...]) -> Tuple[MgtmDtype, MgtmLocation, MgtmTensorRole, int] | None:
+def classify_tensor(name: str, shape: Tuple[int, ...], profile: str = "q4h") -> Tuple[MgtmDtype, MgtmLocation, MgtmTensorRole, int] | None:
     if name.startswith("model.visual.") or name.startswith("mtp."):
         return None
     layer_idx = -1
@@ -157,6 +191,8 @@ def classify_tensor(name: str, shape: Tuple[int, ...]) -> Tuple[MgtmDtype, MgtmL
         return (MgtmDtype.Q4_DP4A, MgtmLocation.DEVICE_VRAM, MgtmTensorRole.LM_HEAD, -1)
     if len(shape) == 2 and shape[0] >= 1024 and (shape[1] % 128 == 0):
         if ".mlp." in name:
+            if profile == "q4s" and 4 <= layer_idx <= 27:
+                return (MgtmDtype.Q2_DP4A, MgtmLocation.DEVICE_VRAM, MgtmTensorRole.BODY, layer_idx)
             return (MgtmDtype.Q3_DP4A, MgtmLocation.DEVICE_VRAM, MgtmTensorRole.BODY, layer_idx)
         return (MgtmDtype.Q4_DP4A, MgtmLocation.DEVICE_VRAM, MgtmTensorRole.BODY, layer_idx)
     if name.endswith(("A_log", "dt_bias", "linear_attn.norm.weight")):
@@ -168,6 +204,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-dir", type=Path, default=Path(r"E:\LLM\models\qwen3.5-9b"))
     ap.add_argument("--output", type=Path, default=Path(r"E:\LLM\models\qwen3.5-9b-magatama-q4h.mgtm"))
+    ap.add_argument("--profile", choices=["q4h", "q4s"], default="q4h")
     args = ap.parse_args()
 
     t0 = time.perf_counter()
@@ -183,7 +220,7 @@ def main() -> int:
             if k == "__metadata__":
                 continue
             shape = tuple(int(d) for d in info["shape"])
-            cls = classify_tensor(k, shape)
+            cls = classify_tensor(k, shape, args.profile)
             if cls is None:
                 continue
             dt, loc, role, lidx = cls
@@ -202,7 +239,7 @@ def main() -> int:
 
     meta = {
         "model_name": "Qwen/Qwen3.5-9B",
-        "quant_profile": "Q4_ATTN_LMHEAD_Q3_MLP_HYBRID",
+        "quant_profile": "Q4_ATTN_LMHEAD_Q3_EDGE_Q2_MID_MLP" if args.profile == "q4s" else "Q4_ATTN_LMHEAD_Q3_MLP_HYBRID",
         "vision_excluded": True,
         "mtp_included": False,
     }
@@ -252,6 +289,8 @@ def main() -> int:
                         payload = pack_q4_dp4a_gpu(fin, p["src_off"], p["st_dtype"], p["shape"], device)
                     elif dt == MgtmDtype.Q3_DP4A:
                         payload = pack_q3_dp4a_gpu(fin, p["src_off"], p["st_dtype"], p["shape"], device)
+                    elif dt == MgtmDtype.Q2_DP4A:
+                        payload = pack_q2_dp4a_gpu(fin, p["src_off"], p["st_dtype"], p["shape"], device)
                     elif dt == MgtmDtype.Q8_0:
                         payload = pack_q8_0_gpu(fin, p["src_off"], p["st_dtype"], p["shape"], device)
                     else:

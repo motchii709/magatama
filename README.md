@@ -10,9 +10,13 @@
 - **Custom `__dp4a` Quantization + GSQ-RCO**: `Q2_DP4A` (2.25 bpw, G=64), `Q3_DP4A` (3.125 bpw, G=128), `Q4_DP4A` (4.125 bpw, G=128), `embed_tokens` in `HOST_PINNED` `Q8_0`/`FP16`.
 
 ## Measured GTX 1650 (`sm_75`, CUDA 13.5) Kernel Results `[実測]`
-- **ptxas 0-byte spill CI gate**: **45/45** GEMM kernel instances + **6/6** DeltaNet kernel instances (`sm_75/sm_86/sm_89`) verified **0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads**.
+- **ptxas 0-byte spill CI gate**: **132/132** kernel instances (`sm_75/sm_86/sm_89`, including `gemv_dp4a_m1_kernel`, `gemm_dp4a_multirow_kernel`, fused norms/SwiGLU/attention, and DeltaNet) verified **0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads**.
 - **Bit-exact width invariance (`wide_check`)**: `width_diff = 0.0e+00` across all 15 `(Q2/Q3/Q4_DP4A × M=1,2,4,8,16)` configurations.
-- **Peak CUDA Graph throughput (`N=12288, K=4096`)**: `Q2_DP4A` `M=16`: **3.249 TOPS** (`0.0310 ms/tok`), `Q4_DP4A` `M=1`: **165.7 GB/s** (`0.1566 ms`).
+- **Peak `M=1` Decode GEMV (`N=12288, K=4096`, zero barriers / zero smem)**:
+  - `Q4_DP4A` `M=1`: **`170.8 GB/s`** (`0.1520 ms`, **89.0% of GTX 1650 192 GB/s GDDR6 theoretical peak**)
+  - `Q3_DP4A` `M=1`: **`170.5 GB/s`** (`0.1153 ms`, up +47.5% from `115.6 GB/s`)
+  - `Q2_DP4A` `M=1`: **`144.1 GB/s`** (`0.0982 ms`, `1.025 TOPS`)
+- **Peak Prefill GEMM (`N=12288, K=4096`)**: `Q2_DP4A` `M=16`: **3.249 TOPS** (`0.0310 ms/tok`).
 
 ## Quick Start
 ```powershell
@@ -56,17 +60,19 @@ python tools/convert_mgtm.py --model-dir E:\LLM\models\qwen3.5-9b --output E:\LL
 
 
 ### 4. Full 32-Layer End-to-End Text Generation (`magatama_model.cu` on GTX 1650 4 GB VRAM) `[実測]`
-- **ptxas 0-Spill CI Gate**: **126/126** kernel instances (`sm_75`, `sm_86`, `sm_89`) verified **0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads**.
-- **Recommended 4 GB VRAM Profile (`q4h`: `Q4_DP4A` Attention + `lm_head`, `Q3_DP4A` MLP, `Q8_0` Host Embed)**:
-  - **Size**: `4.266 GiB` total (`3,337.19 MiB` VRAM weights + `1,030.62 MiB` Host embed), `PASS [FULL-SHA256]` (`53de27b54176c25c...`).
-  - **Measured Speed (`ctx=1024`, full 32 layers)**: **Decode GPU = `23.60 tok/s` (`42.37 ms/tok`)**, **Decode Wall = `23.51 tok/s`**.
-  - **Verified English Output** (`"The capital of France is"`):
-    > `Paris, and it is also the largest city in France.`
-  - **Verified Japanese Chat Output** (`"こんにちは！自己紹介を短くお願いします。"`):
-    > `こんにちは！私は Qwen3.5 です。自己紹介を短く：私はアリババクラウドの Qwen3.5 です。<|im_end|>`
-- **Ultra-Low-VRAM Profiles (speed reference)**:
-  - `q3` (All-`Q3_DP4A`, `2,967.94 MiB` VRAM): **Decode GPU = `28.85 tok/s` (`34.66 ms/tok`)**.
-  - `v1` (`Q2_DP4A` MLP, `2,662.85 MiB` VRAM): **Decode GPU = `33.11 tok/s` (`ctx=4096`) / `35.93 tok/s` (`ctx=512`)**.
+- **ptxas 0-Spill CI Gate**: **132/132** kernel instances (`sm_75`, `sm_86`, `sm_89`) verified **0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads**.
+- **Optimizations**: Full 32-layer CUDA Graph capture (`cudaGraphLaunch`), dedicated zero-barrier / zero-smem `gemv_dp4a_m1_kernel` (`170.5–170.8 GB/s`), fused `residual + Gemma RMSNorm + Q8`, fused `SwiGLU + Q8`, fused `in_proj_a/b`, fused `DeltaNet/FullAttn + Q8`, and 2-stage multi-block `argmax`.
+
+| Profile | VRAM Weights | WDDM Free VRAM (`ctx=1024`) | Before (`075414e`) | After (CUDA Graph + `gemv_m1` + Fusion) | Gain | Coherence |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`q4h`** (`Q4` Attn+`lm_head`, `Q3` MLP) | `3,337.2 MiB` | `0.0 MiB` *(WDDM paging)* | `23.60 tok/s` (`42.37 ms`) | **`31.49–32.44 tok/s`** (`30.83–31.75 ms`) | **+37.5%** | **100% EN & JA** |
+| **`q3`** (All-`Q3_DP4A`) | `2,967.9 MiB` | `75.1 MiB` *(100% GDDR6)* | `28.85 tok/s` (`34.66 ms`) | **`45.81 tok/s`** (`21.83 ms`) | **+58.8%** | Speed ref |
+| **`v1`** (`Q2_DP4A` MLP) | `2,662.9 MiB` | `190.4 MiB` *(100% GDDR6)* | `33.11 tok/s` | **`53.86 tok/s`** (`18.57 ms`) | **+62.7%** | Speed ref |
+
+- **Verified `q4h` English Output** (`"The capital of France is"`, Prefill `33.59 tok/s`, Decode GPU `31.49 tok/s`):
+  > `Paris, and it is also the largest city in France.`
+- **Verified `q4h` Japanese Chat Output** (`"こんにちは！自己紹介を短くお願いします。"`, Prefill `34.55 tok/s`, Decode GPU `32.44 tok/s`):
+  > `こんにちは！私は Qwen3.5 です。自己紹介を短く：私はアリババクラウドの Qwen3.5 です。<|im_end|>`
 
 ```powershell
 # Convert recommended Q4-Attn/LMHead + Q3-MLP profile (~3.26 GiB VRAM)
