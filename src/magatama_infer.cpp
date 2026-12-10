@@ -966,6 +966,10 @@ int main(int argc, char** argv) {
         cleanup_all();
         return 1;
     }
+    if (dflash_handle) {
+        const bool need_m = (spec_mode == magatama::SpecMode::DSPARK || spec_mode == magatama::SpecMode::DFLY);
+        magatama_dflash_warmup(handle, dflash_handle, need_m ? 1 : 0);
+    }
     std::fflush(stdout);
 
     // Batched Prefill: greedy chunking over {16, 8, 4, 2, 1}

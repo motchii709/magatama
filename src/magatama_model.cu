@@ -15,10 +15,12 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -235,6 +237,9 @@ struct Qwen35Model {
     int32_t*        d_replay_n        = nullptr;
     int32_t*        h_replay_n_pin    = nullptr;
     cudaGraphExec_t rollback_graph_exec = nullptr;
+
+    std::atomic<bool> embed_preload_stop{false};
+    std::thread       embed_preload_thread;
 };
 
 static inline void swap_destroy_batch_graphs(Qwen35Model* m) {
@@ -1060,6 +1065,16 @@ MGTM_API int32_t magatama_model_load(
         m->host_map_handle  = hMap;
         m->host_map_base    = static_cast<uint8_t*>(base);
         m->h_host_slab      = m->host_map_base + map_delta;
+
+        // Hint Windows Memory Manager to sequentially prefetch embed_tokens into OS page cache
+        // (async, 0 bytes pagefile commit) so decode-time random token lookups avoid HDD page faults.
+        struct Win32MemRange { void* VirtualAddress; SIZE_T NumberOfBytes; };
+        using PFN_PrefetchVirtualMemory = BOOL (WINAPI*)(HANDLE, ULONG_PTR, Win32MemRange*, ULONG);
+        if (auto pfn = reinterpret_cast<PFN_PrefetchVirtualMemory>(
+                GetProcAddress(GetModuleHandleA("kernel32.dll"), "PrefetchVirtualMemory"))) {
+            Win32MemRange rng{ m->h_host_slab, (SIZE_T)hdr.host_size };
+            pfn(GetCurrentProcess(), 1, &rng, 0);
+        }
     }
 #else
     fp = std::fopen(mgtm_path, "rb");
@@ -1243,6 +1258,23 @@ MGTM_API int32_t magatama_model_load(
         out_info->host_embed_bytes = m->host_slab_bytes;
         out_info->free_vram_after_load = (uint64_t)free_b;
     }
+#ifdef _WIN32
+    {
+        const char* pe = std::getenv("MAGATAMA_PRELOAD_EMBED");
+        if (!pe || pe[0] != '0') {
+            const size_t host_sz = (size_t)hdr.host_size;
+            m->embed_preload_thread = std::thread([m, host_sz]() {
+                volatile uint8_t acc = 0;
+                const uint8_t* p = m->h_host_slab;
+                for (size_t off = 0; off < host_sz; off += 4096) {
+                    if (m->embed_preload_stop.load(std::memory_order_relaxed)) break;
+                    acc ^= p[off];
+                }
+                (void)acc;
+            });
+        }
+    }
+#endif
     *out_handle = m;
     return 0;
 }
@@ -1261,6 +1293,8 @@ MGTM_API void magatama_model_free(void* handle) {
     using namespace magatama;
     if (!handle) return;
     auto* m = static_cast<Qwen35Model*>(handle);
+    m->embed_preload_stop.store(true, std::memory_order_relaxed);
+    if (m->embed_preload_thread.joinable()) m->embed_preload_thread.join();
     if (m->graph_logits_exec) cudaGraphExecDestroy(m->graph_logits_exec);
     if (m->graph_nologits_exec) cudaGraphExecDestroy(m->graph_nologits_exec);
     swap_destroy_batch_graphs(m);

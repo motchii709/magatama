@@ -178,6 +178,11 @@ MGTM_API int32_t magatama_dflash_draft(
     float* out_draft_margins,
     float* out_draft_ms
 );
+MGTM_API int32_t magatama_dflash_warmup(
+    void* target_handle,
+    void* dflash_handle,
+    int32_t has_margins
+);
 
 #ifdef __cplusplus
 }

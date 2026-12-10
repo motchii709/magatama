@@ -395,7 +395,7 @@ MGTM_API int32_t magatama_dflash_load(
             forced_swap_k = 0;
         } else if (total_b <= (6ULL << 30)) {
             int fit_layers = 0;
-            uint64_t acc = 64ULL << 20;
+            uint64_t acc = 32ULL << 20;
             for (int l = DFlashDrafter::NUM_LAYERS - 1; l >= 0; --l) {
                 if (acc + group_bytes[l] <= free_b) { acc += group_bytes[l]; fit_layers++; }
                 else break;
@@ -562,6 +562,157 @@ MGTM_API int32_t magatama_dflash_load(
     return 0;
 }
 
+static inline void dflash_emit_ingest_body(
+    magatama::Qwen35Model* target,
+    magatama::DFlashDrafter* df,
+    int M_pad
+) {
+    using namespace magatama;
+    cudaStream_t stream = target->stream;
+    const int g_fc = (df->fc.dtype == 10) ? 64 : 128;
+
+    // 1. Concat 8 target taps [8, MAX_BATCH, 4096] -> [M_pad, 32768] Q8 -> fc [4096, 32768]
+    launch_dflash_concat8_quant(target, df, M_pad, g_fc);
+    launch_linear_prequant_m(target, df->fc, df->d_fc_q8, df->d_fc_s, df->d_ctx_feat, M_pad);
+
+    // 2. Standard RMSNorm (hidden_norm) -> target_hidden (FP32 in target->d_norm + Q8 in target->d_x_q8/s)
+    int g_cur = (df->layers[0].k_proj.dtype == 10) ? 64 : 128;
+    launch_dflash_rmsnorm_std_quant_batch(
+        target, df->d_ctx_feat, nullptr, df->hidden_norm, target->d_norm, M_pad, g_cur
+    );
+
+    // 3. Project target_hidden directly (NO input_layernorm) into each layer's draft KV cache
+    for (int l = 0; l < DFlashDrafter::NUM_LAYERS; ++l) {
+        const auto& L = df->layers[l];
+        const int g_k = (L.k_proj.dtype == 10) ? 64 : 128;
+        if (g_k != g_cur) {
+            quantize_x_batch(target, target->d_norm, M_pad, DFlashDrafter::HIDDEN, g_k);
+            g_cur = g_k;
+        }
+        launch_linear_prequant_m(target, L.k_proj, target->d_x_q8, target->d_x_s, df->d_df_k, M_pad);
+
+        const int g_v = (L.v_proj.dtype == 10) ? 64 : 128;
+        if (g_v != g_cur) {
+            quantize_x_batch(target, target->d_norm, M_pad, DFlashDrafter::HIDDEN, g_v);
+            g_cur = g_v;
+        }
+        launch_linear_prequant_m(target, L.v_proj, target->d_x_q8, target->d_x_s, df->d_df_v, M_pad);
+
+        dflash_kv_norm_rope_store_kernel<<<dim3(DFlashDrafter::KV_HEADS, M_pad), DFlashDrafter::HEAD_DIM, 0, stream>>>(
+            df->d_df_k, df->d_df_v, L.k_norm, L.k_cache, L.v_cache, df->d_pos_kv
+        );
+    }
+}
+
+static inline void dflash_emit_draft_layer(
+    magatama::Qwen35Model* target,
+    magatama::DFlashDrafter* df,
+    int block_size,
+    int l
+) {
+    using namespace magatama;
+    cudaStream_t stream = target->stream;
+    const auto& L = df->layers[l];
+    const float* prev_proj = (l == 0) ? nullptr : target->d_proj;
+
+    const int g_q = (L.q_proj.dtype == 10) ? 64 : 128;
+    const bool kv_diff = (L.k_proj.dtype != L.q_proj.dtype) || (L.v_proj.dtype != L.q_proj.dtype);
+    launch_dflash_rmsnorm_std_quant_batch(
+        target, df->d_df_x, prev_proj, L.input_layernorm,
+        kv_diff ? target->d_norm : nullptr, block_size, g_q
+    );
+    launch_linear_prequant_m(target, L.q_proj, target->d_x_q8, target->d_x_s, df->d_df_q, block_size);
+    if (L.k_proj.dtype != L.q_proj.dtype) {
+        quantize_x_batch(target, target->d_norm, block_size, DFlashDrafter::HIDDEN, (L.k_proj.dtype == 10) ? 64 : 128);
+    }
+    launch_linear_prequant_m(target, L.k_proj, target->d_x_q8, target->d_x_s, df->d_df_k, block_size);
+    if (L.v_proj.dtype != L.k_proj.dtype) {
+        quantize_x_batch(target, target->d_norm, block_size, DFlashDrafter::HIDDEN, (L.v_proj.dtype == 10) ? 64 : 128);
+    }
+    launch_linear_prequant_m(target, L.v_proj, target->d_x_q8, target->d_x_s, df->d_df_v, block_size);
+
+    dflash_qknorm_rope_cache_noise_kernel<<<dim3(DFlashDrafter::Q_HEADS + DFlashDrafter::KV_HEADS, block_size), DFlashDrafter::HEAD_DIM, 0, stream>>>(
+        df->d_df_q, df->d_df_k, df->d_df_v,
+        L.q_norm, L.k_norm, L.k_cache, L.v_cache,
+        df->d_pos_kv
+    );
+
+    const int g_o = (L.o_proj.dtype == 10) ? 64 : 128;
+    const int sw  = (l < 5) ? DFlashDrafter::SLIDING_WINDOW : 0;
+    dflash_noncausal_attn_quant_kernel<<<dim3(DFlashDrafter::Q_HEADS, block_size), DFlashDrafter::HEAD_DIM, 0, stream>>>(
+        df->d_df_q, L.k_cache, L.v_cache,
+        reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s,
+        g_o, df->d_pos_kv, sw
+    );
+    launch_linear_prequant_m(target, L.o_proj, target->d_x_q8, target->d_x_s, target->d_proj, block_size);
+
+    // SwiGLU MLP (fused residual add of o_proj into df->d_df_x)
+    const int g_mlp = (L.gate_proj.dtype == 10) ? 64 : 128;
+    const bool up_diff = (L.up_proj.dtype != L.gate_proj.dtype);
+    launch_dflash_rmsnorm_std_quant_batch(
+        target, df->d_df_x, target->d_proj, L.post_attn_layernorm,
+        up_diff ? target->d_norm : nullptr, block_size, g_mlp
+    );
+    launch_linear_prequant_m(target, L.gate_proj, target->d_x_q8, target->d_x_s, target->d_mlp_gate, block_size);
+    if (up_diff) {
+        quantize_x_batch(target, target->d_norm, block_size, DFlashDrafter::HIDDEN, (L.up_proj.dtype == 10) ? 64 : 128);
+    }
+    launch_linear_prequant_m(target, L.up_proj, target->d_x_q8, target->d_x_s, target->d_mlp_up, block_size);
+
+    const int g_dn = (L.down_proj.dtype == 10) ? 64 : 128;
+    swiglu_quant_q8_batch_kernel<<<dim3(DFlashDrafter::INTER / g_dn, block_size), g_dn, 0, stream>>>(
+        target->d_mlp_gate, target->d_mlp_up,
+        reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s, g_dn
+    );
+    launch_linear_prequant_m(target, L.down_proj, target->d_x_q8, target->d_x_s, target->d_proj, block_size);
+}
+
+static inline void dflash_emit_draft_tail(
+    magatama::Qwen35Model* target,
+    magatama::DFlashDrafter* df,
+    int block_size,
+    int has_margins,
+    int start_layer
+) {
+    using namespace magatama;
+    cudaStream_t stream = target->stream;
+    for (int l = start_layer; l < DFlashDrafter::NUM_LAYERS; ++l) {
+        dflash_emit_draft_layer(target, df, block_size, l);
+    }
+
+    // 3. Final standard RMSNorm (fused residual add) -> target->lm_head
+    const int g_lm = (target->lm_head.dtype == 10) ? 64 : 128;
+    launch_dflash_rmsnorm_std_quant_batch(
+        target, df->d_df_x, target->d_proj, df->norm, nullptr, block_size, g_lm
+    );
+
+    if (!has_margins) {
+        launch_linear_prequant_m_argmax(target, target->lm_head, target->d_x_q8, target->d_x_s, target->d_next_tok, block_size);
+    } else {
+        for (int c = 0; c < block_size; c += Qwen35Model::LM_CHUNK) {
+            int mc = (block_size - c < Qwen35Model::LM_CHUNK) ? (block_size - c) : Qwen35Model::LM_CHUNK;
+            const int4*  q8_c = target->d_x_q8 + (size_t)c * (DFlashDrafter::HIDDEN / 16);
+            const float* s_c  = target->d_x_s  + (size_t)c * (DFlashDrafter::HIDDEN / g_lm);
+            launch_linear_prequant_m(target, target->lm_head, q8_c, s_c, target->d_logits, mc);
+
+            for (int r = 0; r < mc; ++r) {
+                int row = c + r;
+                if (row == 0) continue;
+                int out_idx = row - 1;
+                argmax_top2_stage1_kernel<<<28, 256, 0, stream>>>(
+                    target->d_logits + (size_t)r * Qwen35Model::VOCAB,
+                    Qwen35Model::VOCAB,
+                    target->d_arg_v, target->d_arg_i, df->d_arg_v2
+                );
+                argmax_top2_stage2_kernel<<<1, 32, 0, stream>>>(
+                    target->d_arg_v, target->d_arg_i, df->d_arg_v2, 28,
+                    target->d_next_tok + out_idx, df->d_out_margins + out_idx
+                );
+            }
+        }
+    }
+}
+
 MGTM_API int32_t magatama_dflash_ingest_ctx(
     void* target_handle,
     void* dflash_handle,
@@ -582,46 +733,11 @@ MGTM_API int32_t magatama_dflash_ingest_ctx(
     cudaStream_t stream = target->stream;
     const int M_pad = dflash_pad_m(num_tokens);
     const int m_idx = (M_pad == 1) ? 0 : (M_pad == 2 ? 1 : (M_pad == 4 ? 2 : (M_pad == 8 ? 3 : 4)));
-    const int g_fc  = (df->fc.dtype == 10) ? 64 : 128;
-
-    auto emit_ingest_body = [&]() {
-        // 1. Concat 8 target taps [8, MAX_BATCH, 4096] -> [M_pad, 32768] Q8 -> fc [4096, 32768]
-        launch_dflash_concat8_quant(target, df, M_pad, g_fc);
-        launch_linear_prequant_m(target, df->fc, df->d_fc_q8, df->d_fc_s, df->d_ctx_feat, M_pad);
-
-        // 2. Standard RMSNorm (hidden_norm) -> target_hidden (FP32 in target->d_norm + Q8 in target->d_x_q8/s)
-        int g_cur = (df->layers[0].k_proj.dtype == 10) ? 64 : 128;
-        launch_dflash_rmsnorm_std_quant_batch(
-            target, df->d_ctx_feat, nullptr, df->hidden_norm, target->d_norm, M_pad, g_cur
-        );
-
-        // 3. Project target_hidden directly (NO input_layernorm) into each layer's draft KV cache
-        for (int l = 0; l < DFlashDrafter::NUM_LAYERS; ++l) {
-            const auto& L = df->layers[l];
-            const int g_k = (L.k_proj.dtype == 10) ? 64 : 128;
-            if (g_k != g_cur) {
-                quantize_x_batch(target, target->d_norm, M_pad, DFlashDrafter::HIDDEN, g_k);
-                g_cur = g_k;
-            }
-            launch_linear_prequant_m(target, L.k_proj, target->d_x_q8, target->d_x_s, df->d_df_k, M_pad);
-
-            const int g_v = (L.v_proj.dtype == 10) ? 64 : 128;
-            if (g_v != g_cur) {
-                quantize_x_batch(target, target->d_norm, M_pad, DFlashDrafter::HIDDEN, g_v);
-                g_cur = g_v;
-            }
-            launch_linear_prequant_m(target, L.v_proj, target->d_x_q8, target->d_x_s, df->d_df_v, M_pad);
-
-            dflash_kv_norm_rope_store_kernel<<<dim3(DFlashDrafter::KV_HEADS, M_pad), DFlashDrafter::HEAD_DIM, 0, stream>>>(
-                df->d_df_k, df->d_df_v, L.k_norm, L.k_cache, L.v_cache, df->d_pos_kv
-            );
-        }
-    };
 
     if (!df->ingest_graph_exec[m_idx]) {
         cudaGraph_t graph = nullptr;
         if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-            emit_ingest_body();
+            dflash_emit_ingest_body(target, df, M_pad);
             if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph != nullptr) {
                 cudaGraphInstantiate(&df->ingest_graph_exec[m_idx], graph, nullptr, nullptr, 0);
                 cudaGraphDestroy(graph);
@@ -636,7 +752,7 @@ MGTM_API int32_t magatama_dflash_ingest_ctx(
     if (df->ingest_graph_exec[m_idx]) {
         cudaGraphLaunch(df->ingest_graph_exec[m_idx], stream);
     } else {
-        emit_ingest_body();
+        dflash_emit_ingest_body(target, df, M_pad);
     }
 
     df->kv_len += num_tokens;
@@ -670,104 +786,11 @@ MGTM_API int32_t magatama_dflash_draft(
     const int b_idx       = (block_size == 4) ? 0 : (block_size == 8 ? 1 : 2);
     const int has_margins = out_draft_margins ? 1 : 0;
 
-    auto emit_draft_layer = [&](int l) {
-        const auto& L = df->layers[l];
-        const float* prev_proj = (l == 0) ? nullptr : target->d_proj;
-
-        const int g_q = (L.q_proj.dtype == 10) ? 64 : 128;
-        const bool kv_diff = (L.k_proj.dtype != L.q_proj.dtype) || (L.v_proj.dtype != L.q_proj.dtype);
-        launch_dflash_rmsnorm_std_quant_batch(
-            target, df->d_df_x, prev_proj, L.input_layernorm,
-            kv_diff ? target->d_norm : nullptr, block_size, g_q
-        );
-        launch_linear_prequant_m(target, L.q_proj, target->d_x_q8, target->d_x_s, df->d_df_q, block_size);
-        if (L.k_proj.dtype != L.q_proj.dtype) {
-            quantize_x_batch(target, target->d_norm, block_size, DFlashDrafter::HIDDEN, (L.k_proj.dtype == 10) ? 64 : 128);
-        }
-        launch_linear_prequant_m(target, L.k_proj, target->d_x_q8, target->d_x_s, df->d_df_k, block_size);
-        if (L.v_proj.dtype != L.k_proj.dtype) {
-            quantize_x_batch(target, target->d_norm, block_size, DFlashDrafter::HIDDEN, (L.v_proj.dtype == 10) ? 64 : 128);
-        }
-        launch_linear_prequant_m(target, L.v_proj, target->d_x_q8, target->d_x_s, df->d_df_v, block_size);
-
-        dflash_qknorm_rope_cache_noise_kernel<<<dim3(DFlashDrafter::Q_HEADS + DFlashDrafter::KV_HEADS, block_size), DFlashDrafter::HEAD_DIM, 0, stream>>>(
-            df->d_df_q, df->d_df_k, df->d_df_v,
-            L.q_norm, L.k_norm, L.k_cache, L.v_cache,
-            df->d_pos_kv
-        );
-
-        const int g_o = (L.o_proj.dtype == 10) ? 64 : 128;
-        const int sw  = (l < 5) ? DFlashDrafter::SLIDING_WINDOW : 0;
-        dflash_noncausal_attn_quant_kernel<<<dim3(DFlashDrafter::Q_HEADS, block_size), DFlashDrafter::HEAD_DIM, 0, stream>>>(
-            df->d_df_q, L.k_cache, L.v_cache,
-            reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s,
-            g_o, df->d_pos_kv, sw
-        );
-        launch_linear_prequant_m(target, L.o_proj, target->d_x_q8, target->d_x_s, target->d_proj, block_size);
-
-        // SwiGLU MLP (fused residual add of o_proj into df->d_df_x)
-        const int g_mlp = (L.gate_proj.dtype == 10) ? 64 : 128;
-        const bool up_diff = (L.up_proj.dtype != L.gate_proj.dtype);
-        launch_dflash_rmsnorm_std_quant_batch(
-            target, df->d_df_x, target->d_proj, L.post_attn_layernorm,
-            up_diff ? target->d_norm : nullptr, block_size, g_mlp
-        );
-        launch_linear_prequant_m(target, L.gate_proj, target->d_x_q8, target->d_x_s, target->d_mlp_gate, block_size);
-        if (up_diff) {
-            quantize_x_batch(target, target->d_norm, block_size, DFlashDrafter::HIDDEN, (L.up_proj.dtype == 10) ? 64 : 128);
-        }
-        launch_linear_prequant_m(target, L.up_proj, target->d_x_q8, target->d_x_s, target->d_mlp_up, block_size);
-
-        const int g_dn = (L.down_proj.dtype == 10) ? 64 : 128;
-        swiglu_quant_q8_batch_kernel<<<dim3(DFlashDrafter::INTER / g_dn, block_size), g_dn, 0, stream>>>(
-            target->d_mlp_gate, target->d_mlp_up,
-            reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s, g_dn
-        );
-        launch_linear_prequant_m(target, L.down_proj, target->d_x_q8, target->d_x_s, target->d_proj, block_size);
-    };
-
-    auto emit_draft_tail = [&](int start_layer) {
-        for (int l = start_layer; l < DFlashDrafter::NUM_LAYERS; ++l) emit_draft_layer(l);
-
-        // 3. Final standard RMSNorm (fused residual add) -> target->lm_head
-        const int g_lm = (target->lm_head.dtype == 10) ? 64 : 128;
-        launch_dflash_rmsnorm_std_quant_batch(
-            target, df->d_df_x, target->d_proj, df->norm, nullptr, block_size, g_lm
-        );
-
-        if (!has_margins) {
-            // Fast single-pass fused lm_head + argmax (1x weight read for any block_size, 0 d_logits writes!)
-            launch_linear_prequant_m_argmax(target, target->lm_head, target->d_x_q8, target->d_x_s, target->d_next_tok, block_size);
-        } else {
-            for (int c = 0; c < block_size; c += Qwen35Model::LM_CHUNK) {
-                int mc = (block_size - c < Qwen35Model::LM_CHUNK) ? (block_size - c) : Qwen35Model::LM_CHUNK;
-                const int4*  q8_c = target->d_x_q8 + (size_t)c * (DFlashDrafter::HIDDEN / 16);
-                const float* s_c  = target->d_x_s  + (size_t)c * (DFlashDrafter::HIDDEN / g_lm);
-                launch_linear_prequant_m(target, target->lm_head, q8_c, s_c, target->d_logits, mc);
-
-                for (int r = 0; r < mc; ++r) {
-                    int row = c + r;
-                    if (row == 0) continue; // Row 0 is the anchor token; draft tokens are rows 1..block_size-1
-                    int out_idx = row - 1;
-                    argmax_top2_stage1_kernel<<<28, 256, 0, stream>>>(
-                        target->d_logits + (size_t)r * Qwen35Model::VOCAB,
-                        Qwen35Model::VOCAB,
-                        target->d_arg_v, target->d_arg_i, df->d_arg_v2
-                    );
-                    argmax_top2_stage2_kernel<<<1, 32, 0, stream>>>(
-                        target->d_arg_v, target->d_arg_i, df->d_arg_v2, 28,
-                        target->d_next_tok + out_idx, df->d_out_margins + out_idx
-                    );
-                }
-            }
-        }
-    };
-
     if (df->swap_k <= 0) {
         if (!df->draft_graph_exec[b_idx][has_margins]) {
             cudaGraph_t graph = nullptr;
             if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                emit_draft_tail(0);
+                dflash_emit_draft_tail(target, df, block_size, has_margins, 0);
                 if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph != nullptr) {
                     cudaGraphInstantiate(&df->draft_graph_exec[b_idx][has_margins], graph, nullptr, nullptr, 0);
                     cudaGraphDestroy(graph);
@@ -779,7 +802,7 @@ MGTM_API int32_t magatama_dflash_draft(
             if (!df->draft_swap_layer_graph[b_idx][l]) {
                 cudaGraph_t graph = nullptr;
                 if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                    emit_draft_layer(l);
+                    dflash_emit_draft_layer(target, df, block_size, l);
                     if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph != nullptr) {
                         cudaGraphInstantiate(&df->draft_swap_layer_graph[b_idx][l], graph, nullptr, nullptr, 0);
                         cudaGraphDestroy(graph);
@@ -790,7 +813,7 @@ MGTM_API int32_t magatama_dflash_draft(
         if (!df->draft_swap_suffix_graph[b_idx][has_margins]) {
             cudaGraph_t graph = nullptr;
             if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                emit_draft_tail(df->swap_k);
+                dflash_emit_draft_tail(target, df, block_size, has_margins, df->swap_k);
                 if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph != nullptr) {
                     cudaGraphInstantiate(&df->draft_swap_suffix_graph[b_idx][has_margins], graph, nullptr, nullptr, 0);
                     cudaGraphDestroy(graph);
@@ -828,7 +851,7 @@ MGTM_API int32_t magatama_dflash_draft(
         if (df->draft_graph_exec[b_idx][has_margins]) {
             cudaGraphLaunch(df->draft_graph_exec[b_idx][has_margins], stream);
         } else {
-            emit_draft_tail(0);
+            dflash_emit_draft_tail(target, df, block_size, has_margins, 0);
         }
     } else {
         // Run swapped DFlash layers 0..swap_k-1, immediately pipelining Target restore on copy_stream!
@@ -836,7 +859,7 @@ MGTM_API int32_t magatama_dflash_draft(
             if (df->draft_swap_layer_graph[b_idx][l]) {
                 cudaGraphLaunch(df->draft_swap_layer_graph[b_idx][l], stream);
             } else {
-                emit_draft_layer(l);
+                dflash_emit_draft_layer(target, df, block_size, l);
             }
             cudaEventRecord(target->ev_dflash_layer_done[l], stream);
             cudaStreamWaitEvent(target->copy_stream, target->ev_dflash_layer_done[l], 0);
@@ -852,7 +875,7 @@ MGTM_API int32_t magatama_dflash_draft(
         if (df->draft_swap_suffix_graph[b_idx][has_margins]) {
             cudaGraphLaunch(df->draft_swap_suffix_graph[b_idx][has_margins], stream);
         } else {
-            emit_draft_tail(df->swap_k);
+            dflash_emit_draft_tail(target, df, block_size, has_margins, df->swap_k);
         }
     }
 
@@ -874,6 +897,130 @@ MGTM_API int32_t magatama_dflash_draft(
         float ms = 0.0f;
         cudaEventElapsedTime(&ms, df->ev0, df->ev1);
         *out_draft_ms = ms;
+    }
+    return 0;
+}
+
+MGTM_API int32_t magatama_dflash_warmup(
+    void* target_handle,
+    void* dflash_handle,
+    int32_t has_margins
+) {
+    using namespace magatama;
+    if (!target_handle || !dflash_handle) return -1;
+    auto* target = static_cast<Qwen35Model*>(target_handle);
+    auto* df     = static_cast<DFlashDrafter*>(dflash_handle);
+    cudaStream_t stream = target->stream;
+    const int hm = has_margins ? 1 : 0;
+
+    // 1. Pre-capture Target batch graphs for M in {1, 2, 4, 8, 16} (both wl=0 for prefill/rollback and wl=1 for verify)
+    const int ht_i = (target->num_taps > 0 && target->d_tap_buf != nullptr) ? 1 : 0;
+    const int sd_i = (target->d_dn_qkv_save != nullptr && target->d_dn_ab_save != nullptr) ? 1 : 0;
+    const int m_list[5]  = {1, 2, 4, 8, 16};
+    const int mi_list[5] = {0, 1, 2, 3, 4};
+    for (int k = 0; k < 5; ++k) {
+        int M = m_list[k];
+        int m_idx = mi_list[k];
+        const int wl_max = (M == 16) ? 1 : 2;
+        for (int wl_i = 0; wl_i < wl_max; ++wl_i) {
+            const bool want_l = (wl_i != 0);
+            if (target->swap_k <= 0) {
+                cudaGraphExec_t& exec_ref = target->batch_graph_exec[m_idx][wl_i][ht_i][sd_i];
+                if (!exec_ref) {
+                    cudaGraph_t graph = nullptr;
+                    if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                        record_forward_batch_range(target, 0, Qwen35Model::NUM_LAYERS, M, want_l, sd_i != 0);
+                        if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph) {
+                            cudaGraphInstantiate(&exec_ref, graph, nullptr, nullptr, 0);
+                            cudaGraphDestroy(graph);
+                        }
+                    }
+                }
+            } else {
+                for (int s = 0; s < target->swap_k; ++s) {
+                    cudaGraphExec_t& lg = target->batch_swap_layer_graph[m_idx][s][ht_i][sd_i];
+                    if (!lg) {
+                        cudaGraph_t graph = nullptr;
+                        if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                            record_forward_batch_range(target, s, s + 1, M, false, sd_i != 0);
+                            if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph) {
+                                cudaGraphInstantiate(&lg, graph, nullptr, nullptr, 0);
+                                cudaGraphDestroy(graph);
+                            }
+                        }
+                    }
+                }
+                cudaGraphExec_t& sg = target->batch_swap_suffix_graph[m_idx][wl_i][ht_i][sd_i];
+                if (!sg) {
+                    cudaGraph_t graph = nullptr;
+                    if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                        record_forward_batch_range(target, target->swap_k, Qwen35Model::NUM_LAYERS, M, want_l, sd_i != 0);
+                        if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph) {
+                            cudaGraphInstantiate(&sg, graph, nullptr, nullptr, 0);
+                            cudaGraphDestroy(graph);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Pre-capture DFlash ingest graphs for M_pad in {1, 2, 4, 8, 16}
+    if (target->d_tap_buf && target->num_taps >= DFlashDrafter::NUM_TAPS) {
+        const int mp_list[5] = {1, 2, 4, 8, 16};
+        for (int m_idx = 0; m_idx < 5; ++m_idx) {
+            if (!df->ingest_graph_exec[m_idx]) {
+                cudaGraph_t graph = nullptr;
+                if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                    dflash_emit_ingest_body(target, df, mp_list[m_idx]);
+                    if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph != nullptr) {
+                        cudaGraphInstantiate(&df->ingest_graph_exec[m_idx], graph, nullptr, nullptr, 0);
+                        cudaGraphDestroy(graph);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Pre-capture DFlash draft graphs for block_size in {4, 8}
+    const int bs_list[2] = {4, 8};
+    for (int b_idx = 0; b_idx < 2; ++b_idx) {
+        int block_size = bs_list[b_idx];
+        if (df->swap_k <= 0) {
+            if (!df->draft_graph_exec[b_idx][hm]) {
+                cudaGraph_t graph = nullptr;
+                if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                    dflash_emit_draft_tail(target, df, block_size, hm, 0);
+                    if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph != nullptr) {
+                        cudaGraphInstantiate(&df->draft_graph_exec[b_idx][hm], graph, nullptr, nullptr, 0);
+                        cudaGraphDestroy(graph);
+                    }
+                }
+            }
+        } else {
+            for (int l = 0; l < df->swap_k; ++l) {
+                if (!df->draft_swap_layer_graph[b_idx][l]) {
+                    cudaGraph_t graph = nullptr;
+                    if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                        dflash_emit_draft_layer(target, df, block_size, l);
+                        if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph != nullptr) {
+                            cudaGraphInstantiate(&df->draft_swap_layer_graph[b_idx][l], graph, nullptr, nullptr, 0);
+                            cudaGraphDestroy(graph);
+                        }
+                    }
+                }
+            }
+            if (!df->draft_swap_suffix_graph[b_idx][hm]) {
+                cudaGraph_t graph = nullptr;
+                if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                    dflash_emit_draft_tail(target, df, block_size, hm, df->swap_k);
+                    if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph != nullptr) {
+                        cudaGraphInstantiate(&df->draft_swap_suffix_graph[b_idx][hm], graph, nullptr, nullptr, 0);
+                        cudaGraphDestroy(graph);
+                    }
+                }
+            }
+        }
     }
     return 0;
 }
