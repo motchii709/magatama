@@ -71,6 +71,9 @@ struct DFlashDrafter {
     float* d_arg_v2         = nullptr; // [32]
     float* d_out_margins    = nullptr; // [16]
     float* h_margins_pinned = nullptr; // [16]
+    int32_t* d_pos_kv       = nullptr; // [3] = {pos, kv_len, total_kv_len}
+    int32_t* h_pos_kv_pin   = nullptr; // [3]
+    cudaGraphExec_t draft_graph_exec[3][2] = {}; // [b_idx: 4/8/16][has_margins: 0/1]
 
     cudaEvent_t ev0 = nullptr;
     cudaEvent_t ev1 = nullptr;
@@ -174,6 +177,13 @@ MGTM_API void magatama_dflash_free(void* dflash_handle) {
     if (df->d_arg_v2) cudaFree(df->d_arg_v2);
     if (df->d_out_margins) cudaFree(df->d_out_margins);
     if (df->h_margins_pinned) cudaFreeHost(df->h_margins_pinned);
+    if (df->d_pos_kv) cudaFree(df->d_pos_kv);
+    if (df->h_pos_kv_pin) cudaFreeHost(df->h_pos_kv_pin);
+    for (int b = 0; b < 3; ++b) {
+        for (int m = 0; m < 2; ++m) {
+            if (df->draft_graph_exec[b][m]) cudaGraphExecDestroy(df->draft_graph_exec[b][m]);
+        }
+    }
     delete df;
 }
 
@@ -421,7 +431,112 @@ MGTM_API int32_t magatama_dflash_draft(
     if (df->kv_len + block_size > df->max_ctx) return -5;
 
     cudaStream_t stream = target->stream;
-    cudaEventRecord(df->ev0, stream);
+    const int num_drafts  = block_size - 1;
+    const int b_idx       = (block_size == 4) ? 0 : (block_size == 8 ? 1 : 2);
+    const int has_margins = out_draft_margins ? 1 : 0;
+
+    auto emit_draft_body = [&]() {
+        // 2. 6-layer non-causal DFlash transformer block (zero-cost temporary noise KV at kv_len..kv_len+B-1)
+        for (int l = 0; l < DFlashDrafter::NUM_LAYERS; ++l) {
+            const auto& L = df->layers[l];
+            const float* prev_proj = (l == 0) ? nullptr : target->d_proj;
+
+            const int g_q = (L.q_proj.dtype == 10) ? 64 : 128;
+            const bool kv_diff = (L.k_proj.dtype != L.q_proj.dtype) || (L.v_proj.dtype != L.q_proj.dtype);
+            launch_dflash_rmsnorm_std_quant_batch(
+                target, df->d_df_x, prev_proj, L.input_layernorm,
+                kv_diff ? target->d_norm : nullptr, block_size, g_q
+            );
+            launch_linear_prequant_m(target, L.q_proj, target->d_x_q8, target->d_x_s, df->d_df_q, block_size);
+            if (L.k_proj.dtype != L.q_proj.dtype) {
+                quantize_x_batch(target, target->d_norm, block_size, DFlashDrafter::HIDDEN, (L.k_proj.dtype == 10) ? 64 : 128);
+            }
+            launch_linear_prequant_m(target, L.k_proj, target->d_x_q8, target->d_x_s, df->d_df_k, block_size);
+            if (L.v_proj.dtype != L.k_proj.dtype) {
+                quantize_x_batch(target, target->d_norm, block_size, DFlashDrafter::HIDDEN, (L.v_proj.dtype == 10) ? 64 : 128);
+            }
+            launch_linear_prequant_m(target, L.v_proj, target->d_x_q8, target->d_x_s, df->d_df_v, block_size);
+
+            dflash_qknorm_rope_cache_noise_kernel<<<dim3(DFlashDrafter::Q_HEADS + DFlashDrafter::KV_HEADS, block_size), DFlashDrafter::HEAD_DIM, 0, stream>>>(
+                df->d_df_q, df->d_df_k, df->d_df_v,
+                L.q_norm, L.k_norm, L.k_cache, L.v_cache,
+                df->d_pos_kv
+            );
+
+            const int g_o = (L.o_proj.dtype == 10) ? 64 : 128;
+            const int sw  = (l < 5) ? DFlashDrafter::SLIDING_WINDOW : 0;
+            dflash_noncausal_attn_quant_kernel<<<dim3(DFlashDrafter::Q_HEADS, block_size), DFlashDrafter::HEAD_DIM, 0, stream>>>(
+                df->d_df_q, L.k_cache, L.v_cache,
+                reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s,
+                g_o, df->d_pos_kv, sw
+            );
+            launch_linear_prequant_m(target, L.o_proj, target->d_x_q8, target->d_x_s, target->d_proj, block_size);
+
+            // SwiGLU MLP (fused residual add of o_proj into df->d_df_x)
+            const int g_mlp = (L.gate_proj.dtype == 10) ? 64 : 128;
+            const bool up_diff = (L.up_proj.dtype != L.gate_proj.dtype);
+            launch_dflash_rmsnorm_std_quant_batch(
+                target, df->d_df_x, target->d_proj, L.post_attn_layernorm,
+                up_diff ? target->d_norm : nullptr, block_size, g_mlp
+            );
+            launch_linear_prequant_m(target, L.gate_proj, target->d_x_q8, target->d_x_s, target->d_mlp_gate, block_size);
+            if (up_diff) {
+                quantize_x_batch(target, target->d_norm, block_size, DFlashDrafter::HIDDEN, (L.up_proj.dtype == 10) ? 64 : 128);
+            }
+            launch_linear_prequant_m(target, L.up_proj, target->d_x_q8, target->d_x_s, target->d_mlp_up, block_size);
+
+            const int g_dn = (L.down_proj.dtype == 10) ? 64 : 128;
+            swiglu_quant_q8_batch_kernel<<<dim3(DFlashDrafter::INTER / g_dn, block_size), g_dn, 0, stream>>>(
+                target->d_mlp_gate, target->d_mlp_up,
+                reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s, g_dn
+            );
+            launch_linear_prequant_m(target, L.down_proj, target->d_x_q8, target->d_x_s, target->d_proj, block_size);
+        }
+
+        // 3. Final standard RMSNorm (fused residual add) -> target->lm_head
+        const int g_lm = (target->lm_head.dtype == 10) ? 64 : 128;
+        launch_dflash_rmsnorm_std_quant_batch(
+            target, df->d_df_x, target->d_proj, df->norm, nullptr, block_size, g_lm
+        );
+
+        if (!has_margins) {
+            // Fast single-pass fused lm_head + argmax (1x weight read for any block_size, 0 d_logits writes!)
+            launch_linear_prequant_m_argmax(target, target->lm_head, target->d_x_q8, target->d_x_s, target->d_next_tok, block_size);
+        } else {
+            for (int c = 0; c < block_size; c += Qwen35Model::LM_CHUNK) {
+                int mc = (block_size - c < Qwen35Model::LM_CHUNK) ? (block_size - c) : Qwen35Model::LM_CHUNK;
+                const int4*  q8_c = target->d_x_q8 + (size_t)c * (DFlashDrafter::HIDDEN / 16);
+                const float* s_c  = target->d_x_s  + (size_t)c * (DFlashDrafter::HIDDEN / g_lm);
+                launch_linear_prequant_m(target, target->lm_head, q8_c, s_c, target->d_logits, mc);
+
+                for (int r = 0; r < mc; ++r) {
+                    int row = c + r;
+                    if (row == 0) continue; // Row 0 is the anchor token; draft tokens are rows 1..block_size-1
+                    int out_idx = row - 1;
+                    argmax_top2_stage1_kernel<<<28, 256, 0, stream>>>(
+                        target->d_logits + (size_t)r * Qwen35Model::VOCAB,
+                        Qwen35Model::VOCAB,
+                        target->d_arg_v, target->d_arg_i, df->d_arg_v2
+                    );
+                    argmax_top2_stage2_kernel<<<1, 32, 0, stream>>>(
+                        target->d_arg_v, target->d_arg_i, df->d_arg_v2, 28,
+                        target->d_next_tok + out_idx, df->d_out_margins + out_idx
+                    );
+                }
+            }
+        }
+    };
+
+    if (!df->draft_graph_exec[b_idx][has_margins]) {
+        cudaGraph_t graph = nullptr;
+        if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal) == cudaSuccess) {
+            emit_draft_body();
+            if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph != nullptr) {
+                cudaGraphInstantiate(&df->draft_graph_exec[b_idx][has_margins], graph, nullptr, nullptr, 0);
+                cudaGraphDestroy(graph);
+            }
+        }
+    }
 
     // 1. Build noise block embeddings [anchor_token, MASK, MASK, ..., MASK] on CPU -> H2D
     dflash_dequant_embed_row(target, anchor_token, target->h_embed_pinned);
@@ -434,103 +549,30 @@ MGTM_API int32_t magatama_dflash_draft(
             DFlashDrafter::HIDDEN * sizeof(float)
         );
     }
+    df->h_pos_kv_pin[0] = pos;
+    df->h_pos_kv_pin[1] = df->kv_len;
+    df->h_pos_kv_pin[2] = df->kv_len + block_size;
+
+    cudaEventRecord(df->ev0, stream);
+    cudaMemcpyAsync(
+        df->d_pos_kv, df->h_pos_kv_pin, 3 * sizeof(int32_t),
+        cudaMemcpyHostToDevice, stream
+    );
     cudaMemcpyAsync(
         df->d_df_x, target->h_embed_pinned,
         (size_t)block_size * DFlashDrafter::HIDDEN * sizeof(float),
         cudaMemcpyHostToDevice, stream
     );
 
-    // 2. 6-layer non-causal DFlash transformer block (zero-cost temporary noise KV at kv_len..kv_len+B-1)
-    const int total_kv_len = df->kv_len + block_size;
-    for (int l = 0; l < DFlashDrafter::NUM_LAYERS; ++l) {
-        const auto& L = df->layers[l];
-        const float* prev_proj = (l == 0) ? nullptr : target->d_proj;
-
-        const int g_q = (L.q_proj.dtype == 10) ? 64 : 128;
-        const bool kv_diff = (L.k_proj.dtype != L.q_proj.dtype) || (L.v_proj.dtype != L.q_proj.dtype);
-        launch_dflash_rmsnorm_std_quant_batch(
-            target, df->d_df_x, prev_proj, L.input_layernorm,
-            kv_diff ? target->d_norm : nullptr, block_size, g_q
-        );
-        launch_linear_prequant_m(target, L.q_proj, target->d_x_q8, target->d_x_s, df->d_df_q, block_size);
-        if (L.k_proj.dtype != L.q_proj.dtype) {
-            quantize_x_batch(target, target->d_norm, block_size, DFlashDrafter::HIDDEN, (L.k_proj.dtype == 10) ? 64 : 128);
-        }
-        launch_linear_prequant_m(target, L.k_proj, target->d_x_q8, target->d_x_s, df->d_df_k, block_size);
-        if (L.v_proj.dtype != L.k_proj.dtype) {
-            quantize_x_batch(target, target->d_norm, block_size, DFlashDrafter::HIDDEN, (L.v_proj.dtype == 10) ? 64 : 128);
-        }
-        launch_linear_prequant_m(target, L.v_proj, target->d_x_q8, target->d_x_s, df->d_df_v, block_size);
-
-        dflash_qknorm_rope_cache_noise_kernel<<<dim3(DFlashDrafter::Q_HEADS + DFlashDrafter::KV_HEADS, block_size), DFlashDrafter::HEAD_DIM, 0, stream>>>(
-            df->d_df_q, df->d_df_k, df->d_df_v,
-            L.q_norm, L.k_norm, L.k_cache, L.v_cache,
-            pos, df->kv_len
-        );
-
-        const int g_o = (L.o_proj.dtype == 10) ? 64 : 128;
-        const int sw  = (l < 5) ? DFlashDrafter::SLIDING_WINDOW : 0;
-        dflash_noncausal_attn_quant_kernel<<<dim3(DFlashDrafter::Q_HEADS, block_size), DFlashDrafter::HEAD_DIM, 0, stream>>>(
-            df->d_df_q, L.k_cache, L.v_cache,
-            reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s,
-            g_o, total_kv_len, sw
-        );
-        launch_linear_prequant_m(target, L.o_proj, target->d_x_q8, target->d_x_s, target->d_proj, block_size);
-
-        // SwiGLU MLP (fused residual add of o_proj into df->d_df_x)
-        const int g_mlp = (L.gate_proj.dtype == 10) ? 64 : 128;
-        const bool up_diff = (L.up_proj.dtype != L.gate_proj.dtype);
-        launch_dflash_rmsnorm_std_quant_batch(
-            target, df->d_df_x, target->d_proj, L.post_attn_layernorm,
-            up_diff ? target->d_norm : nullptr, block_size, g_mlp
-        );
-        launch_linear_prequant_m(target, L.gate_proj, target->d_x_q8, target->d_x_s, target->d_mlp_gate, block_size);
-        if (up_diff) {
-            quantize_x_batch(target, target->d_norm, block_size, DFlashDrafter::HIDDEN, (L.up_proj.dtype == 10) ? 64 : 128);
-        }
-        launch_linear_prequant_m(target, L.up_proj, target->d_x_q8, target->d_x_s, target->d_mlp_up, block_size);
-
-        const int g_dn = (L.down_proj.dtype == 10) ? 64 : 128;
-        swiglu_quant_q8_batch_kernel<<<dim3(DFlashDrafter::INTER / g_dn, block_size), g_dn, 0, stream>>>(
-            target->d_mlp_gate, target->d_mlp_up,
-            reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s, g_dn
-        );
-        launch_linear_prequant_m(target, L.down_proj, target->d_x_q8, target->d_x_s, target->d_proj, block_size);
+    if (df->draft_graph_exec[b_idx][has_margins]) {
+        cudaGraphLaunch(df->draft_graph_exec[b_idx][has_margins], stream);
+    } else {
+        emit_draft_body();
     }
 
-    // 3. Final standard RMSNorm (fused residual add) -> target->lm_head
-    const int g_lm = (target->lm_head.dtype == 10) ? 64 : 128;
-    launch_dflash_rmsnorm_std_quant_batch(
-        target, df->d_df_x, target->d_proj, df->norm, nullptr, block_size, g_lm
-    );
-
-    const int num_drafts = block_size - 1;
-    if (!out_draft_margins) {
-        // Fast single-pass fused lm_head + argmax (1x weight read for any block_size, 0 d_logits writes!)
-        launch_linear_prequant_m_argmax(target, target->lm_head, target->d_x_q8, target->d_x_s, target->d_next_tok, block_size);
+    if (!has_margins) {
         cudaMemcpyAsync(target->h_tok_pinned, target->d_next_tok + 1, (size_t)num_drafts * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
     } else {
-        for (int c = 0; c < block_size; c += Qwen35Model::LM_CHUNK) {
-            int mc = (block_size - c < Qwen35Model::LM_CHUNK) ? (block_size - c) : Qwen35Model::LM_CHUNK;
-            const int4*  q8_c = target->d_x_q8 + (size_t)c * (DFlashDrafter::HIDDEN / 16);
-            const float* s_c  = target->d_x_s  + (size_t)c * (DFlashDrafter::HIDDEN / g_lm);
-            launch_linear_prequant_m(target, target->lm_head, q8_c, s_c, target->d_logits, mc);
-
-            for (int r = 0; r < mc; ++r) {
-                int row = c + r;
-                if (row == 0) continue; // Row 0 is the anchor token; draft tokens are rows 1..block_size-1
-                int out_idx = row - 1;
-                argmax_top2_stage1_kernel<<<28, 256, 0, stream>>>(
-                    target->d_logits + (size_t)r * Qwen35Model::VOCAB,
-                    Qwen35Model::VOCAB,
-                    target->d_arg_v, target->d_arg_i, df->d_arg_v2
-                );
-                argmax_top2_stage2_kernel<<<1, 32, 0, stream>>>(
-                    target->d_arg_v, target->d_arg_i, df->d_arg_v2, 28,
-                    target->d_next_tok + out_idx, df->d_out_margins + out_idx
-                );
-            }
-        }
         cudaMemcpyAsync(target->h_tok_pinned, target->d_next_tok, (size_t)num_drafts * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
         cudaMemcpyAsync(df->h_margins_pinned, df->d_out_margins, (size_t)num_drafts * sizeof(float), cudaMemcpyDeviceToHost, stream);
     }

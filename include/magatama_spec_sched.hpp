@@ -197,12 +197,12 @@ struct DrafterCallbacks {
 // ----------------------------------------------------------------------------
 
 struct VerifyLatencyTable {
-    // Real measured GTX 1650 target verify latencies (milliseconds)
-    double t_m1  = 20.83;
-    double t_m2  = 36.71;
-    double t_m4  = 45.25;
-    double t_m8  = 71.81;
-    double t_m16 = 124.45;
+    // Real measured GTX 1650 target verify latencies (milliseconds, signed int8x4 L1-MR + fused argmax + CUDA Graph)
+    double t_m1  = 21.43;
+    double t_m2  = 28.00;
+    double t_m4  = 39.73;
+    double t_m8  = 50.50;
+    double t_m16 = 99.45;
 
     double get(int32_t m) const noexcept {
         switch (m) {

@@ -189,9 +189,10 @@ __global__ void dflash_qknorm_rope_cache_noise_kernel(
     const half*  __restrict__ k_norm,  // [128]
     half*        __restrict__ k_cache, // [max_ctx, 8, 128]
     half*        __restrict__ v_cache, // [max_ctx, 8, 128]
-    int pos0,
-    int kv_len
+    const int32_t* __restrict__ d_pos_kv // [pos0, kv_len, total_kv_len]
 ) {
+    const int pos0   = d_pos_kv[0];
+    const int kv_len = d_pos_kv[1];
     const int b = blockIdx.x; // 0..39
     const int m = blockIdx.y; // 0..block_size-1
     const int d = threadIdx.x; // 0..127
@@ -249,9 +250,10 @@ __global__ void dflash_noncausal_attn_quant_kernel(
     int8_t*      __restrict__ x_q8,    // [block_size, 4096]
     float*       __restrict__ x_s,     // [block_size, 4096 / group_size]
     int group_size,                    // 64 or 128
-    int total_kv_len,                  // kv_len + block_size
+    const int32_t* __restrict__ d_pos_kv, // [pos0, kv_len, total_kv_len]
     int sliding_window                 // 4096 for layers 0..4, 0 for layer 5
 ) {
+    const int total_kv_len = d_pos_kv[2];
     const int qh = blockIdx.x; // 0..31
     const int m  = blockIdx.y; // 0..block_size-1
     const int d  = threadIdx.x; // 0..127

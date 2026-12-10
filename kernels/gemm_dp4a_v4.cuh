@@ -35,37 +35,42 @@ __device__ __forceinline__ void load_and_unpack_16w(
 ) {
     const int elem_idx = (row * K_tiles + k_tile) * 32 + lane;
 
+    // Directly unpack signed int8x4 weights = (2 * w_unsigned - ODD_BIAS):
+    //   Q2: {-3, -1, +1, +3}      (0x80 - 3  = 0x7D)
+    //   Q3: {-7, -5, ..., +7}     (0x80 - 7  = 0x79)
+    //   Q4: {-15, -13, ..., +15}  (0x80 - 15 = 0x71)
+    // Eliminates all sumx __dp4a, ODD_BIAS*sumx, and (dot<<1)-bias in every inner loop.
     if constexpr (FMT == QuantFmt::Q2_DP4A) {
         const uint32_t p = __ldg(W.w_q2_or_lo2 + elem_idx);
-        w[0] = (int32_t)( p        & 0x03030303u);
-        w[1] = (int32_t)((p >> 2)  & 0x03030303u);
-        w[2] = (int32_t)((p >> 4)  & 0x03030303u);
-        w[3] = (int32_t)((p >> 6)  & 0x03030303u);
+        w[0] = (int32_t)((((p << 1) & 0x06060606u) + 0x7D7D7D7Du) ^ 0x80808080u);
+        w[1] = (int32_t)((((p >> 1) & 0x06060606u) + 0x7D7D7D7Du) ^ 0x80808080u);
+        w[2] = (int32_t)((((p >> 3) & 0x06060606u) + 0x7D7D7D7Du) ^ 0x80808080u);
+        w[3] = (int32_t)((((p >> 5) & 0x06060606u) + 0x7D7D7D7Du) ^ 0x80808080u);
         const int g_idx = (row * K_tiles + k_tile) * 8 + (lane >> 2);
         scale_w = __half2float(__ldg(W.scales + g_idx));
     } else if constexpr (FMT == QuantFmt::Q3_DP4A) {
         const uint32_t lo = __ldg(W.w_q2_or_lo2 + elem_idx);
         const uint32_t hi = (uint32_t)__ldg(W.w_q3_hi1 + elem_idx);
 
-        constexpr uint32_t MAGIC_BIT2 = 0x00810204u;
-        const uint32_t h0 = (( hi        & 0xFu) * MAGIC_BIT2) & 0x04040404u;
-        const uint32_t h1 = (((hi >> 4)  & 0xFu) * MAGIC_BIT2) & 0x04040404u;
-        const uint32_t h2 = (((hi >> 8)  & 0xFu) * MAGIC_BIT2) & 0x04040404u;
-        const uint32_t h3 = (((hi >> 12) & 0xFu) * MAGIC_BIT2) & 0x04040404u;
+        constexpr uint32_t MAGIC_BIT3 = 0x01020408u;
+        const uint32_t h0 = (( hi        & 0xFu) * MAGIC_BIT3) & 0x08080808u;
+        const uint32_t h1 = (((hi >> 4)  & 0xFu) * MAGIC_BIT3) & 0x08080808u;
+        const uint32_t h2 = (((hi >> 8)  & 0xFu) * MAGIC_BIT3) & 0x08080808u;
+        const uint32_t h3 = (((hi >> 12) & 0xFu) * MAGIC_BIT3) & 0x08080808u;
 
-        w[0] = (int32_t)(( lo       & 0x03030303u) | h0);
-        w[1] = (int32_t)(((lo >> 2) & 0x03030303u) | h1);
-        w[2] = (int32_t)(((lo >> 4) & 0x03030303u) | h2);
-        w[3] = (int32_t)(((lo >> 6) & 0x03030303u) | h3);
+        w[0] = (int32_t)((((lo << 1) & 0x06060606u) + h0 + 0x79797979u) ^ 0x80808080u);
+        w[1] = (int32_t)((((lo >> 1) & 0x06060606u) + h1 + 0x79797979u) ^ 0x80808080u);
+        w[2] = (int32_t)((((lo >> 3) & 0x06060606u) + h2 + 0x79797979u) ^ 0x80808080u);
+        w[3] = (int32_t)((((lo >> 5) & 0x06060606u) + h3 + 0x79797979u) ^ 0x80808080u);
 
         const int g_idx = (row * K_tiles + k_tile) * 4 + (lane >> 3);
         scale_w = __half2float(__ldg(W.scales + g_idx));
     } else {
         const uint2 p = __ldg(W.w_q4 + elem_idx);
-        w[0] = (int32_t)( p.x       & 0x0F0F0F0Fu);
-        w[1] = (int32_t)((p.x >> 4) & 0x0F0F0F0Fu);
-        w[2] = (int32_t)( p.y       & 0x0F0F0F0Fu);
-        w[3] = (int32_t)((p.y >> 4) & 0x0F0F0F0Fu);
+        w[0] = (int32_t)((((p.x << 1) & 0x1E1E1E1Eu) + 0x71717171u) ^ 0x80808080u);
+        w[1] = (int32_t)((((p.x >> 3) & 0x1E1E1E1Eu) + 0x71717171u) ^ 0x80808080u);
+        w[2] = (int32_t)((((p.y << 1) & 0x1E1E1E1Eu) + 0x71717171u) ^ 0x80808080u);
+        w[3] = (int32_t)((((p.y >> 3) & 0x1E1E1E1Eu) + 0x71717171u) ^ 0x80808080u);
 
         const int g_idx = (row * K_tiles + k_tile) * 4 + (lane >> 3);
         scale_w = __half2float(__ldg(W.scales + g_idx));
@@ -85,8 +90,6 @@ void gemm_dp4a_multirow_kernel(
     constexpr int WARPS_PER_BLOCK = 4;
     constexpr int GROUPS_PER_TILE = (FMT == QuantFmt::Q2_DP4A) ? 8 : 4;
     constexpr int GROUP_SHIFT     = (FMT == QuantFmt::Q2_DP4A) ? 2 : 3;
-    constexpr int ODD_BIAS        = (FMT == QuantFmt::Q2_DP4A) ? 3 :
-                                    (FMT == QuantFmt::Q3_DP4A) ? 7 : 15;
 
     const int tid     = threadIdx.x;
     const int warp_id = tid >> 5;
@@ -96,9 +99,8 @@ void gemm_dp4a_multirow_kernel(
     const int base_row = (blockIdx.x * WARPS_PER_BLOCK + warp_id) * ROW_TILE;
     const int K_tiles  = K >> 9;
 
-    __shared__ int4    s_x[M_WIDTH][32];
-    __shared__ int32_t s_sumx[M_WIDTH][32];
-    __shared__ float   s_sx[M_WIDTH][GROUPS_PER_TILE];
+    __shared__ int4  s_x[M_WIDTH][32];
+    __shared__ float s_sx[M_WIDTH][GROUPS_PER_TILE];
 
     float acc[ROW_TILE][M_WIDTH];
     #pragma unroll
@@ -115,16 +117,7 @@ void gemm_dp4a_multirow_kernel(
     for (int kt = 0; kt < K_tiles; ++kt) {
         #pragma unroll
         for (int m = warp_id; m < M_WIDTH; m += WARPS_PER_BLOCK) {
-            const int4 xv = __ldg(X_q8 + m * x_stride_i4 + kt * 32 + lane);
-            s_x[m][lane] = xv;
-
-            int32_t sx = 0;
-            sx = __dp4a(0x01010101, xv.x, sx);
-            sx = __dp4a(0x01010101, xv.y, sx);
-            sx = __dp4a(0x01010101, xv.z, sx);
-            sx = __dp4a(0x01010101, xv.w, sx);
-            s_sumx[m][lane] = sx;
-
+            s_x[m][lane] = __ldg(X_q8 + m * x_stride_i4 + kt * 32 + lane);
             if (lane < GROUPS_PER_TILE) {
                 s_sx[m][lane] = __ldg(X_s + m * sx_stride + kt * GROUPS_PER_TILE + lane);
             }
@@ -146,20 +139,17 @@ void gemm_dp4a_multirow_kernel(
 
         #pragma unroll
         for (int m = 0; m < M_WIDTH; ++m) {
-            const int4    xv   = s_x[m][lane];
-            const int32_t sumx = s_sumx[m][lane];
-            const float   sx_m = s_sx[m][g_in_t];
-            const int32_t bias_term = ODD_BIAS * sumx;
+            const int4  xv   = s_x[m][lane];
+            const float sx_m = s_sx[m][g_in_t];
 
             #pragma unroll
             for (int r = 0; r < ROW_TILE; ++r) {
-                int32_t dot_q = 0;
-                dot_q = __dp4a(w[r][0], xv.x, dot_q);
-                dot_q = __dp4a(w[r][1], xv.y, dot_q);
-                dot_q = __dp4a(w[r][2], xv.z, dot_q);
-                dot_q = __dp4a(w[r][3], xv.w, dot_q);
+                int32_t dot = 0;
+                dot = __dp4a(w[r][0], xv.x, dot);
+                dot = __dp4a(w[r][1], xv.y, dot);
+                dot = __dp4a(w[r][2], xv.z, dot);
+                dot = __dp4a(w[r][3], xv.w, dot);
 
-                const int32_t dot = (dot_q << 1) - bias_term;
                 const float scale = __fmul_rn(sw[r], sx_m);
                 acc[r][m] = __fmaf_rn(__int2float_rn(dot), scale, acc[r][m]);
             }
@@ -221,13 +211,6 @@ void gemv_dp4a_m1_kernel(
         const int4  xv   = __ldg(X_q8 + kt * 32 + lane);
         const float sx_m = __ldg(X_s  + kt * GROUPS_PER_TILE + g_in_t);
 
-        int32_t sumx = 0;
-        sumx = __dp4a(0x01010101, xv.x, sumx);
-        sumx = __dp4a(0x01010101, xv.y, sumx);
-        sumx = __dp4a(0x01010101, xv.z, sumx);
-        sumx = __dp4a(0x01010101, xv.w, sumx);
-        const int32_t bias_term = ODD_BIAS * sumx;
-
         #pragma unroll
         for (int r = 0; r < ROW_TILE; ++r) {
             const int row = base_row + r;
@@ -236,13 +219,12 @@ void gemv_dp4a_m1_kernel(
                 float sw;
                 load_and_unpack_16w<FMT>(W, row, kt, lane, K_tiles, w, sw);
 
-                int32_t dot_q = 0;
-                dot_q = __dp4a(w[0], xv.x, dot_q);
-                dot_q = __dp4a(w[1], xv.y, dot_q);
-                dot_q = __dp4a(w[2], xv.z, dot_q);
-                dot_q = __dp4a(w[3], xv.w, dot_q);
+                int32_t dot = 0;
+                dot = __dp4a(w[0], xv.x, dot);
+                dot = __dp4a(w[1], xv.y, dot);
+                dot = __dp4a(w[2], xv.z, dot);
+                dot = __dp4a(w[3], xv.w, dot);
 
-                const int32_t dot = (dot_q << 1) - bias_term;
                 const float scale = __fmul_rn(sw, sx_m);
                 acc[r] = __fmaf_rn(__int2float_rn(dot), scale, acc[r]);
             }
@@ -309,19 +291,12 @@ void gemm_dp4a_l1_kernel(
             const int4  xv   = __ldg(X_q8 + m * x_stride_i4 + kt * 32 + lane);
             const float sx_m = __ldg(X_s  + m * sx_stride + kt * GROUPS_PER_TILE + g_in_t);
 
-            int32_t sumx = 0;
-            sumx = __dp4a(0x01010101, xv.x, sumx);
-            sumx = __dp4a(0x01010101, xv.y, sumx);
-            sumx = __dp4a(0x01010101, xv.z, sumx);
-            sumx = __dp4a(0x01010101, xv.w, sumx);
+            int32_t dot = 0;
+            dot = __dp4a(w[0], xv.x, dot);
+            dot = __dp4a(w[1], xv.y, dot);
+            dot = __dp4a(w[2], xv.z, dot);
+            dot = __dp4a(w[3], xv.w, dot);
 
-            int32_t dot_q = 0;
-            dot_q = __dp4a(w[0], xv.x, dot_q);
-            dot_q = __dp4a(w[1], xv.y, dot_q);
-            dot_q = __dp4a(w[2], xv.z, dot_q);
-            dot_q = __dp4a(w[3], xv.w, dot_q);
-
-            const int32_t dot = (dot_q << 1) - ODD_BIAS * sumx;
             const float scale = __fmul_rn(sw, sx_m);
             acc[m] = __fmaf_rn(__int2float_rn(dot), scale, acc[m]);
         }
@@ -376,43 +351,65 @@ void gemm_dp4a_l1_mr_kernel(
         for (int m = 0; m < M_WIDTH; ++m) acc[r][m] = 0.0f;
     }
 
-    for (int kt = 0; kt < K_tiles; ++kt) {
-        int32_t w[ROW_TILE][4];
-        float   sw[ROW_TILE];
-        #pragma unroll
-        for (int r = 0; r < ROW_TILE; ++r) {
-            const int row = base_row + r;
-            if (row < N) {
-                load_and_unpack_16w<FMT>(W, row, kt, lane, K_tiles, w[r], sw[r]);
-            } else {
-                w[r][0] = w[r][1] = w[r][2] = w[r][3] = 0;
-                sw[r] = 0.0f;
-            }
-        }
-
-        #pragma unroll
-        for (int m = 0; m < M_WIDTH; ++m) {
-            const int4  xv   = __ldg(X_q8 + m * x_stride_i4 + kt * 32 + lane);
-            const float sx_m = __ldg(X_s  + m * sx_stride + kt * GROUPS_PER_TILE + g_in_t);
-
-            int32_t sumx = 0;
-            sumx = __dp4a(0x01010101, xv.x, sumx);
-            sumx = __dp4a(0x01010101, xv.y, sumx);
-            sumx = __dp4a(0x01010101, xv.z, sumx);
-            sumx = __dp4a(0x01010101, xv.w, sumx);
-            const int32_t bias_term = ODD_BIAS * sumx;
-
+    const bool full_tile = (base_row + ROW_TILE <= N);
+    if (full_tile) {
+        for (int kt = 0; kt < K_tiles; ++kt) {
+            int32_t w[ROW_TILE][4];
+            float   sw[ROW_TILE];
             #pragma unroll
             for (int r = 0; r < ROW_TILE; ++r) {
-                int32_t dot_q = 0;
-                dot_q = __dp4a(w[r][0], xv.x, dot_q);
-                dot_q = __dp4a(w[r][1], xv.y, dot_q);
-                dot_q = __dp4a(w[r][2], xv.z, dot_q);
-                dot_q = __dp4a(w[r][3], xv.w, dot_q);
+                load_and_unpack_16w<FMT>(W, base_row + r, kt, lane, K_tiles, w[r], sw[r]);
+            }
 
-                const int32_t dot = (dot_q << 1) - bias_term;
-                const float scale = __fmul_rn(sw[r], sx_m);
-                acc[r][m] = __fmaf_rn(__int2float_rn(dot), scale, acc[r][m]);
+            #pragma unroll
+            for (int m = 0; m < M_WIDTH; ++m) {
+                const int4  xv   = __ldg(X_q8 + m * x_stride_i4 + kt * 32 + lane);
+                const float sx_m = __ldg(X_s  + m * sx_stride + kt * GROUPS_PER_TILE + g_in_t);
+
+                #pragma unroll
+                for (int r = 0; r < ROW_TILE; ++r) {
+                    int32_t dot = 0;
+                    dot = __dp4a(w[r][0], xv.x, dot);
+                    dot = __dp4a(w[r][1], xv.y, dot);
+                    dot = __dp4a(w[r][2], xv.z, dot);
+                    dot = __dp4a(w[r][3], xv.w, dot);
+
+                    const float scale = __fmul_rn(sw[r], sx_m);
+                    acc[r][m] = __fmaf_rn(__int2float_rn(dot), scale, acc[r][m]);
+                }
+            }
+        }
+    } else {
+        for (int kt = 0; kt < K_tiles; ++kt) {
+            int32_t w[ROW_TILE][4];
+            float   sw[ROW_TILE];
+            #pragma unroll
+            for (int r = 0; r < ROW_TILE; ++r) {
+                const int row = base_row + r;
+                if (row < N) {
+                    load_and_unpack_16w<FMT>(W, row, kt, lane, K_tiles, w[r], sw[r]);
+                } else {
+                    w[r][0] = w[r][1] = w[r][2] = w[r][3] = 0;
+                    sw[r] = 0.0f;
+                }
+            }
+
+            #pragma unroll
+            for (int m = 0; m < M_WIDTH; ++m) {
+                const int4  xv   = __ldg(X_q8 + m * x_stride_i4 + kt * 32 + lane);
+                const float sx_m = __ldg(X_s  + m * sx_stride + kt * GROUPS_PER_TILE + g_in_t);
+
+                #pragma unroll
+                for (int r = 0; r < ROW_TILE; ++r) {
+                    int32_t dot = 0;
+                    dot = __dp4a(w[r][0], xv.x, dot);
+                    dot = __dp4a(w[r][1], xv.y, dot);
+                    dot = __dp4a(w[r][2], xv.z, dot);
+                    dot = __dp4a(w[r][3], xv.w, dot);
+
+                    const float scale = __fmul_rn(sw[r], sx_m);
+                    acc[r][m] = __fmaf_rn(__int2float_rn(dot), scale, acc[r][m]);
+                }
             }
         }
     }
@@ -478,7 +475,7 @@ inline void launch_gemm_dp4a_v4(
         }
         case 2:  launch_l1(std::integral_constant<int,2>{}, std::integral_constant<int,8>{}); break;
         case 4:  launch_l1_mr(std::integral_constant<int,4>{}, std::integral_constant<int,4>{},  std::integral_constant<int,4>{}); break;
-        case 8:  launch_l1_mr(std::integral_constant<int,4>{}, std::integral_constant<int,8>{},  std::integral_constant<int,2>{}); break;
+        case 8:  launch_l1_mr(std::integral_constant<int,4>{}, std::integral_constant<int,8>{},  std::integral_constant<int,4>{}); break;
         case 16: launch_l1_mr(std::integral_constant<int,2>{}, std::integral_constant<int,16>{}, std::integral_constant<int,2>{}); break;
         default: break;
     }
@@ -552,22 +549,14 @@ void gemm_dp4a_l1_mr_argmax_kernel(
                 const int4  xv   = __ldg(X_q8 + m * x_stride_i4 + kt * 32 + lane);
                 const float sx_m = __ldg(X_s  + m * sx_stride + kt * GROUPS_PER_TILE + g_in_t);
 
-                int32_t sumx = 0;
-                sumx = __dp4a(0x01010101, xv.x, sumx);
-                sumx = __dp4a(0x01010101, xv.y, sumx);
-                sumx = __dp4a(0x01010101, xv.z, sumx);
-                sumx = __dp4a(0x01010101, xv.w, sumx);
-                const int32_t bias_term = ODD_BIAS * sumx;
-
                 #pragma unroll
                 for (int r = 0; r < ROW_TILE; ++r) {
-                    int32_t dot_q = 0;
-                    dot_q = __dp4a(w[r][0], xv.x, dot_q);
-                    dot_q = __dp4a(w[r][1], xv.y, dot_q);
-                    dot_q = __dp4a(w[r][2], xv.z, dot_q);
-                    dot_q = __dp4a(w[r][3], xv.w, dot_q);
+                    int32_t dot = 0;
+                    dot = __dp4a(w[r][0], xv.x, dot);
+                    dot = __dp4a(w[r][1], xv.y, dot);
+                    dot = __dp4a(w[r][2], xv.z, dot);
+                    dot = __dp4a(w[r][3], xv.w, dot);
 
-                    const int32_t dot = (dot_q << 1) - bias_term;
                     const float scale = __fmul_rn(sw[r], sx_m);
                     acc[r][m] = __fmaf_rn(__int2float_rn(dot), scale, acc[r][m]);
                 }
@@ -670,7 +659,7 @@ inline void launch_gemm_dp4a_v4_argmax(
         case 1:  run(std::integral_constant<int,1>{}, std::integral_constant<int,1>{},  std::integral_constant<int,8>{}); break;
         case 2:  run(std::integral_constant<int,1>{}, std::integral_constant<int,2>{},  std::integral_constant<int,8>{}); break;
         case 4:  run(std::integral_constant<int,4>{}, std::integral_constant<int,4>{},  std::integral_constant<int,4>{}); break;
-        case 8:  run(std::integral_constant<int,4>{}, std::integral_constant<int,8>{},  std::integral_constant<int,2>{}); break;
+        case 8:  run(std::integral_constant<int,4>{}, std::integral_constant<int,8>{},  std::integral_constant<int,4>{}); break;
         case 16: run(std::integral_constant<int,2>{}, std::integral_constant<int,16>{}, std::integral_constant<int,2>{}); break;
         default: return;
     }
