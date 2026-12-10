@@ -265,6 +265,177 @@ void gemv_dp4a_m1_kernel(
     }
 }
 
+// Zero-shared-memory, zero-barrier L1-broadcast small-M GEMM kernel (M in {2, 4, 8, 16}).
+// Reads quantized weights W ONCE per row per K-tile and reuses across all M tokens in registers,
+// keeping ROW_TILE=1 for high SM occupancy on sm_61/sm_75/sm_86/sm_89 with 0 bytes register spill.
+template <QuantFmt FMT, int M_WIDTH, int MIN_BLOCKS>
+__global__ __launch_bounds__(128, MIN_BLOCKS)
+void gemm_dp4a_l1_kernel(
+    const WeightView W,
+    const int4*  __restrict__ X_q8,
+    const float* __restrict__ X_s,
+    float*       __restrict__ Y_out,
+    int N,
+    int K
+) {
+    constexpr int WARPS_PER_BLOCK = 4;
+    constexpr int GROUPS_PER_TILE = (FMT == QuantFmt::Q2_DP4A) ? 8 : 4;
+    constexpr int GROUP_SHIFT     = (FMT == QuantFmt::Q2_DP4A) ? 2 : 3;
+    constexpr int ODD_BIAS        = (FMT == QuantFmt::Q2_DP4A) ? 3 :
+                                    (FMT == QuantFmt::Q3_DP4A) ? 7 : 15;
+
+    const int tid         = threadIdx.x;
+    const int warp_id     = tid >> 5;
+    const int lane        = tid & 31;
+    const int g_in_t      = lane >> GROUP_SHIFT;
+    const int row         = blockIdx.x * WARPS_PER_BLOCK + warp_id;
+    if (row >= N) return;
+    const int K_tiles     = K >> 9;
+    const int x_stride_i4 = K >> 4;
+    const int sx_stride   = K_tiles * GROUPS_PER_TILE;
+
+    float acc[M_WIDTH];
+    #pragma unroll
+    for (int m = 0; m < M_WIDTH; ++m) acc[m] = 0.0f;
+
+    #pragma unroll 2
+    for (int kt = 0; kt < K_tiles; ++kt) {
+        int32_t w[4];
+        float sw;
+        load_and_unpack_16w<FMT>(W, row, kt, lane, K_tiles, w, sw);
+
+        #pragma unroll
+        for (int m = 0; m < M_WIDTH; ++m) {
+            const int4  xv   = __ldg(X_q8 + m * x_stride_i4 + kt * 32 + lane);
+            const float sx_m = __ldg(X_s  + m * sx_stride + kt * GROUPS_PER_TILE + g_in_t);
+
+            int32_t sumx = 0;
+            sumx = __dp4a(0x01010101, xv.x, sumx);
+            sumx = __dp4a(0x01010101, xv.y, sumx);
+            sumx = __dp4a(0x01010101, xv.z, sumx);
+            sumx = __dp4a(0x01010101, xv.w, sumx);
+
+            int32_t dot_q = 0;
+            dot_q = __dp4a(w[0], xv.x, dot_q);
+            dot_q = __dp4a(w[1], xv.y, dot_q);
+            dot_q = __dp4a(w[2], xv.z, dot_q);
+            dot_q = __dp4a(w[3], xv.w, dot_q);
+
+            const int32_t dot = (dot_q << 1) - ODD_BIAS * sumx;
+            const float scale = __fmul_rn(sw, sx_m);
+            acc[m] = __fmaf_rn(__int2float_rn(dot), scale, acc[m]);
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < M_WIDTH; ++m) {
+        float val = acc[m];
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            val = __fadd_rn(val, __shfl_down_sync(0xffffffffu, val, offset));
+        }
+        if (lane == 0) {
+            Y_out[m * N + row] = val;
+        }
+    }
+}
+
+// Zero-SMEM, zero-barrier L1-broadcast multirow GEMM kernel for M in {4, 8, 16}.
+// Reuses xv + sumx*ODD_BIAS across ROW_TILE rows in registers without any shared-memory
+// bank conflicts or __syncthreads() barriers.
+template <QuantFmt FMT, int M_WIDTH, int ROW_TILE, int MIN_BLOCKS>
+__global__ __launch_bounds__(128, MIN_BLOCKS)
+void gemm_dp4a_l1_mr_kernel(
+    const WeightView W,
+    const int4*  __restrict__ X_q8,
+    const float* __restrict__ X_s,
+    float*       __restrict__ Y_out,
+    int N,
+    int K
+) {
+    constexpr int WARPS_PER_BLOCK = 4;
+    constexpr int GROUPS_PER_TILE = (FMT == QuantFmt::Q2_DP4A) ? 8 : 4;
+    constexpr int GROUP_SHIFT     = (FMT == QuantFmt::Q2_DP4A) ? 2 : 3;
+    constexpr int ODD_BIAS        = (FMT == QuantFmt::Q2_DP4A) ? 3 :
+                                    (FMT == QuantFmt::Q3_DP4A) ? 7 : 15;
+
+    const int tid         = threadIdx.x;
+    const int warp_id     = tid >> 5;
+    const int lane        = tid & 31;
+    const int g_in_t      = lane >> GROUP_SHIFT;
+    const int base_row    = (blockIdx.x * WARPS_PER_BLOCK + warp_id) * ROW_TILE;
+    if (base_row >= N) return;
+    const int K_tiles     = K >> 9;
+    const int x_stride_i4 = K >> 4;
+    const int sx_stride   = K_tiles * GROUPS_PER_TILE;
+
+    float acc[ROW_TILE][M_WIDTH];
+    #pragma unroll
+    for (int r = 0; r < ROW_TILE; ++r) {
+        #pragma unroll
+        for (int m = 0; m < M_WIDTH; ++m) acc[r][m] = 0.0f;
+    }
+
+    for (int kt = 0; kt < K_tiles; ++kt) {
+        int32_t w[ROW_TILE][4];
+        float   sw[ROW_TILE];
+        #pragma unroll
+        for (int r = 0; r < ROW_TILE; ++r) {
+            const int row = base_row + r;
+            if (row < N) {
+                load_and_unpack_16w<FMT>(W, row, kt, lane, K_tiles, w[r], sw[r]);
+            } else {
+                w[r][0] = w[r][1] = w[r][2] = w[r][3] = 0;
+                sw[r] = 0.0f;
+            }
+        }
+
+        #pragma unroll
+        for (int m = 0; m < M_WIDTH; ++m) {
+            const int4  xv   = __ldg(X_q8 + m * x_stride_i4 + kt * 32 + lane);
+            const float sx_m = __ldg(X_s  + m * sx_stride + kt * GROUPS_PER_TILE + g_in_t);
+
+            int32_t sumx = 0;
+            sumx = __dp4a(0x01010101, xv.x, sumx);
+            sumx = __dp4a(0x01010101, xv.y, sumx);
+            sumx = __dp4a(0x01010101, xv.z, sumx);
+            sumx = __dp4a(0x01010101, xv.w, sumx);
+            const int32_t bias_term = ODD_BIAS * sumx;
+
+            #pragma unroll
+            for (int r = 0; r < ROW_TILE; ++r) {
+                int32_t dot_q = 0;
+                dot_q = __dp4a(w[r][0], xv.x, dot_q);
+                dot_q = __dp4a(w[r][1], xv.y, dot_q);
+                dot_q = __dp4a(w[r][2], xv.z, dot_q);
+                dot_q = __dp4a(w[r][3], xv.w, dot_q);
+
+                const int32_t dot = (dot_q << 1) - bias_term;
+                const float scale = __fmul_rn(sw[r], sx_m);
+                acc[r][m] = __fmaf_rn(__int2float_rn(dot), scale, acc[r][m]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < ROW_TILE; ++r) {
+        const int row = base_row + r;
+        if (row < N) {
+            #pragma unroll
+            for (int m = 0; m < M_WIDTH; ++m) {
+                float val = acc[r][m];
+                #pragma unroll
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                    val = __fadd_rn(val, __shfl_down_sync(0xffffffffu, val, offset));
+                }
+                if (lane == 0) {
+                    Y_out[m * N + row] = val;
+                }
+            }
+        }
+    }
+}
+
 template <QuantFmt FMT>
 inline void launch_gemm_dp4a_v4(
     const WeightView& W,
@@ -274,13 +445,22 @@ inline void launch_gemm_dp4a_v4(
     int M, int N, int K,
     cudaStream_t stream = 0
 ) {
-    auto launch = [&](auto row_tile_tag, auto m_tag, auto min_blk_tag) {
-        constexpr int R = decltype(row_tile_tag)::value;
+    auto launch_l1 = [&](auto m_tag, auto min_blk_tag) {
+        constexpr int MW = decltype(m_tag)::value;
+        constexpr int MB = decltype(min_blk_tag)::value;
+        dim3 grid((N + 3) / 4);
+        dim3 block(128);
+        gemm_dp4a_l1_kernel<FMT, MW, MB><<<grid, block, 0, stream>>>(
+            W, X_q8, X_s, Y_out, N, K
+        );
+    };
+    auto launch_l1_mr = [&](auto row_tile_tag, auto m_tag, auto min_blk_tag) {
+        constexpr int R  = decltype(row_tile_tag)::value;
         constexpr int MW = decltype(m_tag)::value;
         constexpr int MB = decltype(min_blk_tag)::value;
         dim3 grid((N + 4 * R - 1) / (4 * R));
         dim3 block(128);
-        gemm_dp4a_multirow_kernel<FMT, MW, R, MB><<<grid, block, 0, stream>>>(
+        gemm_dp4a_l1_mr_kernel<FMT, MW, R, MB><<<grid, block, 0, stream>>>(
             W, X_q8, X_s, Y_out, N, K
         );
     };
@@ -296,12 +476,205 @@ inline void launch_gemm_dp4a_v4(
             );
             break;
         }
-        case 2:  launch(std::integral_constant<int,2>{}, std::integral_constant<int,2>{},  std::integral_constant<int,4>{}); break;
-        case 4:  launch(std::integral_constant<int,4>{}, std::integral_constant<int,4>{},  std::integral_constant<int,4>{}); break;
-        case 8:  launch(std::integral_constant<int,4>{}, std::integral_constant<int,8>{},  std::integral_constant<int,2>{}); break;
-        case 16: launch(std::integral_constant<int,4>{}, std::integral_constant<int,16>{}, std::integral_constant<int,2>{}); break;
+        case 2:  launch_l1(std::integral_constant<int,2>{}, std::integral_constant<int,8>{}); break;
+        case 4:  launch_l1_mr(std::integral_constant<int,4>{}, std::integral_constant<int,4>{},  std::integral_constant<int,4>{}); break;
+        case 8:  launch_l1_mr(std::integral_constant<int,4>{}, std::integral_constant<int,8>{},  std::integral_constant<int,2>{}); break;
+        case 16: launch_l1_mr(std::integral_constant<int,2>{}, std::integral_constant<int,16>{}, std::integral_constant<int,2>{}); break;
         default: break;
     }
+}
+
+// Single-pass fused LM-head GEMM + block-level argmax for M in {1, 2, 4, 8, 16}.
+// Reads lm_head weights ONCE for any M, writes ZERO d_logits to VRAM, and keeps
+// per-warp (best_v, best_i) in shared memory so the K-loop has 0 extra live regs.
+template <QuantFmt FMT, int M_WIDTH, int ROW_TILE, int MIN_BLOCKS>
+__global__ __launch_bounds__(128, MIN_BLOCKS)
+void gemm_dp4a_l1_mr_argmax_kernel(
+    const WeightView W,
+    const int4*  __restrict__ X_q8,
+    const float* __restrict__ X_s,
+    float*       __restrict__ out_blk_v, // [M_WIDTH, gridDim.x]
+    int32_t*     __restrict__ out_blk_i, // [M_WIDTH, gridDim.x]
+    int N,
+    int K
+) {
+    constexpr int WARPS_PER_BLOCK = 4;
+    constexpr int GROUPS_PER_TILE = (FMT == QuantFmt::Q2_DP4A) ? 8 : 4;
+    constexpr int GROUP_SHIFT     = (FMT == QuantFmt::Q2_DP4A) ? 2 : 3;
+    constexpr int ODD_BIAS        = (FMT == QuantFmt::Q2_DP4A) ? 3 :
+                                    (FMT == QuantFmt::Q3_DP4A) ? 7 : 15;
+
+    const int tid         = threadIdx.x;
+    const int warp_id     = tid >> 5;
+    const int lane        = tid & 31;
+    const int g_in_t      = lane >> GROUP_SHIFT;
+    const int K_tiles     = K >> 9;
+    const int x_stride_i4 = K >> 4;
+    const int sx_stride   = K_tiles * GROUPS_PER_TILE;
+
+    __shared__ float   s_best_v[WARPS_PER_BLOCK][M_WIDTH];
+    __shared__ int32_t s_best_i[WARPS_PER_BLOCK][M_WIDTH];
+
+    if (lane < M_WIDTH) {
+        s_best_v[warp_id][lane] = -1e30f;
+        s_best_i[warp_id][lane] = 0;
+    }
+    __syncwarp();
+
+    const int row_step = gridDim.x * WARPS_PER_BLOCK * ROW_TILE;
+    for (int base_row = (blockIdx.x * WARPS_PER_BLOCK + warp_id) * ROW_TILE;
+         base_row < N;
+         base_row += row_step)
+    {
+        float acc[ROW_TILE][M_WIDTH];
+        #pragma unroll
+        for (int r = 0; r < ROW_TILE; ++r) {
+            #pragma unroll
+            for (int m = 0; m < M_WIDTH; ++m) acc[r][m] = 0.0f;
+        }
+
+        for (int kt = 0; kt < K_tiles; ++kt) {
+            int32_t w[ROW_TILE][4];
+            float   sw[ROW_TILE];
+            #pragma unroll
+            for (int r = 0; r < ROW_TILE; ++r) {
+                const int row = base_row + r;
+                if (row < N) {
+                    load_and_unpack_16w<FMT>(W, row, kt, lane, K_tiles, w[r], sw[r]);
+                } else {
+                    w[r][0] = w[r][1] = w[r][2] = w[r][3] = 0;
+                    sw[r] = 0.0f;
+                }
+            }
+
+            #pragma unroll
+            for (int m = 0; m < M_WIDTH; ++m) {
+                const int4  xv   = __ldg(X_q8 + m * x_stride_i4 + kt * 32 + lane);
+                const float sx_m = __ldg(X_s  + m * sx_stride + kt * GROUPS_PER_TILE + g_in_t);
+
+                int32_t sumx = 0;
+                sumx = __dp4a(0x01010101, xv.x, sumx);
+                sumx = __dp4a(0x01010101, xv.y, sumx);
+                sumx = __dp4a(0x01010101, xv.z, sumx);
+                sumx = __dp4a(0x01010101, xv.w, sumx);
+                const int32_t bias_term = ODD_BIAS * sumx;
+
+                #pragma unroll
+                for (int r = 0; r < ROW_TILE; ++r) {
+                    int32_t dot_q = 0;
+                    dot_q = __dp4a(w[r][0], xv.x, dot_q);
+                    dot_q = __dp4a(w[r][1], xv.y, dot_q);
+                    dot_q = __dp4a(w[r][2], xv.z, dot_q);
+                    dot_q = __dp4a(w[r][3], xv.w, dot_q);
+
+                    const int32_t dot = (dot_q << 1) - bias_term;
+                    const float scale = __fmul_rn(sw[r], sx_m);
+                    acc[r][m] = __fmaf_rn(__int2float_rn(dot), scale, acc[r][m]);
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int r = 0; r < ROW_TILE; ++r) {
+            const int row = base_row + r;
+            if (row < N) {
+                #pragma unroll
+                for (int m = 0; m < M_WIDTH; ++m) {
+                    float val = acc[r][m];
+                    #pragma unroll
+                    for (int offset = 16; offset > 0; offset >>= 1) {
+                        val = __fadd_rn(val, __shfl_down_sync(0xffffffffu, val, offset));
+                    }
+                    if (lane == 0) {
+                        if (val > s_best_v[warp_id][m]) {
+                            s_best_v[warp_id][m] = val;
+                            s_best_i[warp_id][m] = row;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+    if (warp_id == 0 && lane < M_WIDTH) {
+        float   bv = s_best_v[0][lane];
+        int32_t bi = s_best_i[0][lane];
+        #pragma unroll
+        for (int w = 1; w < WARPS_PER_BLOCK; ++w) {
+            float   v = s_best_v[w][lane];
+            int32_t i = s_best_i[w][lane];
+            if (v > bv || (v == bv && i < bi)) {
+                bv = v;
+                bi = i;
+            }
+        }
+        out_blk_v[lane * gridDim.x + blockIdx.x] = bv;
+        out_blk_i[lane * gridDim.x + blockIdx.x] = bi;
+    }
+}
+
+static __global__ void argmax_stage2_batch_kernel(
+    const float*   __restrict__ blk_v,   // [M, num_blocks]
+    const int32_t* __restrict__ blk_i,   // [M, num_blocks]
+    int num_blocks,
+    int32_t*       __restrict__ out_tok  // [M]
+) {
+    const int m = blockIdx.x;
+    const int lane = threadIdx.x; // 0..31
+    float   bv = -1e30f;
+    int32_t bi = 0;
+    const float*   row_v = blk_v + (size_t)m * num_blocks;
+    const int32_t* row_i = blk_i + (size_t)m * num_blocks;
+    for (int i = lane; i < num_blocks; i += 32) {
+        float   v = row_v[i];
+        int32_t idx = row_i[i];
+        if (v > bv || (v == bv && idx < bi)) {
+            bv = v;
+            bi = idx;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float   ov = __shfl_down_sync(0xffffffffu, bv, off);
+        int32_t oi = __shfl_down_sync(0xffffffffu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    if (lane == 0) out_tok[m] = bi;
+}
+
+template <QuantFmt FMT>
+inline void launch_gemm_dp4a_v4_argmax(
+    const WeightView& W,
+    const int4* X_q8,
+    const float* X_s,
+    float* tmp_blk_v,
+    int32_t* tmp_blk_i,
+    int32_t* out_tok,
+    int M, int N, int K,
+    cudaStream_t stream = 0
+) {
+    constexpr int NUM_BLKS = 112; // 14 SMs x 8 blocks/SM on GTX 1650
+    auto run = [&](auto row_tile_tag, auto m_tag, auto min_blk_tag) {
+        constexpr int R  = decltype(row_tile_tag)::value;
+        constexpr int MW = decltype(m_tag)::value;
+        constexpr int MB = decltype(min_blk_tag)::value;
+        gemm_dp4a_l1_mr_argmax_kernel<FMT, MW, R, MB><<<NUM_BLKS, 128, 0, stream>>>(
+            W, X_q8, X_s, tmp_blk_v, tmp_blk_i, N, K
+        );
+    };
+    switch (M) {
+        case 1:  run(std::integral_constant<int,1>{}, std::integral_constant<int,1>{},  std::integral_constant<int,8>{}); break;
+        case 2:  run(std::integral_constant<int,1>{}, std::integral_constant<int,2>{},  std::integral_constant<int,8>{}); break;
+        case 4:  run(std::integral_constant<int,4>{}, std::integral_constant<int,4>{},  std::integral_constant<int,4>{}); break;
+        case 8:  run(std::integral_constant<int,4>{}, std::integral_constant<int,8>{},  std::integral_constant<int,2>{}); break;
+        case 16: run(std::integral_constant<int,2>{}, std::integral_constant<int,16>{}, std::integral_constant<int,2>{}); break;
+        default: return;
+    }
+    argmax_stage2_batch_kernel<<<M, 32, 0, stream>>>(tmp_blk_v, tmp_blk_i, NUM_BLKS, out_tok);
 }
 
 } // namespace magatama

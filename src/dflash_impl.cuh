@@ -498,38 +498,40 @@ MGTM_API int32_t magatama_dflash_draft(
         launch_linear_prequant_m(target, L.down_proj, target->d_x_q8, target->d_x_s, target->d_proj, block_size);
     }
 
-    // 3. Final standard RMSNorm (fused residual add) -> target->lm_head in LM_CHUNK=4 chunks
-    //    -> argmax_top2 on rows 1 .. block_size - 1
+    // 3. Final standard RMSNorm (fused residual add) -> target->lm_head
     const int g_lm = (target->lm_head.dtype == 10) ? 64 : 128;
     launch_dflash_rmsnorm_std_quant_batch(
         target, df->d_df_x, target->d_proj, df->norm, nullptr, block_size, g_lm
     );
 
-    for (int c = 0; c < block_size; c += Qwen35Model::LM_CHUNK) {
-        int mc = (block_size - c < Qwen35Model::LM_CHUNK) ? (block_size - c) : Qwen35Model::LM_CHUNK;
-        const int4*  q8_c = target->d_x_q8 + (size_t)c * (DFlashDrafter::HIDDEN / 16);
-        const float* s_c  = target->d_x_s  + (size_t)c * (DFlashDrafter::HIDDEN / g_lm);
-        launch_linear_prequant_m(target, target->lm_head, q8_c, s_c, target->d_logits, mc);
-
-        for (int r = 0; r < mc; ++r) {
-            int row = c + r;
-            if (row == 0) continue; // Row 0 is the anchor token; draft tokens are rows 1..block_size-1
-            int out_idx = row - 1;
-            argmax_top2_stage1_kernel<<<28, 256, 0, stream>>>(
-                target->d_logits + (size_t)r * Qwen35Model::VOCAB,
-                Qwen35Model::VOCAB,
-                target->d_arg_v, target->d_arg_i, df->d_arg_v2
-            );
-            argmax_top2_stage2_kernel<<<1, 32, 0, stream>>>(
-                target->d_arg_v, target->d_arg_i, df->d_arg_v2, 28,
-                target->d_next_tok + out_idx, df->d_out_margins + out_idx
-            );
-        }
-    }
-
     const int num_drafts = block_size - 1;
-    cudaMemcpyAsync(target->h_tok_pinned, target->d_next_tok, (size_t)num_drafts * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
-    if (out_draft_margins) {
+    if (!out_draft_margins) {
+        // Fast single-pass fused lm_head + argmax (1x weight read for any block_size, 0 d_logits writes!)
+        launch_linear_prequant_m_argmax(target, target->lm_head, target->d_x_q8, target->d_x_s, target->d_next_tok, block_size);
+        cudaMemcpyAsync(target->h_tok_pinned, target->d_next_tok + 1, (size_t)num_drafts * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+    } else {
+        for (int c = 0; c < block_size; c += Qwen35Model::LM_CHUNK) {
+            int mc = (block_size - c < Qwen35Model::LM_CHUNK) ? (block_size - c) : Qwen35Model::LM_CHUNK;
+            const int4*  q8_c = target->d_x_q8 + (size_t)c * (DFlashDrafter::HIDDEN / 16);
+            const float* s_c  = target->d_x_s  + (size_t)c * (DFlashDrafter::HIDDEN / g_lm);
+            launch_linear_prequant_m(target, target->lm_head, q8_c, s_c, target->d_logits, mc);
+
+            for (int r = 0; r < mc; ++r) {
+                int row = c + r;
+                if (row == 0) continue; // Row 0 is the anchor token; draft tokens are rows 1..block_size-1
+                int out_idx = row - 1;
+                argmax_top2_stage1_kernel<<<28, 256, 0, stream>>>(
+                    target->d_logits + (size_t)r * Qwen35Model::VOCAB,
+                    Qwen35Model::VOCAB,
+                    target->d_arg_v, target->d_arg_i, df->d_arg_v2
+                );
+                argmax_top2_stage2_kernel<<<1, 32, 0, stream>>>(
+                    target->d_arg_v, target->d_arg_i, df->d_arg_v2, 28,
+                    target->d_next_tok + out_idx, df->d_out_margins + out_idx
+                );
+            }
+        }
+        cudaMemcpyAsync(target->h_tok_pinned, target->d_next_tok, (size_t)num_drafts * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
         cudaMemcpyAsync(df->h_margins_pinned, df->d_out_margins, (size_t)num_drafts * sizeof(float), cudaMemcpyDeviceToHost, stream);
     }
 

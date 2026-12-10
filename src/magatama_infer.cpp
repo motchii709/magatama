@@ -1102,8 +1102,9 @@ int main(int argc, char** argv) {
             }
             return r;
         };
-        target_cb.snapshot_state = magatama_model_snapshot_state;
-        target_cb.restore_state  = magatama_model_restore_state;
+        target_cb.snapshot_state    = magatama_model_snapshot_state;
+        target_cb.restore_state     = magatama_model_restore_state;
+        target_cb.rollback_deltanet = magatama_model_rollback_deltanet;
 
         magatama::DrafterCallbacks mtp_cb;
         if (mtp_handle) {
@@ -1133,12 +1134,13 @@ int main(int argc, char** argv) {
         }
 
         magatama::DrafterCallbacks dflash_cb;
+        const bool dflash_need_margins = (spec_mode == magatama::SpecMode::DSPARK || spec_mode == magatama::SpecMode::DFLY);
         if (dflash_handle) {
             dflash_cb.kind = magatama::DrafterKind::DFLASH;
             dflash_cb.user_data = &rt;
             dflash_cb.max_k = 15;
             dflash_cb.is_autoregressive = false;
-            dflash_cb.draft_block = [](void* ud, const magatama::DraftRequest& req, magatama::DraftOutput* out) -> int32_t {
+            dflash_cb.draft_block = [dflash_need_margins](void* ud, const magatama::DraftRequest& req, magatama::DraftOutput* out) -> int32_t {
                 auto* r = static_cast<SpecRuntime*>(ud);
                 int32_t bs = 4;
                 if (req.max_draft_tokens + 1 > 8) bs = 16;
@@ -1154,11 +1156,11 @@ int main(int argc, char** argv) {
                 err = magatama_dflash_draft(
                     r->target, r->dflash,
                     req.last_token, req.pos, bs,
-                    out->tokens, out->margins, &dms
+                    out->tokens, dflash_need_margins ? out->margins : nullptr, &dms
                 );
                 if (err != 0) return err;
                 out->count = (std::min)(req.max_draft_tokens, bs - 1);
-                out->has_margins = true;
+                out->has_margins = dflash_need_margins;
                 out->draft_ms = dms;
                 return 0;
             };

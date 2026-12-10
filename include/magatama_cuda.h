@@ -111,9 +111,10 @@ MGTM_API int32_t magatama_model_step_batch(
     float* out_step_ms
 );
 
-// DeltaNet + conv state snapshot / restore for lossless speculative rollback
+// DeltaNet + conv state snapshot / restore / fast DeltaNet-only rollback for lossless speculative decoding
 MGTM_API int32_t magatama_model_snapshot_state(void* handle);
 MGTM_API int32_t magatama_model_restore_state(void* handle);
+MGTM_API int32_t magatama_model_rollback_deltanet(void* handle, int32_t accepted_tokens);
 
 // Hidden-state tap for MTP / DFlash / DSpark / DFly drafters
 MGTM_API int32_t magatama_model_set_tap_layers(

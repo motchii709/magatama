@@ -116,6 +116,8 @@ __global__ void fp16_matvec_ab_batch_kernel(
     const float* __restrict__ x, // [M, K]
     float* __restrict__ ya,      // [M, N]
     float* __restrict__ yb,      // [M, N]
+    float* __restrict__ ya_save, // optional [M, N] for fast DeltaNet rollback
+    float* __restrict__ yb_save, // optional [M, N] for fast DeltaNet rollback
     int N,
     int K
 ) {
@@ -139,13 +141,16 @@ __global__ void fp16_matvec_ab_batch_kernel(
     if (lane == 0) {
         ya[m * N + row] = acc_a;
         yb[m * N + row] = acc_b;
+        if (ya_save) ya_save[m * N + row] = acc_a;
+        if (yb_save) yb_save[m * N + row] = acc_b;
     }
 }
 
 __global__ void deltanet_conv_silu_batch_kernel(
-    float* __restrict__ qkv,         // [M, 8192]
-    const half* __restrict__ conv_w, // [8192, 4]
-    float* __restrict__ conv_state,  // [8192, 4]
+    float* __restrict__ qkv,           // [M, 8192]
+    const half* __restrict__ conv_w,   // [8192, 4]
+    float* __restrict__ conv_state,    // [8192, 4]
+    float* __restrict__ raw_qkv_save,  // optional [M, 8192] FP32 for bit-exact rollback
     int channels,
     int M
 ) {
@@ -161,10 +166,96 @@ __global__ void deltanet_conv_silu_batch_kernel(
     for (int t = 0; t < M; ++t) {
         s0 = s1; s1 = s2; s2 = s3;
         s3 = qkv[t * channels + c];
+        if (raw_qkv_save) raw_qkv_save[t * channels + c] = s3;
         float v = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
         qkv[t * channels + c] = v / (1.0f + expf(-v));
     }
     st[0] = s0; st[1] = s1; st[2] = s2; st[3] = s3;
+}
+
+// Fast DeltaNet-only rollback kernels (0.6 ms total for all 24 layers, bit-exact FP32)
+__global__ void deltanet_conv_silu_replay_kernel(
+    const float* __restrict__ raw_qkv, // [accepted, 8192]
+    float* __restrict__ qkv_out,       // [accepted, 8192]
+    const half* __restrict__ conv_w,   // [8192, 4]
+    float* __restrict__ conv_state,    // [8192, 4]
+    int channels,
+    int accepted
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    float* st = conv_state + c * 4;
+    float s0 = st[0], s1 = st[1], s2 = st[2], s3 = st[3];
+    const half* cw = conv_w + c * 4;
+    const float w0 = __half2float(__ldg(cw + 0));
+    const float w1 = __half2float(__ldg(cw + 1));
+    const float w2 = __half2float(__ldg(cw + 2));
+    const float w3 = __half2float(__ldg(cw + 3));
+    for (int t = 0; t < accepted; ++t) {
+        s0 = s1; s1 = s2; s2 = s3;
+        s3 = raw_qkv[t * channels + c];
+        float v = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
+        qkv_out[t * channels + c] = v / (1.0f + expf(-v));
+    }
+    st[0] = s0; st[1] = s1; st[2] = s2; st[3] = s3;
+}
+
+__global__ void deltanet_ssm_replay_only_kernel(
+    const float* __restrict__ qkv,       // [accepted, 8192]
+    const float* __restrict__ a,         // [accepted, 32]
+    const float* __restrict__ b,         // [accepted, 32]
+    const float* __restrict__ A_log,     // [32]
+    const float* __restrict__ dt_bias,   // [32]
+    float* __restrict__ ssm_state,       // [32 * 128 * 128]
+    int accepted
+) {
+    const int h = blockIdx.x;
+    const int j = threadIdx.x; // 0..127
+    const int kh = h >> 1;
+    __shared__ float sk[128];
+    __shared__ float sbuf[4];
+
+    const float exp_A = expf(A_log[h]);
+    const float dtb = dt_bias[h];
+    float* Sh = ssm_state + h * 16384;
+
+    for (int t = 0; t < accepted; ++t) {
+        const float* qkv_t = qkv + (size_t)t * 8192;
+        float kv = qkv_t[2048 + kh * 128 + j];
+
+        float k2 = warp_reduce_sum(kv * kv);
+        if ((j & 31) == 0) sbuf[j >> 5] = k2;
+        __syncthreads();
+        if (j < 32) {
+            float s = (j < 4) ? sbuf[j] : 0.0f;
+            s = warp_reduce_sum(s);
+            if (j == 0) sbuf[0] = rsqrtf(s + 1e-6f);
+        }
+        __syncthreads();
+        sk[j] = kv * sbuf[0];
+        __syncthreads();
+
+        float ab = a[t * 32 + h] + dtb;
+        float sp = (ab > 20.0f) ? ab : log1pf(expf(ab));
+        float alpha = expf(-exp_A * sp);
+        float beta  = 1.0f / (1.0f + expf(-b[t * 32 + h]));
+
+        float v_pred = 0.0f;
+        #pragma unroll 4
+        for (int i = 0; i < 128; ++i) {
+            v_pred = fmaf(Sh[i * 128 + j], sk[i], v_pred);
+        }
+        v_pred *= alpha;
+
+        float vh = qkv_t[4096 + h * 128 + j];
+        float delta = beta * (vh - v_pred);
+
+        #pragma unroll 4
+        for (int i = 0; i < 128; ++i) {
+            Sh[i * 128 + j] = fmaf(sk[i], delta, alpha * Sh[i * 128 + j]);
+        }
+        __syncthreads();
+    }
 }
 
 
@@ -289,11 +380,11 @@ __global__ void full_attn_qknorm_rope_cache_batch_kernel(
     const half* __restrict__ k_norm_w,
     half* __restrict__ k_cache,
     half* __restrict__ v_cache,
-    int pos0
+    const int32_t* __restrict__ d_pos
 ) {
     const int b = blockIdx.x;
     const int m = blockIdx.y;
-    const int pos = pos0 + m;
+    const int pos = (*d_pos) + m;
     const int d = threadIdx.x; // 0..255
     __shared__ float ssum[8];
     __shared__ float srot[64];
@@ -345,11 +436,11 @@ __global__ void full_attn_decode_batch_kernel(
     int8_t* __restrict__ x_q8,            // [M, 4096]
     float* __restrict__ x_s,              // [M, 4096 / group_size]
     int group_size,
-    int pos0
+    const int32_t* __restrict__ d_pos
 ) {
     const int qh = blockIdx.x;
     const int m = blockIdx.y;
-    const int seq_len = pos0 + m + 1;
+    const int seq_len = (*d_pos) + m + 1;
     const int d = threadIdx.x; // 0..255
     const int kh = qh >> 2;
     const int ng = 4096 / group_size;

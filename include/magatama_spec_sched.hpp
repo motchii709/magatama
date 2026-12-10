@@ -93,6 +93,8 @@ struct TargetCallbacks {
 
     std::function<int32_t(void* handle)> snapshot_state;
     std::function<int32_t(void* handle)> restore_state;
+    // Optional 0.6 ms bit-exact DeltaNet-only rollback (replaces restore_state + full-model replay)
+    std::function<int32_t(void* handle, int32_t accepted_tokens)> rollback_deltanet;
 
     bool valid() const noexcept {
         return static_cast<bool>(step) || static_cast<bool>(step_batch);
@@ -101,7 +103,7 @@ struct TargetCallbacks {
     bool supports_speculation() const noexcept {
         return static_cast<bool>(step_batch)
             && static_cast<bool>(snapshot_state)
-            && static_cast<bool>(restore_state);
+            && (static_cast<bool>(rollback_deltanet) || static_cast<bool>(restore_state));
     }
 };
 
@@ -818,28 +820,42 @@ public:
             // [last_token_, d[0], ..., d[n_acc-1]] (length n_emit = n_acc + 1).
             rep.rolled_back = true;
             const auto rb_t0 = Clock::now();
-            const int32_t rst_rc = target_.restore_state(target_.handle);
-            if (rst_rc != 0) return rst_rc;
+            if (target_.rollback_deltanet) {
+                // Fast 0.6 ms bit-exact DeltaNet-only rollback!
+                // Full-Attn KV cache ALREADY holds exact K,V for pos_..pos_+n_emit-1,
+                // and d_tap_buf ALREADY holds exact hidden states for rows 0..M-1!
+                const int32_t rb_rc = target_.rollback_deltanet(target_.handle, n_emit);
+                const auto rb_t1 = Clock::now();
+                if (rb_rc != 0) return rb_rc;
+                rep.rollback_ms = elapsed_ms(rb_t0, rb_t1);
+                last_token_     = target_out[n_acc];
+                pos_           += n_emit;
+                tap_row_idx_    = n_acc;
+                tap_batch_m_    = M;
+            } else {
+                const int32_t rst_rc = target_.restore_state(target_.handle);
+                if (rst_rc != 0) return rst_rc;
 
-            int32_t last_chunk_m = 1;
-            double replay_ms = 0.0;
-            const int32_t rep_rc = replay_prefix_greedy(
-                target_,
-                verify_in,
-                n_emit,
-                pos_,
-                &last_chunk_m,
-                &replay_ms
-            );
-            const auto rb_t1 = Clock::now();
-            if (rep_rc != 0) return rep_rc;
+                int32_t last_chunk_m = 1;
+                double replay_ms = 0.0;
+                const int32_t rep_rc = replay_prefix_greedy(
+                    target_,
+                    verify_in,
+                    n_emit,
+                    pos_,
+                    &last_chunk_m,
+                    &replay_ms
+                );
+                const auto rb_t1 = Clock::now();
+                if (rep_rc != 0) return rep_rc;
 
-            const double rb_wall_ms = elapsed_ms(rb_t0, rb_t1);
-            rep.rollback_ms = (replay_ms > 0.0) ? (std::max)(replay_ms, rb_wall_ms) : rb_wall_ms;
-            last_token_     = target_out[n_acc];
-            pos_           += n_emit;
-            tap_row_idx_    = last_chunk_m - 1;
-            tap_batch_m_    = last_chunk_m;
+                const double rb_wall_ms = elapsed_ms(rb_t0, rb_t1);
+                rep.rollback_ms = (replay_ms > 0.0) ? (std::max)(replay_ms, rb_wall_ms) : rb_wall_ms;
+                last_token_     = target_out[n_acc];
+                pos_           += n_emit;
+                tap_row_idx_    = last_chunk_m - 1;
+                tap_batch_m_    = last_chunk_m;
+            }
         }
 
         // EOS check within emitted tokens

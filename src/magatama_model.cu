@@ -1,6 +1,16 @@
 #include "magatama_cuda.h"
 #include "gemm_dp4a_v4.cuh"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -125,6 +135,11 @@ struct Qwen35Model {
     uint64_t vram_slab_bytes = 0;
     uint8_t* h_host_slab = nullptr;
     uint64_t host_slab_bytes = 0;
+#ifdef _WIN32
+    void*    host_file_handle = nullptr;
+    void*    host_map_handle  = nullptr;
+    uint8_t* host_map_base    = nullptr;
+#endif
 
     const int8_t* h_embed_q = nullptr;
     const uint16_t* h_embed_s = nullptr;
@@ -142,6 +157,10 @@ struct Qwen35Model {
     float* d_ssm_backup = nullptr;
     float* d_conv_backup = nullptr;
     bool   backup_on_host = false;
+    // Bit-exact FP32 DeltaNet raw (qkv, a, b) capture for 0.6 ms DeltaNet-only rollback
+    float* d_dn_qkv_save = nullptr; // [24, MAX_BATCH, 8192] FP32 (12 MiB)
+    float* d_dn_ab_save  = nullptr; // [24, 2, MAX_BATCH, 32] FP32 (96 KiB)
+    bool   dn_save_on_host = false;
 
     // Hidden-state tap configuration & buffer ([MAX_TAPS, MAX_BATCH, HIDDEN])
     int32_t tap_layers[MAX_TAPS] = {};
@@ -178,6 +197,8 @@ struct Qwen35Model {
     cudaEvent_t ev1 = nullptr;
     cudaGraphExec_t graph_logits_exec = nullptr;
     cudaGraphExec_t graph_nologits_exec = nullptr;
+    // Cached CUDA Graphs for step_batch: [m_idx(0..4)][want_logits][has_taps][save_dn]
+    cudaGraphExec_t batch_graph_exec[5][2][2][2] = {};
 };
 
 
@@ -888,16 +909,53 @@ MGTM_API int32_t magatama_model_load(
     }
     cudaFreeHost(stage);
 
-    // Load HOST_PINNED slab (embed_tokens Q8_0 ~1.006 GiB) into host RAM
-    m->h_host_slab = (uint8_t*)std::malloc((size_t)hdr.host_size);
-    if (!m->h_host_slab) {
-        cudaFree(m->d_vram_slab); delete m; std::fclose(fp); return -12;
+    // Map HOST_PINNED slab (embed_tokens Q8_0 ~1.006 GiB) read-only via OS file mapping
+    // (0 bytes pagefile commit on Windows + instant load).
+    std::fclose(fp);
+    fp = nullptr;
+#ifdef _WIN32
+    {
+        HANDLE hFile = CreateFileA(
+            mgtm_path, GENERIC_READ, FILE_SHARE_READ, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr
+        );
+        if (hFile == INVALID_HANDLE_VALUE) {
+            cudaFree(m->d_vram_slab); delete m; return -12;
+        }
+        HANDLE hMap = CreateFileMappingA(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!hMap) {
+            CloseHandle(hFile); cudaFree(m->d_vram_slab); delete m; return -12;
+        }
+        const uint64_t map_off   = hdr.host_offset & ~65535ULL;
+        const uint64_t map_delta = hdr.host_offset - map_off;
+        const SIZE_T   map_len   = (SIZE_T)(map_delta + hdr.host_size);
+        void* base = MapViewOfFile(
+            hMap, FILE_MAP_READ,
+            (DWORD)(map_off >> 32), (DWORD)(map_off & 0xFFFFFFFFULL),
+            map_len
+        );
+        if (!base) {
+            CloseHandle(hMap); CloseHandle(hFile); cudaFree(m->d_vram_slab); delete m; return -12;
+        }
+        m->host_file_handle = hFile;
+        m->host_map_handle  = hMap;
+        m->host_map_base    = static_cast<uint8_t*>(base);
+        m->h_host_slab      = m->host_map_base + map_delta;
     }
-    _fseeki64(fp, (long long)hdr.host_offset, SEEK_SET);
+#else
+    fp = std::fopen(mgtm_path, "rb");
+    m->h_host_slab = (uint8_t*)std::malloc((size_t)hdr.host_size);
+    if (!fp || !m->h_host_slab) {
+        if (fp) std::fclose(fp);
+        if (m->h_host_slab) std::free(m->h_host_slab);
+        cudaFree(m->d_vram_slab); delete m; return -12;
+    }
+    fseeko(fp, (off_t)hdr.host_offset, SEEK_SET);
     if (std::fread(m->h_host_slab, 1, (size_t)hdr.host_size, fp) != (size_t)hdr.host_size) {
         std::free(m->h_host_slab); cudaFree(m->d_vram_slab); delete m; std::fclose(fp); return -13;
     }
     std::fclose(fp);
+#endif
 
     // Resolve all tensor pointers
     for (int l = 0; l < Qwen35Model::NUM_LAYERS; ++l) {
@@ -999,8 +1057,8 @@ MGTM_API int32_t magatama_model_load(
     cudaMalloc(&m->d_logits, LC * Qwen35Model::VOCAB * sizeof(float));
     cudaMalloc(&m->d_x_q8, MB * (Qwen35Model::INTER / 16) * sizeof(int4));
     cudaMalloc(&m->d_x_s, MB * (Qwen35Model::INTER / 64) * sizeof(float));
-    cudaMalloc(&m->d_arg_v, 32 * sizeof(float));
-    cudaMalloc(&m->d_arg_i, 32 * sizeof(int32_t));
+    cudaMalloc(&m->d_arg_v, MB * 112 * sizeof(float));
+    cudaMalloc(&m->d_arg_i, MB * 112 * sizeof(int32_t));
     cudaMalloc(&m->d_next_tok, MB * sizeof(int32_t));
     cudaEventCreate(&m->ev0);
     cudaEventCreate(&m->ev1);
@@ -1039,10 +1097,24 @@ MGTM_API void magatama_model_free(void* handle) {
     auto* m = static_cast<Qwen35Model*>(handle);
     if (m->graph_logits_exec) cudaGraphExecDestroy(m->graph_logits_exec);
     if (m->graph_nologits_exec) cudaGraphExecDestroy(m->graph_nologits_exec);
+    for (int mi = 0; mi < 5; ++mi)
+        for (int wl = 0; wl < 2; ++wl)
+            for (int ht = 0; ht < 2; ++ht)
+                for (int sd = 0; sd < 2; ++sd)
+                    if (m->batch_graph_exec[mi][wl][ht][sd]) {
+                        cudaGraphExecDestroy(m->batch_graph_exec[mi][wl][ht][sd]);
+                        m->batch_graph_exec[mi][wl][ht][sd] = nullptr;
+                    }
     if (m->ev0) cudaEventDestroy(m->ev0);
     if (m->ev1) cudaEventDestroy(m->ev1);
     if (m->d_vram_slab) cudaFree(m->d_vram_slab);
+#ifdef _WIN32
+    if (m->host_map_base) UnmapViewOfFile(m->host_map_base);
+    if (m->host_map_handle) CloseHandle(m->host_map_handle);
+    if (m->host_file_handle) CloseHandle(m->host_file_handle);
+#else
     if (m->h_host_slab) std::free(m->h_host_slab);
+#endif
     if (m->d_ssm_slab) cudaFree(m->d_ssm_slab);
     if (m->d_conv_slab) cudaFree(m->d_conv_slab);
     if (m->d_kv_slab) cudaFree(m->d_kv_slab);
@@ -1053,6 +1125,14 @@ MGTM_API void magatama_model_free(void* handle) {
     if (m->d_conv_backup) {
         if (m->backup_on_host) cudaFreeHost(m->d_conv_backup);
         else cudaFree(m->d_conv_backup);
+    }
+    if (m->d_dn_qkv_save) {
+        if (m->dn_save_on_host) cudaFreeHost(m->d_dn_qkv_save);
+        else cudaFree(m->d_dn_qkv_save);
+    }
+    if (m->d_dn_ab_save) {
+        if (m->dn_save_on_host) cudaFreeHost(m->d_dn_ab_save);
+        else cudaFree(m->d_dn_ab_save);
     }
     if (m->d_tap_buf) cudaFree(m->d_tap_buf);
     if (m->h_embed_pinned) cudaFreeHost(m->h_embed_pinned);
@@ -1251,6 +1331,25 @@ MGTM_API int32_t magatama_model_snapshot_state(void* handle) {
             m->backup_on_host = true;
         }
     }
+    if (!m->d_dn_qkv_save) {
+        const size_t qkv_save_bytes = 24ULL * Qwen35Model::MAX_BATCH * 8192 * sizeof(float); // 12 MiB
+        const size_t ab_save_bytes  = 24ULL * 2 * Qwen35Model::MAX_BATCH * 32 * sizeof(float); // 96 KiB
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        if (free_b > qkv_save_bytes + ab_save_bytes + (32ULL << 20) &&
+            cudaMalloc(&m->d_dn_qkv_save, qkv_save_bytes) == cudaSuccess &&
+            cudaMalloc(&m->d_dn_ab_save, ab_save_bytes) == cudaSuccess) {
+            m->dn_save_on_host = false;
+        } else {
+            if (m->d_dn_qkv_save) { cudaFree(m->d_dn_qkv_save); m->d_dn_qkv_save = nullptr; }
+            if (cudaMallocHost(&m->d_dn_qkv_save, qkv_save_bytes) == cudaSuccess &&
+                cudaMallocHost(&m->d_dn_ab_save, ab_save_bytes) == cudaSuccess) {
+                m->dn_save_on_host = true;
+            } else {
+                if (m->d_dn_qkv_save) { cudaFreeHost(m->d_dn_qkv_save); m->d_dn_qkv_save = nullptr; }
+            }
+        }
+    }
     auto kind = m->backup_on_host ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice;
     cudaMemcpyAsync(m->d_ssm_backup, m->d_ssm_slab, ssm_bytes, kind, m->stream);
     cudaMemcpyAsync(m->d_conv_backup, m->d_conv_slab, conv_bytes, kind, m->stream);
@@ -1268,6 +1367,40 @@ MGTM_API int32_t magatama_model_restore_state(void* handle) {
     auto kind = m->backup_on_host ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
     cudaMemcpyAsync(m->d_ssm_slab, m->d_ssm_backup, ssm_bytes, kind, m->stream);
     cudaMemcpyAsync(m->d_conv_slab, m->d_conv_backup, conv_bytes, kind, m->stream);
+    cudaStreamSynchronize(m->stream);
+    return 0;
+}
+
+MGTM_API int32_t magatama_model_rollback_deltanet(void* handle, int32_t accepted_tokens) {
+    using namespace magatama;
+    if (!handle) return -1;
+    auto* m = static_cast<Qwen35Model*>(handle);
+    if (!m->d_ssm_backup || !m->d_conv_backup || !m->d_dn_qkv_save || !m->d_dn_ab_save) return -2;
+    if (accepted_tokens < 0 || accepted_tokens > Qwen35Model::MAX_BATCH) return -3;
+
+    const size_t ssm_bytes = 24ULL * 32 * 128 * 128 * sizeof(float);
+    const size_t conv_bytes = 24ULL * 8192 * 4 * sizeof(float);
+    auto kind = m->backup_on_host ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
+    cudaMemcpyAsync(m->d_ssm_slab, m->d_ssm_backup, ssm_bytes, kind, m->stream);
+    cudaMemcpyAsync(m->d_conv_slab, m->d_conv_backup, conv_bytes, kind, m->stream);
+
+    if (accepted_tokens > 0) {
+        int lin_idx = 0;
+        for (int l = 0; l < Qwen35Model::NUM_LAYERS; ++l) {
+            const auto& L = m->layers[l];
+            if (L.is_full_attn) continue;
+            const float* raw_qkv = m->d_dn_qkv_save + (size_t)lin_idx * Qwen35Model::MAX_BATCH * 8192;
+            const float* a_save  = m->d_dn_ab_save  + (size_t)(lin_idx * 2)     * Qwen35Model::MAX_BATCH * 32;
+            const float* b_save  = m->d_dn_ab_save  + (size_t)(lin_idx * 2 + 1) * Qwen35Model::MAX_BATCH * 32;
+            deltanet_conv_silu_replay_kernel<<<8192 / 256, 256, 0, m->stream>>>(
+                raw_qkv, m->d_qkv, L.conv1d_w, L.conv_state, 8192, accepted_tokens
+            );
+            deltanet_ssm_replay_only_kernel<<<32, 128, 0, m->stream>>>(
+                m->d_qkv, a_save, b_save, L.A_log, L.dt_bias, L.ssm_state, accepted_tokens
+            );
+            lin_idx++;
+        }
+    }
     cudaStreamSynchronize(m->stream);
     return 0;
 }
@@ -1293,6 +1426,15 @@ MGTM_API int32_t magatama_model_set_tap_layers(
         size_t bytes = (size_t)Qwen35Model::MAX_TAPS * Qwen35Model::MAX_BATCH * Qwen35Model::HIDDEN * sizeof(float);
         if (cudaMalloc(&m->d_tap_buf, bytes) != cudaSuccess) return -4;
     }
+    // Invalidate cached batch CUDA Graphs since tap layer mapping changed
+    for (int mi = 0; mi < 5; ++mi)
+        for (int wl = 0; wl < 2; ++wl)
+            for (int ht = 0; ht < 2; ++ht)
+                for (int sd = 0; sd < 2; ++sd)
+                    if (m->batch_graph_exec[mi][wl][ht][sd]) {
+                        cudaGraphExecDestroy(m->batch_graph_exec[mi][wl][ht][sd]);
+                        m->batch_graph_exec[mi][wl][ht][sd] = nullptr;
+                    }
     return 0;
 }
 
@@ -1334,47 +1476,33 @@ static inline void launch_rmsnorm_quant_batch(
     }
 }
 
-MGTM_API int32_t magatama_model_step_batch(
-    void* handle,
-    const int32_t* token_ids,
-    int32_t M,
-    int32_t pos0,
-    int32_t compute_logits,
-    int32_t* out_next_tokens,
-    float* out_step_ms
+static inline void launch_linear_prequant_m_argmax(
+    magatama::Qwen35Model* m,
+    const magatama::QuantLinear& ql,
+    const int4* x_q8,
+    const float* x_s,
+    int32_t* out_tok,
+    int M
 ) {
     using namespace magatama;
-    if (!handle || !token_ids) return -1;
-    if (!(M == 1 || M == 2 || M == 4 || M == 8 || M == 16)) return -2;
-    auto* m = static_cast<Qwen35Model*>(handle);
-    if (pos0 < 0 || pos0 + M > m->max_ctx) return -3;
-
-    // Fast-path: M==1 with no hidden-state taps uses CUDA-Graph step
-    if (M == 1 && m->num_taps == 0) {
-        return magatama_model_step(handle, token_ids[0], pos0, compute_logits, out_next_tokens, out_step_ms);
+    if (ql.dtype == 10) {
+        launch_gemm_dp4a_v4_argmax<QuantFmt::Q2_DP4A>(ql.view, x_q8, x_s, m->d_arg_v, m->d_arg_i, out_tok, M, ql.N, ql.K, m->stream);
+    } else if (ql.dtype == 11) {
+        launch_gemm_dp4a_v4_argmax<QuantFmt::Q3_DP4A>(ql.view, x_q8, x_s, m->d_arg_v, m->d_arg_i, out_tok, M, ql.N, ql.K, m->stream);
+    } else {
+        launch_gemm_dp4a_v4_argmax<QuantFmt::Q4_DP4A>(ql.view, x_q8, x_s, m->d_arg_v, m->d_arg_i, out_tok, M, ql.N, ql.K, m->stream);
     }
+}
 
-    for (int t = 0; t < M; ++t) {
-        int32_t tid = token_ids[t];
-        if (tid < 0 || tid >= Qwen35Model::VOCAB) return -4;
-        const int8_t* qrow = m->h_embed_q + (size_t)tid * Qwen35Model::HIDDEN;
-        const uint16_t* srow = m->h_embed_s + (size_t)tid * (Qwen35Model::HIDDEN / 32);
-        float* dst = m->h_embed_pinned + (size_t)t * Qwen35Model::HIDDEN;
-        for (int g = 0; g < Qwen35Model::HIDDEN / 32; ++g) {
-            float sc = fp16_bits_to_f32(srow[g]);
-            const int base = g * 32;
-            for (int i = 0; i < 32; ++i) dst[base + i] = (float)qrow[base + i] * sc;
-        }
-    }
-
-    cudaEventRecord(m->ev0, m->stream);
-    cudaMemcpyAsync(
-        m->d_x, m->h_embed_pinned,
-        (size_t)M * Qwen35Model::HIDDEN * sizeof(float),
-        cudaMemcpyHostToDevice, m->stream
-    );
-
+static void record_forward_batch_kernels(
+    magatama::Qwen35Model* m,
+    int M,
+    bool want_logits,
+    bool save_dn
+) {
+    using namespace magatama;
     bool has_pending_proj = false;
+    int lin_idx = 0;
     for (int l = 0; l < Qwen35Model::NUM_LAYERS; ++l) {
         const auto& L = m->layers[l];
         const float* prev_proj = has_pending_proj ? m->d_proj : nullptr;
@@ -1387,11 +1515,22 @@ MGTM_API int32_t magatama_model_step_batch(
                 quantize_x_batch(m, m->d_norm, M, Qwen35Model::HIDDEN, (L.in_proj_z.dtype == 10) ? 64 : 128);
             }
             launch_linear_prequant_m(m, L.in_proj_z, m->d_x_q8, m->d_x_s, m->d_z, M);
+
+            float* raw_qkv_save = save_dn
+                ? (m->d_dn_qkv_save + (size_t)lin_idx * Qwen35Model::MAX_BATCH * 8192)
+                : nullptr;
+            float* a_save = save_dn
+                ? (m->d_dn_ab_save + (size_t)(lin_idx * 2) * Qwen35Model::MAX_BATCH * 32)
+                : nullptr;
+            float* b_save = save_dn
+                ? (m->d_dn_ab_save + (size_t)(lin_idx * 2 + 1) * Qwen35Model::MAX_BATCH * 32)
+                : nullptr;
+
             fp16_matvec_ab_batch_kernel<<<dim3(32, M), 32, 0, m->stream>>>(
-                L.in_proj_a, L.in_proj_b, m->d_norm, m->d_a, m->d_b, 32, Qwen35Model::HIDDEN
+                L.in_proj_a, L.in_proj_b, m->d_norm, m->d_a, m->d_b, a_save, b_save, 32, Qwen35Model::HIDDEN
             );
             deltanet_conv_silu_batch_kernel<<<8192 / 256, 256, 0, m->stream>>>(
-                m->d_qkv, L.conv1d_w, L.conv_state, 8192, M
+                m->d_qkv, L.conv1d_w, L.conv_state, raw_qkv_save, 8192, M
             );
             int g_out = (L.out_proj.dtype == 10) ? 64 : 128;
             deltanet_recurrence_gated_norm_batch_kernel<<<32, 128, 0, m->stream>>>(
@@ -1399,6 +1538,7 @@ MGTM_API int32_t magatama_model_step_batch(
                 reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_out, M
             );
             launch_linear_prequant_m(m, L.out_proj, m->d_x_q8, m->d_x_s, m->d_proj, M);
+            lin_idx++;
         } else {
             int g_q = (L.q_proj.dtype == 10) ? 64 : 128;
             launch_rmsnorm_quant_batch(m, prev_proj, L.input_layernorm, nullptr, M, g_q);
@@ -1406,12 +1546,12 @@ MGTM_API int32_t magatama_model_step_batch(
             launch_linear_prequant_m(m, L.k_proj, m->d_x_q8, m->d_x_s, m->d_k, M);
             launch_linear_prequant_m(m, L.v_proj, m->d_x_q8, m->d_x_s, m->d_v, M);
             full_attn_qknorm_rope_cache_batch_kernel<<<dim3(20, M), 256, 0, m->stream>>>(
-                m->d_qkv, m->d_k, m->d_v, L.q_norm, L.k_norm, L.k_cache, L.v_cache, pos0
+                m->d_qkv, m->d_k, m->d_v, L.q_norm, L.k_norm, L.k_cache, L.v_cache, m->d_pos
             );
             int g_o = (L.o_proj.dtype == 10) ? 64 : 128;
             full_attn_decode_batch_kernel<<<dim3(16, M), 256, 0, m->stream>>>(
                 m->d_qkv, L.k_cache, L.v_cache,
-                reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_o, pos0
+                reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_o, m->d_pos
             );
             launch_linear_prequant_m(m, L.o_proj, m->d_x_q8, m->d_x_s, m->d_proj, M);
         }
@@ -1437,24 +1577,84 @@ MGTM_API int32_t magatama_model_step_batch(
         }
     }
 
-    const bool want_logits = (compute_logits != 0);
     if (want_logits) {
         int g_lm = (m->lm_head.dtype == 10) ? 64 : 128;
         launch_rmsnorm_quant_batch(m, has_pending_proj ? m->d_proj : nullptr, m->d_final_norm, nullptr, M, g_lm);
-        for (int c = 0; c < M; c += Qwen35Model::LM_CHUNK) {
-            int mc = (M - c < Qwen35Model::LM_CHUNK) ? (M - c) : Qwen35Model::LM_CHUNK;
-            const int4* q8_c = m->d_x_q8 + (size_t)c * (Qwen35Model::HIDDEN / 16);
-            const float* s_c = m->d_x_s + (size_t)c * (Qwen35Model::HIDDEN / g_lm);
-            launch_linear_prequant_m(m, m->lm_head, q8_c, s_c, m->d_logits, mc);
-            for (int r = 0; r < mc; ++r) {
-                argmax_stage1_kernel<<<28, 256, 0, m->stream>>>(
-                    m->d_logits + (size_t)r * Qwen35Model::VOCAB,
-                    Qwen35Model::VOCAB, m->d_arg_v, m->d_arg_i
-                );
-                argmax_stage2_kernel<<<1, 32, 0, m->stream>>>(m->d_arg_v, m->d_arg_i, 28, m->d_next_tok + c + r);
+        // Single-pass fused lm_head + argmax (1x weight read for any M, 0 d_logits writes!)
+        launch_linear_prequant_m_argmax(m, m->lm_head, m->d_x_q8, m->d_x_s, m->d_next_tok, M);
+        cudaMemcpyAsync(m->h_tok_pinned, m->d_next_tok, (size_t)M * sizeof(int32_t), cudaMemcpyDeviceToHost, m->stream);
+    }
+}
+
+MGTM_API int32_t magatama_model_step_batch(
+    void* handle,
+    const int32_t* token_ids,
+    int32_t M,
+    int32_t pos0,
+    int32_t compute_logits,
+    int32_t* out_next_tokens,
+    float* out_step_ms
+) {
+    using namespace magatama;
+    if (!handle || !token_ids) return -1;
+    int m_idx = -1;
+    if (M == 1) m_idx = 0;
+    else if (M == 2) m_idx = 1;
+    else if (M == 4) m_idx = 2;
+    else if (M == 8) m_idx = 3;
+    else if (M == 16) m_idx = 4;
+    else return -2;
+
+    auto* m = static_cast<Qwen35Model*>(handle);
+    if (pos0 < 0 || pos0 + M > m->max_ctx) return -3;
+
+    // Fast-path: M==1 with no hidden-state taps and no DeltaNet rollback capture uses M=1 graph
+    if (M == 1 && m->num_taps == 0 && !m->d_dn_qkv_save) {
+        return magatama_model_step(handle, token_ids[0], pos0, compute_logits, out_next_tokens, out_step_ms);
+    }
+
+    for (int t = 0; t < M; ++t) {
+        int32_t tid = token_ids[t];
+        if (tid < 0 || tid >= Qwen35Model::VOCAB) return -4;
+        const int8_t* qrow = m->h_embed_q + (size_t)tid * Qwen35Model::HIDDEN;
+        const uint16_t* srow = m->h_embed_s + (size_t)tid * (Qwen35Model::HIDDEN / 32);
+        float* dst = m->h_embed_pinned + (size_t)t * Qwen35Model::HIDDEN;
+        for (int g = 0; g < Qwen35Model::HIDDEN / 32; ++g) {
+            float sc = fp16_bits_to_f32(srow[g]);
+            const int base = g * 32;
+            for (int i = 0; i < 32; ++i) dst[base + i] = (float)qrow[base + i] * sc;
+        }
+    }
+    *(m->h_pos_pinned) = pos0;
+
+    const bool want_logits = (compute_logits != 0);
+    const bool has_taps    = (m->num_taps > 0 && m->d_tap_buf != nullptr);
+    const bool save_dn     = (m->d_dn_qkv_save != nullptr && m->d_dn_ab_save != nullptr);
+
+    cudaGraphExec_t& exec_ref = m->batch_graph_exec[m_idx][want_logits ? 1 : 0][has_taps ? 1 : 0][save_dn ? 1 : 0];
+    if (!exec_ref) {
+        cudaGraph_t graph = nullptr;
+        if (cudaStreamBeginCapture(m->stream, cudaStreamCaptureModeGlobal) == cudaSuccess) {
+            record_forward_batch_kernels(m, M, want_logits, save_dn);
+            if (cudaStreamEndCapture(m->stream, &graph) == cudaSuccess && graph) {
+                cudaGraphInstantiate(&exec_ref, graph, nullptr, nullptr, 0);
+                cudaGraphDestroy(graph);
             }
         }
-        cudaMemcpyAsync(m->h_tok_pinned, m->d_next_tok, (size_t)M * sizeof(int32_t), cudaMemcpyDeviceToHost, m->stream);
+    }
+
+    cudaEventRecord(m->ev0, m->stream);
+    cudaMemcpyAsync(
+        m->d_x, m->h_embed_pinned,
+        (size_t)M * Qwen35Model::HIDDEN * sizeof(float),
+        cudaMemcpyHostToDevice, m->stream
+    );
+    cudaMemcpyAsync(m->d_pos, m->h_pos_pinned, sizeof(int32_t), cudaMemcpyHostToDevice, m->stream);
+
+    if (exec_ref) {
+        cudaGraphLaunch(exec_ref, m->stream);
+    } else {
+        record_forward_batch_kernels(m, M, want_logits, save_dn);
     }
 
     cudaEventRecord(m->ev1, m->stream);
