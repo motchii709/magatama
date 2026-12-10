@@ -47,7 +47,11 @@ struct DFlashDrafter {
     int max_ctx = 2048;
     int kv_len  = 0;
 
-    uint8_t* d_vram_slab = nullptr;
+    Qwen35Model* target_ref = nullptr;
+    uint8_t* d_global_slab = nullptr;
+    uint8_t* d_layer_slab[NUM_LAYERS] = {};     // Resident per-layer GDDR6 slabs (nullptr if swapped)
+    uint8_t* h_layer_swap_src[NUM_LAYERS] = {}; // Pinned Host slabs for swapped layers 0..swap_k-1
+    int      swap_k = 0;
     uint64_t vram_slab_bytes = 0;
 
     // 69 DFlash weights (3 global + 6 * 11 per-layer)
@@ -73,7 +77,9 @@ struct DFlashDrafter {
     float* h_margins_pinned = nullptr; // [16]
     int32_t* d_pos_kv       = nullptr; // [3] = {pos, kv_len, total_kv_len}
     int32_t* h_pos_kv_pin   = nullptr; // [3]
-    cudaGraphExec_t draft_graph_exec[3][2] = {}; // [b_idx: 4/8/16][has_margins: 0/1]
+    cudaGraphExec_t draft_graph_exec[3][2] = {};                // [b_idx: 4/8/16][has_margins: 0/1]
+    cudaGraphExec_t draft_swap_layer_graph[3][NUM_LAYERS] = {}; // [b_idx][l] for l < swap_k
+    cudaGraphExec_t draft_swap_suffix_graph[3][2] = {};         // [b_idx][has_margins] for l >= swap_k + lm_head
 
     cudaEvent_t ev0 = nullptr;
     cudaEvent_t ev1 = nullptr;
@@ -163,9 +169,26 @@ MGTM_API void magatama_dflash_free(void* dflash_handle) {
     using namespace magatama;
     if (!dflash_handle) return;
     auto* df = static_cast<DFlashDrafter*>(dflash_handle);
+    if (df->target_ref && df->swap_k > 0) {
+        swap_ensure_target_all(df->target_ref);
+        cudaStreamSynchronize(df->target_ref->stream);
+        df->target_ref->swap_k = 0;
+        df->target_ref->dflash_owns_swap = false;
+        df->target_ref->dflash_prefetch_inflight = false;
+        df->target_ref->target_restore_inflight = false;
+        for (int s = 0; s < Qwen35Model::MAX_SWAP_LAYERS; ++s) {
+            df->target_ref->h_dflash_swap_src[s] = nullptr;
+            df->target_ref->swap_dflash_bytes[s] = 0;
+        }
+        swap_destroy_batch_graphs(df->target_ref);
+    }
     if (df->ev0) cudaEventDestroy(df->ev0);
     if (df->ev1) cudaEventDestroy(df->ev1);
-    if (df->d_vram_slab) cudaFree(df->d_vram_slab);
+    if (df->d_global_slab) cudaFree(df->d_global_slab);
+    for (int l = 0; l < DFlashDrafter::NUM_LAYERS; ++l) {
+        if (df->d_layer_slab[l]) cudaFree(df->d_layer_slab[l]);
+        if (df->h_layer_swap_src[l]) cudaFreeHost(df->h_layer_swap_src[l]);
+    }
     if (df->d_kv_slab) cudaFree(df->d_kv_slab);
     if (df->d_ctx_feat) cudaFree(df->d_ctx_feat);
     if (df->d_fc_q8) cudaFree(df->d_fc_q8);
@@ -182,6 +205,10 @@ MGTM_API void magatama_dflash_free(void* dflash_handle) {
     for (int b = 0; b < 3; ++b) {
         for (int m = 0; m < 2; ++m) {
             if (df->draft_graph_exec[b][m]) cudaGraphExecDestroy(df->draft_graph_exec[b][m]);
+            if (df->draft_swap_suffix_graph[b][m]) cudaGraphExecDestroy(df->draft_swap_suffix_graph[b][m]);
+        }
+        for (int l = 0; l < DFlashDrafter::NUM_LAYERS; ++l) {
+            if (df->draft_swap_layer_graph[b][l]) cudaGraphExecDestroy(df->draft_swap_layer_graph[b][l]);
         }
     }
     delete df;
@@ -248,62 +275,249 @@ MGTM_API int32_t magatama_dflash_load(
     df->max_ctx = max_ctx;
     df->kv_len  = 0;
     df->vram_slab_bytes = hdr.vram_size;
+    df->target_ref = target;
 
-    if (cudaMalloc(&df->d_vram_slab, (size_t)hdr.vram_size) != cudaSuccess) {
-        delete df; std::fclose(fp); return -8;
+    // 1. Allocate KV cache & scratch buffers FIRST so free VRAM reflects real GDDR6 headroom
+    constexpr size_t MB = DFlashDrafter::MAX_BLOCK;
+    const size_t kv_per_side = (size_t)max_ctx * DFlashDrafter::KV_HEADS * DFlashDrafter::HEAD_DIM;
+    const size_t kv_total    = (size_t)DFlashDrafter::NUM_LAYERS * 2ULL * kv_per_side;
+
+    if (cudaMalloc(&df->d_kv_slab, kv_total * sizeof(half)) != cudaSuccess ||
+        cudaMalloc(&df->d_ctx_feat, MB * DFlashDrafter::HIDDEN * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&df->d_fc_q8, MB * (DFlashDrafter::FC_IN / 16) * sizeof(int4)) != cudaSuccess ||
+        cudaMalloc(&df->d_fc_s, MB * (DFlashDrafter::FC_IN / 64) * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&df->d_df_x, MB * DFlashDrafter::HIDDEN * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&df->d_df_q, MB * DFlashDrafter::HIDDEN * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&df->d_df_k, MB * (DFlashDrafter::KV_HEADS * DFlashDrafter::HEAD_DIM) * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&df->d_df_v, MB * (DFlashDrafter::KV_HEADS * DFlashDrafter::HEAD_DIM) * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&df->d_arg_v2, 32 * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&df->d_out_margins, MB * sizeof(float)) != cudaSuccess ||
+        cudaMallocHost(&df->h_margins_pinned, MB * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&df->d_pos_kv, 3 * sizeof(int32_t)) != cudaSuccess ||
+        cudaMallocHost(&df->h_pos_kv_pin, 3 * sizeof(int32_t)) != cudaSuccess ||
+        cudaEventCreate(&df->ev0) != cudaSuccess ||
+        cudaEventCreate(&df->ev1) != cudaSuccess) {
+        magatama_dflash_free(df); std::fclose(fp); return -14;
+    }
+    for (int l = 0; l < DFlashDrafter::NUM_LAYERS; ++l) {
+        df->layers[l].k_cache = df->d_kv_slab + (size_t)(l * 2)     * kv_per_side;
+        df->layers[l].v_cache = df->d_kv_slab + (size_t)(l * 2 + 1) * kv_per_side;
     }
 
-    const size_t chunk_sz = (size_t)std::min<uint64_t>(32ULL * 1024 * 1024, hdr.vram_size);
+    // 2. Partition DFlash tensors into 7 independent groups: 0..5 = per-layer, 6 = global (fc/norms)
+    struct GroupEntry {
+        size_t   desc_idx;
+        uint64_t group_off;
+        uint64_t bytes;
+    };
+    std::vector<GroupEntry> groups[DFlashDrafter::NUM_LAYERS + 1];
+    uint64_t group_bytes[DFlashDrafter::NUM_LAYERS + 1] = {};
+    for (size_t i = 0; i < descs.size(); ++i) {
+        const auto& d = descs[i];
+        if (d.location != 0) continue;
+        std::string name(strtab.data() + d.name_offset, d.name_len);
+        int g = DFlashDrafter::NUM_LAYERS; // default: global group 6
+        if (name.rfind("layers.", 0) == 0) {
+            const char* p = name.c_str() + 7;
+            char* endp = nullptr;
+            int l = (int)std::strtol(p, &endp, 10);
+            if (l >= 0 && l < DFlashDrafter::NUM_LAYERS && endp && *endp == '.') g = l;
+        }
+        uint64_t off = (group_bytes[g] + 255ULL) & ~255ULL;
+        uint64_t sz  = d.padded_bytes ? d.padded_bytes : d.data_bytes;
+        groups[g].push_back({i, off, sz});
+        group_bytes[g] = off + sz;
+    }
+
+    // Allocate staging buffer (max single tensor or 32 MiB)
+    uint64_t max_tensor_sz = 0;
+    for (const auto& d : descs) {
+        uint64_t sz = d.padded_bytes ? d.padded_bytes : d.data_bytes;
+        if (sz > max_tensor_sz) max_tensor_sz = sz;
+    }
+    const size_t stage_sz = (size_t)std::max<uint64_t>(4ULL << 20, std::min<uint64_t>(64ULL << 20, max_tensor_sz));
     uint8_t* stage = nullptr;
-    if (cudaMallocHost(&stage, chunk_sz) != cudaSuccess) {
+    if (cudaMallocHost(&stage, stage_sz) != cudaSuccess) {
         magatama_dflash_free(df); std::fclose(fp); return -9;
     }
-    _fseeki64(fp, (long long)hdr.vram_offset, SEEK_SET);
-    uint64_t copied = 0;
-    while (copied < hdr.vram_size) {
-        size_t to_read = (size_t)std::min<uint64_t>(chunk_sz, hdr.vram_size - copied);
-        if (std::fread(stage, 1, to_read, fp) != to_read) {
-            cudaFreeHost(stage); magatama_dflash_free(df); std::fclose(fp); return -10;
+
+    auto read_group_to_device = [&](int g, uint8_t* d_dst) -> bool {
+        for (const auto& e : groups[g]) {
+            const auto& d = descs[e.desc_idx];
+            _fseeki64(fp, (long long)d.data_offset, SEEK_SET);
+            uint64_t done = 0;
+            while (done < e.bytes) {
+                size_t chunk = (size_t)std::min<uint64_t>(stage_sz, e.bytes - done);
+                if (std::fread(stage, 1, chunk, fp) != chunk) return false;
+                if (cudaMemcpy(d_dst + e.group_off + done, stage, chunk, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+                done += chunk;
+            }
         }
-        if (cudaMemcpy(df->d_vram_slab + copied, stage, to_read, cudaMemcpyHostToDevice) != cudaSuccess) {
-            cudaFreeHost(stage); magatama_dflash_free(df); std::fclose(fp); return -11;
+        return true;
+    };
+
+    auto read_group_to_host = [&](int g, uint8_t* h_dst) -> bool {
+        for (const auto& e : groups[g]) {
+            const auto& d = descs[e.desc_idx];
+            _fseeki64(fp, (long long)d.data_offset, SEEK_SET);
+            if (std::fread(h_dst + e.group_off, 1, (size_t)e.bytes, fp) != (size_t)e.bytes) return false;
         }
-        copied += to_read;
+        return true;
+    };
+
+    // 3. Allocate global slab (fc + hidden_norm + norm, ~36-50 MiB) in GDDR6
+    if (group_bytes[DFlashDrafter::NUM_LAYERS] == 0 ||
+        cudaMalloc(&df->d_global_slab, (size_t)group_bytes[DFlashDrafter::NUM_LAYERS]) != cudaSuccess ||
+        !read_group_to_device(DFlashDrafter::NUM_LAYERS, df->d_global_slab)) {
+        cudaFreeHost(stage); magatama_dflash_free(df); std::fclose(fp); return -8;
+    }
+
+    // 4. Per-layer GDDR6 allocation from back (l=5 down to 0) so any swapped layers are 0..swap_k-1.
+    //    Auto-policy: if all 6 layers fit in free GDDR6, keep 6/6 resident (swap_k=0).
+    //    On tight <=6 GiB GPUs (e.g. 4 GB GTX 1650 under WDDM), cap swap_k at NUM_LAYERS-1 (5/6)
+    //    so at least 1 layer stays resident and Target restore overlaps cleanly without stalling verify.
+    //    Override anytime via MAGATAMA_DFLASH_SWAP_K=0..6.
+    int forced_swap_k = -1;
+    if (const char* env_sk = std::getenv("MAGATAMA_DFLASH_SWAP_K")) {
+        forced_swap_k = std::atoi(env_sk);
+        if (forced_swap_k < 0) forced_swap_k = 0;
+        if (forced_swap_k > DFlashDrafter::NUM_LAYERS) forced_swap_k = DFlashDrafter::NUM_LAYERS;
+    }
+    if (forced_swap_k < 0) {
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        uint64_t total_layers_bytes = 0;
+        for (int l = 0; l < DFlashDrafter::NUM_LAYERS; ++l) total_layers_bytes += group_bytes[l];
+        if (free_b >= total_layers_bytes + (64ULL << 20)) {
+            forced_swap_k = 0;
+        } else if (total_b <= (6ULL << 30)) {
+            int fit_layers = 0;
+            uint64_t acc = 64ULL << 20;
+            for (int l = DFlashDrafter::NUM_LAYERS - 1; l >= 0; --l) {
+                if (acc + group_bytes[l] <= free_b) { acc += group_bytes[l]; fit_layers++; }
+                else break;
+            }
+            if (fit_layers < 1) fit_layers = 1; // keep >=1 layer resident to avoid K=6 restore stall
+            forced_swap_k = DFlashDrafter::NUM_LAYERS - fit_layers;
+        } else {
+            forced_swap_k = 0;
+        }
+    }
+    uint8_t* layer_gpu_base[DFlashDrafter::NUM_LAYERS] = {};
+    int swap_k = forced_swap_k;
+    for (int l = DFlashDrafter::NUM_LAYERS - 1; l >= forced_swap_k; --l) {
+        if (cudaMalloc(&df->d_layer_slab[l], (size_t)group_bytes[l]) == cudaSuccess) {
+            if (!read_group_to_device(l, df->d_layer_slab[l])) {
+                cudaFreeHost(stage); magatama_dflash_free(df); std::fclose(fp); return -10;
+            }
+            layer_gpu_base[l] = df->d_layer_slab[l];
+        } else {
+            swap_k = l + 1;
+            break;
+        }
+    }
+
+    // 5. Bind overflow layers 0..swap_k-1 to Target layers 0..swap_k-1 VRAM (Shared Ping-Pong)
+    int shared_count = 0;
+    for (int s = 0; s < swap_k; ++s) {
+        uint64_t t_span = target->layer_vram_exclusive[s]
+            ? (target->layer_vram_end[s] - target->layer_vram_begin[s]) : 0;
+        if (s < Qwen35Model::MAX_SWAP_LAYERS && t_span >= group_bytes[s] && group_bytes[s] > 0) {
+            if (!target->h_target_swap_src[s]) {
+                if (cudaMallocHost(&target->h_target_swap_src[s], (size_t)t_span) != cudaSuccess) {
+                    cudaFreeHost(stage); magatama_dflash_free(df); std::fclose(fp); return -11;
+                }
+                if (cudaMemcpy(target->h_target_swap_src[s], target->d_vram_slab + target->layer_vram_begin[s],
+                               (size_t)t_span, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    cudaFreeHost(stage); magatama_dflash_free(df); std::fclose(fp); return -11;
+                }
+            }
+            if (cudaMallocHost(&df->h_layer_swap_src[s], (size_t)group_bytes[s]) != cudaSuccess ||
+                !read_group_to_host(s, df->h_layer_swap_src[s])) {
+                cudaFreeHost(stage); magatama_dflash_free(df); std::fclose(fp); return -11;
+            }
+            layer_gpu_base[s]            = target->d_vram_slab + target->layer_vram_begin[s];
+            target->swap_vram[s]         = layer_gpu_base[s];
+            target->swap_target_bytes[s] = (size_t)t_span;
+            target->h_dflash_swap_src[s] = df->h_layer_swap_src[s];
+            target->swap_dflash_bytes[s] = (size_t)group_bytes[s];
+            shared_count++;
+        } else {
+            // Fallback: allocate directly in VRAM if Target layer cannot be shared
+            if (cudaMalloc(&df->d_layer_slab[s], (size_t)group_bytes[s]) != cudaSuccess ||
+                !read_group_to_device(s, df->d_layer_slab[s])) {
+                cudaFreeHost(stage); magatama_dflash_free(df); std::fclose(fp); return -11;
+            }
+            layer_gpu_base[s] = df->d_layer_slab[s];
+        }
     }
     cudaFreeHost(stage);
     std::fclose(fp);
 
-    for (const auto& d : descs) {
-        if (d.location != 0) continue;
-        std::string name(strtab.data() + d.name_offset, d.name_len);
-        const uint8_t* ptr = df->d_vram_slab + (d.data_offset - hdr.vram_offset);
-        int N = (int)d.shape[0];
-        int K = (d.ndim >= 2) ? (int)d.shape[1] : 1;
+    if (shared_count == swap_k && swap_k > 0) {
+        // Keep tiny DeltaNet rollback weights (conv1d_w 64 KiB + A_log 128 B + dt_bias 128 B)
+        // permanently resident so rollback_deltanet never reads swapped VRAM!
+        if (!target->d_swap_dn_tiny) {
+            constexpr size_t CONV_B = 8192 * 4 * sizeof(half);  // 65536 B
+            constexpr size_t VEC_B  = 256;                      // 128 B aligned to 256 B
+            constexpr size_t PER_L  = CONV_B + 2 * VEC_B;       // 66048 B (~64.5 KiB)
+            if (cudaMalloc(&target->d_swap_dn_tiny, (size_t)Qwen35Model::MAX_SWAP_LAYERS * PER_L) == cudaSuccess) {
+                for (int s = 0; s < Qwen35Model::MAX_SWAP_LAYERS; ++s) {
+                    auto& TL = target->layers[s];
+                    if (TL.is_full_attn) continue;
+                    uint8_t* base = target->d_swap_dn_tiny + (size_t)s * PER_L;
+                    cudaMemcpy(base,                  TL.conv1d_w, CONV_B,             cudaMemcpyDeviceToDevice);
+                    cudaMemcpy(base + CONV_B,         TL.A_log,    32 * sizeof(float), cudaMemcpyDeviceToDevice);
+                    cudaMemcpy(base + CONV_B + VEC_B, TL.dt_bias,  32 * sizeof(float), cudaMemcpyDeviceToDevice);
+                    TL.conv1d_w = reinterpret_cast<const half*>(base);
+                    TL.A_log    = reinterpret_cast<const float*>(base + CONV_B);
+                    TL.dt_bias  = reinterpret_cast<const float*>(base + CONV_B + VEC_B);
+                }
+            }
+        }
+        df->swap_k = swap_k;
+        target->swap_k = swap_k;
+        target->dflash_owns_swap = false;
+        target->dflash_prefetch_inflight = false;
+        target->target_restore_inflight = false;
+        swap_destroy_batch_graphs(target);
+    }
 
-        if (name == "fc.weight") {
-            df->fc = make_quant_linear(ptr, d.dtype, N, K);
-        } else if (name == "hidden_norm.weight") {
-            df->hidden_norm = reinterpret_cast<const half*>(ptr);
-        } else if (name == "norm.weight") {
-            df->norm = reinterpret_cast<const half*>(ptr);
-        } else if (name.rfind("layers.", 0) == 0) {
-            const char* p = name.c_str() + 7;
-            char* endp = nullptr;
-            int l = (int)std::strtol(p, &endp, 10);
-            if (l < 0 || l >= DFlashDrafter::NUM_LAYERS || !endp || *endp != '.') continue;
-            std::string sub(endp + 1);
-            auto& L = df->layers[l];
-            if      (sub == "input_layernorm.weight")          L.input_layernorm     = reinterpret_cast<const half*>(ptr);
-            else if (sub == "post_attention_layernorm.weight") L.post_attn_layernorm = reinterpret_cast<const half*>(ptr);
-            else if (sub == "self_attn.q_proj.weight")         L.q_proj              = make_quant_linear(ptr, d.dtype, N, K);
-            else if (sub == "self_attn.k_proj.weight")         L.k_proj              = make_quant_linear(ptr, d.dtype, N, K);
-            else if (sub == "self_attn.v_proj.weight")         L.v_proj              = make_quant_linear(ptr, d.dtype, N, K);
-            else if (sub == "self_attn.o_proj.weight")         L.o_proj              = make_quant_linear(ptr, d.dtype, N, K);
-            else if (sub == "self_attn.q_norm.weight")         L.q_norm              = reinterpret_cast<const half*>(ptr);
-            else if (sub == "self_attn.k_norm.weight")         L.k_norm              = reinterpret_cast<const half*>(ptr);
-            else if (sub == "mlp.gate_proj.weight")            L.gate_proj           = make_quant_linear(ptr, d.dtype, N, K);
-            else if (sub == "mlp.up_proj.weight")              L.up_proj             = make_quant_linear(ptr, d.dtype, N, K);
-            else if (sub == "mlp.down_proj.weight")            L.down_proj           = make_quant_linear(ptr, d.dtype, N, K);
+    // 6. Resolve all 69 DFlash tensor GPU pointers inside their respective slabs
+    for (int g = 0; g <= DFlashDrafter::NUM_LAYERS; ++g) {
+        const uint8_t* base_ptr = (g == DFlashDrafter::NUM_LAYERS) ? df->d_global_slab : layer_gpu_base[g];
+        for (const auto& e : groups[g]) {
+            const auto& d = descs[e.desc_idx];
+            std::string name(strtab.data() + d.name_offset, d.name_len);
+            const uint8_t* ptr = base_ptr + e.group_off;
+            int N = (int)d.shape[0];
+            int K = (d.ndim >= 2) ? (int)d.shape[1] : 1;
+
+            if (name == "fc.weight") {
+                df->fc = make_quant_linear(ptr, d.dtype, N, K);
+            } else if (name == "hidden_norm.weight") {
+                df->hidden_norm = reinterpret_cast<const half*>(ptr);
+            } else if (name == "norm.weight") {
+                df->norm = reinterpret_cast<const half*>(ptr);
+            } else if (name.rfind("layers.", 0) == 0) {
+                const char* p = name.c_str() + 7;
+                char* endp = nullptr;
+                int l = (int)std::strtol(p, &endp, 10);
+                if (l < 0 || l >= DFlashDrafter::NUM_LAYERS || !endp || *endp != '.') continue;
+                std::string sub(endp + 1);
+                auto& L = df->layers[l];
+                if      (sub == "input_layernorm.weight")          L.input_layernorm     = reinterpret_cast<const half*>(ptr);
+                else if (sub == "post_attention_layernorm.weight") L.post_attn_layernorm = reinterpret_cast<const half*>(ptr);
+                else if (sub == "self_attn.q_proj.weight")         L.q_proj              = make_quant_linear(ptr, d.dtype, N, K);
+                else if (sub == "self_attn.k_proj.weight")         L.k_proj              = make_quant_linear(ptr, d.dtype, N, K);
+                else if (sub == "self_attn.v_proj.weight")         L.v_proj              = make_quant_linear(ptr, d.dtype, N, K);
+                else if (sub == "self_attn.o_proj.weight")         L.o_proj              = make_quant_linear(ptr, d.dtype, N, K);
+                else if (sub == "self_attn.q_norm.weight")         L.q_norm              = reinterpret_cast<const half*>(ptr);
+                else if (sub == "self_attn.k_norm.weight")         L.k_norm              = reinterpret_cast<const half*>(ptr);
+                else if (sub == "mlp.gate_proj.weight")            L.gate_proj           = make_quant_linear(ptr, d.dtype, N, K);
+                else if (sub == "mlp.up_proj.weight")              L.up_proj             = make_quant_linear(ptr, d.dtype, N, K);
+                else if (sub == "mlp.down_proj.weight")            L.down_proj           = make_quant_linear(ptr, d.dtype, N, K);
+            }
         }
     }
 
@@ -321,31 +535,14 @@ MGTM_API int32_t magatama_dflash_load(
         return -15;
     }
 
-    constexpr size_t MB = DFlashDrafter::MAX_BLOCK;
-    const size_t kv_per_side = (size_t)max_ctx * DFlashDrafter::KV_HEADS * DFlashDrafter::HEAD_DIM;
-    const size_t kv_total    = (size_t)DFlashDrafter::NUM_LAYERS * 2ULL * kv_per_side;
-
-    if (cudaMalloc(&df->d_kv_slab, kv_total * sizeof(half)) != cudaSuccess ||
-        cudaMalloc(&df->d_ctx_feat, MB * DFlashDrafter::HIDDEN * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&df->d_fc_q8, MB * (DFlashDrafter::FC_IN / 16) * sizeof(int4)) != cudaSuccess ||
-        cudaMalloc(&df->d_fc_s, MB * (DFlashDrafter::FC_IN / 64) * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&df->d_df_x, MB * DFlashDrafter::HIDDEN * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&df->d_df_q, MB * DFlashDrafter::HIDDEN * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&df->d_df_k, MB * (DFlashDrafter::KV_HEADS * DFlashDrafter::HEAD_DIM) * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&df->d_df_v, MB * (DFlashDrafter::KV_HEADS * DFlashDrafter::HEAD_DIM) * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&df->d_arg_v2, 32 * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&df->d_out_margins, MB * sizeof(float)) != cudaSuccess ||
-        cudaMallocHost(&df->h_margins_pinned, MB * sizeof(float)) != cudaSuccess ||
-        cudaEventCreate(&df->ev0) != cudaSuccess ||
-        cudaEventCreate(&df->ev1) != cudaSuccess) {
-        magatama_dflash_free(df);
-        return -14;
-    }
-
-    for (int l = 0; l < DFlashDrafter::NUM_LAYERS; ++l) {
-        df->layers[l].k_cache = df->d_kv_slab + (size_t)(l * 2)     * kv_per_side;
-        df->layers[l].v_cache = df->d_kv_slab + (size_t)(l * 2 + 1) * kv_per_side;
-    }
+    size_t free_after = 0, total_after = 0;
+    cudaMemGetInfo(&free_after, &total_after);
+    std::printf(
+        "[DFLASH-MEM] resident=%d/%d layers, shared_swap=%d/%d layers (free_vram=%.1f MiB)\n",
+        DFlashDrafter::NUM_LAYERS - df->swap_k, DFlashDrafter::NUM_LAYERS,
+        df->swap_k, DFlashDrafter::NUM_LAYERS,
+        (double)free_after / (1024.0 * 1024.0)
+    );
 
     *out_dflash_handle = df;
     return 0;
@@ -383,6 +580,7 @@ MGTM_API int32_t magatama_dflash_ingest_ctx(
     );
 
     // 3. Project target_hidden directly (NO input_layernorm) into each layer's draft KV cache
+    swap_ensure_dflash_all(target);
     for (int l = 0; l < DFlashDrafter::NUM_LAYERS; ++l) {
         const auto& L = df->layers[l];
         const int g_k = (L.k_proj.dtype == 10) ? 64 : 128;
@@ -435,63 +633,64 @@ MGTM_API int32_t magatama_dflash_draft(
     const int b_idx       = (block_size == 4) ? 0 : (block_size == 8 ? 1 : 2);
     const int has_margins = out_draft_margins ? 1 : 0;
 
-    auto emit_draft_body = [&]() {
-        // 2. 6-layer non-causal DFlash transformer block (zero-cost temporary noise KV at kv_len..kv_len+B-1)
-        for (int l = 0; l < DFlashDrafter::NUM_LAYERS; ++l) {
-            const auto& L = df->layers[l];
-            const float* prev_proj = (l == 0) ? nullptr : target->d_proj;
+    auto emit_draft_layer = [&](int l) {
+        const auto& L = df->layers[l];
+        const float* prev_proj = (l == 0) ? nullptr : target->d_proj;
 
-            const int g_q = (L.q_proj.dtype == 10) ? 64 : 128;
-            const bool kv_diff = (L.k_proj.dtype != L.q_proj.dtype) || (L.v_proj.dtype != L.q_proj.dtype);
-            launch_dflash_rmsnorm_std_quant_batch(
-                target, df->d_df_x, prev_proj, L.input_layernorm,
-                kv_diff ? target->d_norm : nullptr, block_size, g_q
-            );
-            launch_linear_prequant_m(target, L.q_proj, target->d_x_q8, target->d_x_s, df->d_df_q, block_size);
-            if (L.k_proj.dtype != L.q_proj.dtype) {
-                quantize_x_batch(target, target->d_norm, block_size, DFlashDrafter::HIDDEN, (L.k_proj.dtype == 10) ? 64 : 128);
-            }
-            launch_linear_prequant_m(target, L.k_proj, target->d_x_q8, target->d_x_s, df->d_df_k, block_size);
-            if (L.v_proj.dtype != L.k_proj.dtype) {
-                quantize_x_batch(target, target->d_norm, block_size, DFlashDrafter::HIDDEN, (L.v_proj.dtype == 10) ? 64 : 128);
-            }
-            launch_linear_prequant_m(target, L.v_proj, target->d_x_q8, target->d_x_s, df->d_df_v, block_size);
-
-            dflash_qknorm_rope_cache_noise_kernel<<<dim3(DFlashDrafter::Q_HEADS + DFlashDrafter::KV_HEADS, block_size), DFlashDrafter::HEAD_DIM, 0, stream>>>(
-                df->d_df_q, df->d_df_k, df->d_df_v,
-                L.q_norm, L.k_norm, L.k_cache, L.v_cache,
-                df->d_pos_kv
-            );
-
-            const int g_o = (L.o_proj.dtype == 10) ? 64 : 128;
-            const int sw  = (l < 5) ? DFlashDrafter::SLIDING_WINDOW : 0;
-            dflash_noncausal_attn_quant_kernel<<<dim3(DFlashDrafter::Q_HEADS, block_size), DFlashDrafter::HEAD_DIM, 0, stream>>>(
-                df->d_df_q, L.k_cache, L.v_cache,
-                reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s,
-                g_o, df->d_pos_kv, sw
-            );
-            launch_linear_prequant_m(target, L.o_proj, target->d_x_q8, target->d_x_s, target->d_proj, block_size);
-
-            // SwiGLU MLP (fused residual add of o_proj into df->d_df_x)
-            const int g_mlp = (L.gate_proj.dtype == 10) ? 64 : 128;
-            const bool up_diff = (L.up_proj.dtype != L.gate_proj.dtype);
-            launch_dflash_rmsnorm_std_quant_batch(
-                target, df->d_df_x, target->d_proj, L.post_attn_layernorm,
-                up_diff ? target->d_norm : nullptr, block_size, g_mlp
-            );
-            launch_linear_prequant_m(target, L.gate_proj, target->d_x_q8, target->d_x_s, target->d_mlp_gate, block_size);
-            if (up_diff) {
-                quantize_x_batch(target, target->d_norm, block_size, DFlashDrafter::HIDDEN, (L.up_proj.dtype == 10) ? 64 : 128);
-            }
-            launch_linear_prequant_m(target, L.up_proj, target->d_x_q8, target->d_x_s, target->d_mlp_up, block_size);
-
-            const int g_dn = (L.down_proj.dtype == 10) ? 64 : 128;
-            swiglu_quant_q8_batch_kernel<<<dim3(DFlashDrafter::INTER / g_dn, block_size), g_dn, 0, stream>>>(
-                target->d_mlp_gate, target->d_mlp_up,
-                reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s, g_dn
-            );
-            launch_linear_prequant_m(target, L.down_proj, target->d_x_q8, target->d_x_s, target->d_proj, block_size);
+        const int g_q = (L.q_proj.dtype == 10) ? 64 : 128;
+        const bool kv_diff = (L.k_proj.dtype != L.q_proj.dtype) || (L.v_proj.dtype != L.q_proj.dtype);
+        launch_dflash_rmsnorm_std_quant_batch(
+            target, df->d_df_x, prev_proj, L.input_layernorm,
+            kv_diff ? target->d_norm : nullptr, block_size, g_q
+        );
+        launch_linear_prequant_m(target, L.q_proj, target->d_x_q8, target->d_x_s, df->d_df_q, block_size);
+        if (L.k_proj.dtype != L.q_proj.dtype) {
+            quantize_x_batch(target, target->d_norm, block_size, DFlashDrafter::HIDDEN, (L.k_proj.dtype == 10) ? 64 : 128);
         }
+        launch_linear_prequant_m(target, L.k_proj, target->d_x_q8, target->d_x_s, df->d_df_k, block_size);
+        if (L.v_proj.dtype != L.k_proj.dtype) {
+            quantize_x_batch(target, target->d_norm, block_size, DFlashDrafter::HIDDEN, (L.v_proj.dtype == 10) ? 64 : 128);
+        }
+        launch_linear_prequant_m(target, L.v_proj, target->d_x_q8, target->d_x_s, df->d_df_v, block_size);
+
+        dflash_qknorm_rope_cache_noise_kernel<<<dim3(DFlashDrafter::Q_HEADS + DFlashDrafter::KV_HEADS, block_size), DFlashDrafter::HEAD_DIM, 0, stream>>>(
+            df->d_df_q, df->d_df_k, df->d_df_v,
+            L.q_norm, L.k_norm, L.k_cache, L.v_cache,
+            df->d_pos_kv
+        );
+
+        const int g_o = (L.o_proj.dtype == 10) ? 64 : 128;
+        const int sw  = (l < 5) ? DFlashDrafter::SLIDING_WINDOW : 0;
+        dflash_noncausal_attn_quant_kernel<<<dim3(DFlashDrafter::Q_HEADS, block_size), DFlashDrafter::HEAD_DIM, 0, stream>>>(
+            df->d_df_q, L.k_cache, L.v_cache,
+            reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s,
+            g_o, df->d_pos_kv, sw
+        );
+        launch_linear_prequant_m(target, L.o_proj, target->d_x_q8, target->d_x_s, target->d_proj, block_size);
+
+        // SwiGLU MLP (fused residual add of o_proj into df->d_df_x)
+        const int g_mlp = (L.gate_proj.dtype == 10) ? 64 : 128;
+        const bool up_diff = (L.up_proj.dtype != L.gate_proj.dtype);
+        launch_dflash_rmsnorm_std_quant_batch(
+            target, df->d_df_x, target->d_proj, L.post_attn_layernorm,
+            up_diff ? target->d_norm : nullptr, block_size, g_mlp
+        );
+        launch_linear_prequant_m(target, L.gate_proj, target->d_x_q8, target->d_x_s, target->d_mlp_gate, block_size);
+        if (up_diff) {
+            quantize_x_batch(target, target->d_norm, block_size, DFlashDrafter::HIDDEN, (L.up_proj.dtype == 10) ? 64 : 128);
+        }
+        launch_linear_prequant_m(target, L.up_proj, target->d_x_q8, target->d_x_s, target->d_mlp_up, block_size);
+
+        const int g_dn = (L.down_proj.dtype == 10) ? 64 : 128;
+        swiglu_quant_q8_batch_kernel<<<dim3(DFlashDrafter::INTER / g_dn, block_size), g_dn, 0, stream>>>(
+            target->d_mlp_gate, target->d_mlp_up,
+            reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s, g_dn
+        );
+        launch_linear_prequant_m(target, L.down_proj, target->d_x_q8, target->d_x_s, target->d_proj, block_size);
+    };
+
+    auto emit_draft_tail = [&](int start_layer) {
+        for (int l = start_layer; l < DFlashDrafter::NUM_LAYERS; ++l) emit_draft_layer(l);
 
         // 3. Final standard RMSNorm (fused residual add) -> target->lm_head
         const int g_lm = (target->lm_head.dtype == 10) ? 64 : 128;
@@ -527,13 +726,38 @@ MGTM_API int32_t magatama_dflash_draft(
         }
     };
 
-    if (!df->draft_graph_exec[b_idx][has_margins]) {
-        cudaGraph_t graph = nullptr;
-        if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal) == cudaSuccess) {
-            emit_draft_body();
-            if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph != nullptr) {
-                cudaGraphInstantiate(&df->draft_graph_exec[b_idx][has_margins], graph, nullptr, nullptr, 0);
-                cudaGraphDestroy(graph);
+    if (df->swap_k <= 0) {
+        if (!df->draft_graph_exec[b_idx][has_margins]) {
+            cudaGraph_t graph = nullptr;
+            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                emit_draft_tail(0);
+                if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph != nullptr) {
+                    cudaGraphInstantiate(&df->draft_graph_exec[b_idx][has_margins], graph, nullptr, nullptr, 0);
+                    cudaGraphDestroy(graph);
+                }
+            }
+        }
+    } else {
+        for (int l = 0; l < df->swap_k; ++l) {
+            if (!df->draft_swap_layer_graph[b_idx][l]) {
+                cudaGraph_t graph = nullptr;
+                if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                    emit_draft_layer(l);
+                    if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph != nullptr) {
+                        cudaGraphInstantiate(&df->draft_swap_layer_graph[b_idx][l], graph, nullptr, nullptr, 0);
+                        cudaGraphDestroy(graph);
+                    }
+                }
+            }
+        }
+        if (!df->draft_swap_suffix_graph[b_idx][has_margins]) {
+            cudaGraph_t graph = nullptr;
+            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                emit_draft_tail(df->swap_k);
+                if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph != nullptr) {
+                    cudaGraphInstantiate(&df->draft_swap_suffix_graph[b_idx][has_margins], graph, nullptr, nullptr, 0);
+                    cudaGraphDestroy(graph);
+                }
             }
         }
     }
@@ -553,6 +777,8 @@ MGTM_API int32_t magatama_dflash_draft(
     df->h_pos_kv_pin[1] = df->kv_len;
     df->h_pos_kv_pin[2] = df->kv_len + block_size;
 
+    swap_ensure_dflash_all(target);
+
     cudaEventRecord(df->ev0, stream);
     cudaMemcpyAsync(
         df->d_pos_kv, df->h_pos_kv_pin, 3 * sizeof(int32_t),
@@ -564,10 +790,36 @@ MGTM_API int32_t magatama_dflash_draft(
         cudaMemcpyHostToDevice, stream
     );
 
-    if (df->draft_graph_exec[b_idx][has_margins]) {
-        cudaGraphLaunch(df->draft_graph_exec[b_idx][has_margins], stream);
+    if (df->swap_k <= 0) {
+        if (df->draft_graph_exec[b_idx][has_margins]) {
+            cudaGraphLaunch(df->draft_graph_exec[b_idx][has_margins], stream);
+        } else {
+            emit_draft_tail(0);
+        }
     } else {
-        emit_draft_body();
+        // Run swapped DFlash layers 0..swap_k-1, immediately pipelining Target restore on copy_stream!
+        for (int l = 0; l < df->swap_k; ++l) {
+            if (df->draft_swap_layer_graph[b_idx][l]) {
+                cudaGraphLaunch(df->draft_swap_layer_graph[b_idx][l], stream);
+            } else {
+                emit_draft_layer(l);
+            }
+            cudaEventRecord(target->ev_dflash_layer_done[l], stream);
+            cudaStreamWaitEvent(target->copy_stream, target->ev_dflash_layer_done[l], 0);
+            cudaMemcpyAsync(
+                target->swap_vram[l], target->h_target_swap_src[l],
+                target->swap_target_bytes[l], cudaMemcpyHostToDevice, target->copy_stream
+            );
+            cudaEventRecord(target->ev_target_layer_ready[l], target->copy_stream);
+        }
+        target->target_restore_inflight = true;
+
+        // Run remaining resident DFlash layers swap_k..5 + lm_head (overlaps with Target restore!)
+        if (df->draft_swap_suffix_graph[b_idx][has_margins]) {
+            cudaGraphLaunch(df->draft_swap_suffix_graph[b_idx][has_margins], stream);
+        } else {
+            emit_draft_tail(df->swap_k);
+        }
     }
 
     if (!has_margins) {
