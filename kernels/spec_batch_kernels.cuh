@@ -175,13 +175,14 @@ __global__ void deltanet_conv_silu_batch_kernel(
 
 // Fast DeltaNet-only rollback kernels (0.6 ms total for all 24 layers, bit-exact FP32)
 __global__ void deltanet_conv_silu_replay_kernel(
-    const float* __restrict__ raw_qkv, // [accepted, 8192]
-    float* __restrict__ qkv_out,       // [accepted, 8192]
-    const half* __restrict__ conv_w,   // [8192, 4]
-    float* __restrict__ conv_state,    // [8192, 4]
+    const float*   __restrict__ raw_qkv,    // [accepted, 8192]
+    float*         __restrict__ qkv_out,    // [accepted, 8192]
+    const half*    __restrict__ conv_w,     // [8192, 4]
+    float*         __restrict__ conv_state, // [8192, 4]
     int channels,
-    int accepted
+    const int32_t* __restrict__ d_accepted
 ) {
+    const int accepted = *d_accepted;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
     float* st = conv_state + c * 4;
@@ -201,14 +202,15 @@ __global__ void deltanet_conv_silu_replay_kernel(
 }
 
 __global__ void deltanet_ssm_replay_only_kernel(
-    const float* __restrict__ qkv,       // [accepted, 8192]
-    const float* __restrict__ a,         // [accepted, 32]
-    const float* __restrict__ b,         // [accepted, 32]
-    const float* __restrict__ A_log,     // [32]
-    const float* __restrict__ dt_bias,   // [32]
-    float* __restrict__ ssm_state,       // [32 * 128 * 128]
-    int accepted
+    const float*   __restrict__ qkv,       // [accepted, 8192]
+    const float*   __restrict__ a,         // [accepted, 32]
+    const float*   __restrict__ b,         // [accepted, 32]
+    const float*   __restrict__ A_log,     // [32]
+    const float*   __restrict__ dt_bias,   // [32]
+    float*         __restrict__ ssm_state, // [32 * 128 * 128]
+    const int32_t* __restrict__ d_accepted
 ) {
+    const int accepted = *d_accepted;
     const int h = blockIdx.x;
     const int j = threadIdx.x; // 0..127
     const int kh = h >> 1;

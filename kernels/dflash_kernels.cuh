@@ -13,12 +13,13 @@
 // Rows with m >= num_tokens are zero-padded so padded GEMM rows stay finite.
 template <int G>
 __global__ void dflash_concat8_quant_kernel(
-    const float* __restrict__ tap_buf, // [8, max_batch, 4096]
-    int8_t*      __restrict__ fc_q8,   // [M_pad, 32768]
-    float*       __restrict__ fc_s,    // [M_pad, 32768 / G]
-    int num_tokens,
+    const float*   __restrict__ tap_buf, // [8, max_batch, 4096]
+    int8_t*        __restrict__ fc_q8,   // [M_pad, 32768]
+    float*         __restrict__ fc_s,    // [M_pad, 32768 / G]
+    const int32_t* __restrict__ d_pos_kv, // [pos0, kv_len, num_tokens]
     int max_batch
 ) {
+    const int num_tokens = d_pos_kv[2];
     const int g   = blockIdx.x;
     const int m   = blockIdx.y;
     const int tid = threadIdx.x; // 0 .. G-1
@@ -133,16 +134,19 @@ __global__ void dflash_rmsnorm_std_quant_batch_kernel(
 // + FP16 store of (k_ctx, v_ctx) into draft KV cache at (kv_len + m).
 // Grid: dim3(8, num_tokens), Block: 128 threads (d = 0..127).
 __global__ void dflash_kv_norm_rope_store_kernel(
-    const float* __restrict__ k_buf,   // [M_pad, 8, 128]
-    const float* __restrict__ v_buf,   // [M_pad, 8, 128]
-    const half*  __restrict__ k_norm,  // [128]
-    half*        __restrict__ k_cache, // [max_ctx, 8, 128]
-    half*        __restrict__ v_cache, // [max_ctx, 8, 128]
-    int pos0,
-    int kv_len
+    const float*   __restrict__ k_buf,    // [M_pad, 8, 128]
+    const float*   __restrict__ v_buf,    // [M_pad, 8, 128]
+    const half*    __restrict__ k_norm,   // [128]
+    half*          __restrict__ k_cache,  // [max_ctx, 8, 128]
+    half*          __restrict__ v_cache,  // [max_ctx, 8, 128]
+    const int32_t* __restrict__ d_pos_kv  // [pos0, kv_len, num_tokens]
 ) {
+    const int pos0       = d_pos_kv[0];
+    const int kv_len     = d_pos_kv[1];
+    const int num_tokens = d_pos_kv[2];
     const int kh = blockIdx.x; // 0..7
-    const int m  = blockIdx.y; // 0..num_tokens-1
+    const int m  = blockIdx.y; // 0..M_pad-1
+    if (m >= num_tokens) return;
     const int d  = threadIdx.x; // 0..127
 
     __shared__ float ssum[4];
@@ -316,4 +320,10 @@ __global__ void dflash_noncausal_attn_quant_kernel(
     int q = __float2int_rn(out_val / sc);
     q = max(-127, min(127, q));
     x_q8[(size_t)m * 4096ULL + (size_t)qh * 128ULL + (size_t)d] = (int8_t)q;
+}
+
+__global__ void dflash_set_pos_kv_kernel(int32_t* __restrict__ d_pos_kv, int32_t a, int32_t b, int32_t c) {
+    d_pos_kv[0] = a;
+    d_pos_kv[1] = b;
+    d_pos_kv[2] = c;
 }

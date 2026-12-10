@@ -113,6 +113,7 @@ void gemm_dp4a_multirow_kernel(
 
     const int x_stride_i4 = K >> 4;
     const int sx_stride   = K_tiles * GROUPS_PER_TILE;
+    const bool full_tile  = (base_row + ROW_TILE <= N);
 
     for (int kt = 0; kt < K_tiles; ++kt) {
         #pragma unroll
@@ -124,34 +125,50 @@ void gemm_dp4a_multirow_kernel(
         }
         __syncthreads();
 
-        int32_t w[ROW_TILE][4];
-        float   sw[ROW_TILE];
-        #pragma unroll
-        for (int r = 0; r < ROW_TILE; ++r) {
-            const int row = base_row + r;
-            if (row < N) {
-                load_and_unpack_16w<FMT>(W, row, kt, lane, K_tiles, w[r], sw[r]);
-            } else {
-                w[r][0] = w[r][1] = w[r][2] = w[r][3] = 0;
-                sw[r] = 0.0f;
-            }
-        }
-
-        #pragma unroll
-        for (int m = 0; m < M_WIDTH; ++m) {
-            const int4  xv   = s_x[m][lane];
-            const float sx_m = s_sx[m][g_in_t];
-
+        if (full_tile) {
             #pragma unroll
             for (int r = 0; r < ROW_TILE; ++r) {
-                int32_t dot = 0;
-                dot = __dp4a(w[r][0], xv.x, dot);
-                dot = __dp4a(w[r][1], xv.y, dot);
-                dot = __dp4a(w[r][2], xv.z, dot);
-                dot = __dp4a(w[r][3], xv.w, dot);
+                int32_t w[4];
+                float   sw;
+                load_and_unpack_16w<FMT>(W, base_row + r, kt, lane, K_tiles, w, sw);
 
-                const float scale = __fmul_rn(sw[r], sx_m);
-                acc[r][m] = __fmaf_rn(__int2float_rn(dot), scale, acc[r][m]);
+                #pragma unroll
+                for (int m = 0; m < M_WIDTH; ++m) {
+                    const int4  xv   = s_x[m][lane];
+                    const float sx_m = s_sx[m][g_in_t];
+                    int32_t dot = 0;
+                    dot = __dp4a(w[0], xv.x, dot);
+                    dot = __dp4a(w[1], xv.y, dot);
+                    dot = __dp4a(w[2], xv.z, dot);
+                    dot = __dp4a(w[3], xv.w, dot);
+
+                    const float scale = __fmul_rn(sw, sx_m);
+                    acc[r][m] = __fmaf_rn(__int2float_rn(dot), scale, acc[r][m]);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int r = 0; r < ROW_TILE; ++r) {
+                const int row = base_row + r;
+                if (row < N) {
+                    int32_t w[4];
+                    float   sw;
+                    load_and_unpack_16w<FMT>(W, row, kt, lane, K_tiles, w, sw);
+
+                    #pragma unroll
+                    for (int m = 0; m < M_WIDTH; ++m) {
+                        const int4  xv   = s_x[m][lane];
+                        const float sx_m = s_sx[m][g_in_t];
+                        int32_t dot = 0;
+                        dot = __dp4a(w[0], xv.x, dot);
+                        dot = __dp4a(w[1], xv.y, dot);
+                        dot = __dp4a(w[2], xv.z, dot);
+                        dot = __dp4a(w[3], xv.w, dot);
+
+                        const float scale = __fmul_rn(sw, sx_m);
+                        acc[r][m] = __fmaf_rn(__int2float_rn(dot), scale, acc[r][m]);
+                    }
+                }
             }
         }
         __syncthreads();
@@ -451,6 +468,16 @@ inline void launch_gemm_dp4a_v4(
             W, X_q8, X_s, Y_out, N, K
         );
     };
+    auto launch_smem_mr = [&](auto row_tile_tag, auto m_tag, auto min_blk_tag) {
+        constexpr int R  = decltype(row_tile_tag)::value;
+        constexpr int MW = decltype(m_tag)::value;
+        constexpr int MB = decltype(min_blk_tag)::value;
+        dim3 grid((N + 4 * R - 1) / (4 * R));
+        dim3 block(128);
+        gemm_dp4a_multirow_kernel<FMT, MW, R, MB><<<grid, block, 0, stream>>>(
+            W, X_q8, X_s, Y_out, N, K
+        );
+    };
     auto launch_l1_mr = [&](auto row_tile_tag, auto m_tag, auto min_blk_tag) {
         constexpr int R  = decltype(row_tile_tag)::value;
         constexpr int MW = decltype(m_tag)::value;
@@ -474,9 +501,9 @@ inline void launch_gemm_dp4a_v4(
             break;
         }
         case 2:  launch_l1(std::integral_constant<int,2>{}, std::integral_constant<int,8>{}); break;
-        case 4:  launch_l1_mr(std::integral_constant<int,4>{}, std::integral_constant<int,4>{},  std::integral_constant<int,4>{}); break;
+        case 4:  launch_smem_mr(std::integral_constant<int,4>{}, std::integral_constant<int,4>{},  std::integral_constant<int,8>{}); break;
         case 8:  launch_l1_mr(std::integral_constant<int,4>{}, std::integral_constant<int,8>{},  std::integral_constant<int,4>{}); break;
-        case 16: launch_l1_mr(std::integral_constant<int,2>{}, std::integral_constant<int,16>{}, std::integral_constant<int,2>{}); break;
+        case 16: launch_l1_mr(std::integral_constant<int,4>{}, std::integral_constant<int,16>{}, std::integral_constant<int,2>{}); break;
         default: break;
     }
 }
@@ -509,8 +536,11 @@ void gemm_dp4a_l1_mr_argmax_kernel(
     const int x_stride_i4 = K >> 4;
     const int sx_stride   = K_tiles * GROUPS_PER_TILE;
 
+    constexpr int SMEM_M = (M_WIDTH == 4) ? 4 : 1;
     __shared__ float   s_best_v[WARPS_PER_BLOCK][M_WIDTH];
     __shared__ int32_t s_best_i[WARPS_PER_BLOCK][M_WIDTH];
+    __shared__ int4    s_x[SMEM_M][32];
+    __shared__ float   s_sx[SMEM_M][GROUPS_PER_TILE];
 
     if (lane < M_WIDTH) {
         s_best_v[warp_id][lane] = -1e30f;
@@ -519,10 +549,13 @@ void gemm_dp4a_l1_mr_argmax_kernel(
     __syncwarp();
 
     const int row_step = gridDim.x * WARPS_PER_BLOCK * ROW_TILE;
-    for (int base_row = (blockIdx.x * WARPS_PER_BLOCK + warp_id) * ROW_TILE;
-         base_row < N;
-         base_row += row_step)
+    for (int blk_base_row = blockIdx.x * WARPS_PER_BLOCK * ROW_TILE;
+         blk_base_row < N;
+         blk_base_row += row_step)
     {
+        const int base_row = blk_base_row + warp_id * ROW_TILE;
+        const bool full_tile = (base_row + ROW_TILE <= N);
+
         float acc[ROW_TILE][M_WIDTH];
         #pragma unroll
         for (int r = 0; r < ROW_TILE; ++r) {
@@ -531,34 +564,101 @@ void gemm_dp4a_l1_mr_argmax_kernel(
         }
 
         for (int kt = 0; kt < K_tiles; ++kt) {
-            int32_t w[ROW_TILE][4];
-            float   sw[ROW_TILE];
-            #pragma unroll
-            for (int r = 0; r < ROW_TILE; ++r) {
-                const int row = base_row + r;
-                if (row < N) {
-                    load_and_unpack_16w<FMT>(W, row, kt, lane, K_tiles, w[r], sw[r]);
-                } else {
-                    w[r][0] = w[r][1] = w[r][2] = w[r][3] = 0;
-                    sw[r] = 0.0f;
+            if constexpr (M_WIDTH == 4) {
+                #pragma unroll
+                for (int m = warp_id; m < M_WIDTH; m += WARPS_PER_BLOCK) {
+                    s_x[m][lane] = __ldg(X_q8 + m * x_stride_i4 + kt * 32 + lane);
+                    if (lane < GROUPS_PER_TILE) {
+                        s_sx[m][lane] = __ldg(X_s + m * sx_stride + kt * GROUPS_PER_TILE + lane);
+                    }
                 }
-            }
+                __syncthreads();
 
-            #pragma unroll
-            for (int m = 0; m < M_WIDTH; ++m) {
-                const int4  xv   = __ldg(X_q8 + m * x_stride_i4 + kt * 32 + lane);
-                const float sx_m = __ldg(X_s  + m * sx_stride + kt * GROUPS_PER_TILE + g_in_t);
+                if (full_tile) {
+                    #pragma unroll
+                    for (int r = 0; r < ROW_TILE; ++r) {
+                        int32_t w[4];
+                        float   sw;
+                        load_and_unpack_16w<FMT>(W, base_row + r, kt, lane, K_tiles, w, sw);
+
+                        #pragma unroll
+                        for (int m = 0; m < M_WIDTH; ++m) {
+                            const int4  xv   = s_x[m][lane];
+                            const float sx_m = s_sx[m][g_in_t];
+                            int32_t dot = 0;
+                            dot = __dp4a(w[0], xv.x, dot);
+                            dot = __dp4a(w[1], xv.y, dot);
+                            dot = __dp4a(w[2], xv.z, dot);
+                            dot = __dp4a(w[3], xv.w, dot);
+
+                            const float scale = __fmul_rn(sw, sx_m);
+                            acc[r][m] = __fmaf_rn(__int2float_rn(dot), scale, acc[r][m]);
+                        }
+                    }
+                } else {
+                    #pragma unroll
+                    for (int r = 0; r < ROW_TILE; ++r) {
+                        const int row = base_row + r;
+                        if (row < N) {
+                            int32_t w[4];
+                            float   sw;
+                            load_and_unpack_16w<FMT>(W, row, kt, lane, K_tiles, w, sw);
+
+                            #pragma unroll
+                            for (int m = 0; m < M_WIDTH; ++m) {
+                                const int4  xv   = s_x[m][lane];
+                                const float sx_m = s_sx[m][g_in_t];
+                                int32_t dot = 0;
+                                dot = __dp4a(w[0], xv.x, dot);
+                                dot = __dp4a(w[1], xv.y, dot);
+                                dot = __dp4a(w[2], xv.z, dot);
+                                dot = __dp4a(w[3], xv.w, dot);
+
+                                const float scale = __fmul_rn(sw, sx_m);
+                                acc[r][m] = __fmaf_rn(__int2float_rn(dot), scale, acc[r][m]);
+                            }
+                        }
+                    }
+                }
+                __syncthreads();
+            } else {
+                // M in {1, 2, 8, 16}: m-outer, r-inner L1 broadcast (1x LDG.128 per m, 0 syncthreads).
+                int32_t w[ROW_TILE][4];
+                float   sw[ROW_TILE];
+                if (full_tile) {
+                    #pragma unroll
+                    for (int r = 0; r < ROW_TILE; ++r) {
+                        load_and_unpack_16w<FMT>(W, base_row + r, kt, lane, K_tiles, w[r], sw[r]);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int r = 0; r < ROW_TILE; ++r) {
+                        const int row = base_row + r;
+                        if (row < N) {
+                            load_and_unpack_16w<FMT>(W, row, kt, lane, K_tiles, w[r], sw[r]);
+                        } else {
+                            w[r][0] = w[r][1] = w[r][2] = w[r][3] = 0;
+                            sw[r] = 0.0f;
+                        }
+                    }
+                }
 
                 #pragma unroll
-                for (int r = 0; r < ROW_TILE; ++r) {
-                    int32_t dot = 0;
-                    dot = __dp4a(w[r][0], xv.x, dot);
-                    dot = __dp4a(w[r][1], xv.y, dot);
-                    dot = __dp4a(w[r][2], xv.z, dot);
-                    dot = __dp4a(w[r][3], xv.w, dot);
+                for (int m = 0; m < M_WIDTH; ++m) {
+                    const int4  xv   = __ldg(X_q8 + m * x_stride_i4 + kt * 32 + lane);
+                    const float sx_m = __ldg(X_s  + m * sx_stride + kt * GROUPS_PER_TILE + g_in_t);
 
-                    const float scale = __fmul_rn(sw[r], sx_m);
-                    acc[r][m] = __fmaf_rn(__int2float_rn(dot), scale, acc[r][m]);
+                    #pragma unroll
+                    for (int r = 0; r < ROW_TILE; ++r) {
+                        int32_t dot = 0;
+                        dot = __dp4a(w[r][0], xv.x, dot);
+                        dot = __dp4a(w[r][1], xv.y, dot);
+                        dot = __dp4a(w[r][2], xv.z, dot);
+                        dot = __dp4a(w[r][3], xv.w, dot);
+
+                        const float scale = __fmul_rn(sw[r], sx_m);
+                        acc[r][m] = __fmaf_rn(__int2float_rn(dot), scale, acc[r][m]);
+                    }
                 }
             }
         }
@@ -658,9 +758,9 @@ inline void launch_gemm_dp4a_v4_argmax(
     switch (M) {
         case 1:  run(std::integral_constant<int,1>{}, std::integral_constant<int,1>{},  std::integral_constant<int,8>{}); break;
         case 2:  run(std::integral_constant<int,1>{}, std::integral_constant<int,2>{},  std::integral_constant<int,8>{}); break;
-        case 4:  run(std::integral_constant<int,4>{}, std::integral_constant<int,4>{},  std::integral_constant<int,4>{}); break;
+        case 4:  run(std::integral_constant<int,4>{}, std::integral_constant<int,4>{},  std::integral_constant<int,8>{}); break;
         case 8:  run(std::integral_constant<int,4>{}, std::integral_constant<int,8>{},  std::integral_constant<int,4>{}); break;
-        case 16: run(std::integral_constant<int,2>{}, std::integral_constant<int,16>{}, std::integral_constant<int,2>{}); break;
+        case 16: run(std::integral_constant<int,4>{}, std::integral_constant<int,16>{}, std::integral_constant<int,2>{}); break;
         default: return;
     }
     argmax_stage2_batch_kernel<<<M, 32, 0, stream>>>(tmp_blk_v, tmp_blk_i, NUM_BLKS, out_tok);

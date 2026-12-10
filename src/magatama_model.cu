@@ -226,6 +226,15 @@ struct Qwen35Model {
     // Split per-layer + suffix CUDA Graphs for step_batch when swap_k > 0
     cudaGraphExec_t batch_swap_layer_graph[5][MAX_SWAP_LAYERS][2][2] = {}; // [m_idx][s][has_taps][save_dn]
     cudaGraphExec_t batch_swap_suffix_graph[5][2][2][2] = {};              // [m_idx][want_logits][has_taps][save_dn]
+
+    // Async full-duplex snapshot stream & CUDA Graph for 48-kernel DeltaNet rollback
+    cudaStream_t    snap_stream       = nullptr;
+    cudaEvent_t     ev_snapshot_start = nullptr;
+    cudaEvent_t     ev_snapshot_done  = nullptr;
+    bool            snapshot_inflight = false;
+    int32_t*        d_replay_n        = nullptr;
+    int32_t*        h_replay_n_pin    = nullptr;
+    cudaGraphExec_t rollback_graph_exec = nullptr;
 };
 
 static inline void swap_destroy_batch_graphs(Qwen35Model* m) {
@@ -1208,6 +1217,11 @@ MGTM_API int32_t magatama_model_load(
     cudaEventCreate(&m->ev0);
     cudaEventCreate(&m->ev1);
     cudaStreamCreateWithFlags(&m->copy_stream, cudaStreamNonBlocking);
+    cudaStreamCreateWithFlags(&m->snap_stream, cudaStreamNonBlocking);
+    cudaEventCreateWithFlags(&m->ev_snapshot_start, cudaEventDisableTiming);
+    cudaEventCreateWithFlags(&m->ev_snapshot_done, cudaEventDisableTiming);
+    cudaMalloc(&m->d_replay_n, sizeof(int32_t));
+    cudaMallocHost(&m->h_replay_n_pin, sizeof(int32_t));
     for (int s = 0; s < Qwen35Model::MAX_SWAP_LAYERS; ++s) {
         cudaEventCreateWithFlags(&m->ev_target_layer_done[s], cudaEventDisableTiming);
         cudaEventCreateWithFlags(&m->ev_dflash_layer_ready[s], cudaEventDisableTiming);
@@ -1258,6 +1272,12 @@ MGTM_API void magatama_model_free(void* handle) {
         if (m->ev_target_layer_ready[s]) cudaEventDestroy(m->ev_target_layer_ready[s]);
     }
     if (m->copy_stream) cudaStreamDestroy(m->copy_stream);
+    if (m->snap_stream) cudaStreamDestroy(m->snap_stream);
+    if (m->ev_snapshot_start) cudaEventDestroy(m->ev_snapshot_start);
+    if (m->ev_snapshot_done) cudaEventDestroy(m->ev_snapshot_done);
+    if (m->d_replay_n) cudaFree(m->d_replay_n);
+    if (m->h_replay_n_pin) cudaFreeHost(m->h_replay_n_pin);
+    if (m->rollback_graph_exec) cudaGraphExecDestroy(m->rollback_graph_exec);
     if (m->d_swap_dn_tiny) cudaFree(m->d_swap_dn_tiny);
     if (m->ev0) cudaEventDestroy(m->ev0);
     if (m->ev1) cudaEventDestroy(m->ev1);
@@ -1464,10 +1484,9 @@ MGTM_API int32_t magatama_model_step(
     return 0;
 }
 
-MGTM_API int32_t magatama_model_snapshot_state(void* handle) {
+static int32_t snapshot_kick_async(magatama::Qwen35Model* m) {
     using namespace magatama;
-    if (!handle) return -1;
-    auto* m = static_cast<Qwen35Model*>(handle);
+    if (!m) return -1;
     const size_t ssm_bytes = 24ULL * 32 * 128 * 128 * sizeof(float);
     const size_t conv_bytes = 24ULL * 8192 * 4 * sizeof(float);
 
@@ -1509,10 +1528,28 @@ MGTM_API int32_t magatama_model_snapshot_state(void* handle) {
             }
         }
     }
+    if (m->snapshot_inflight) return 0;
     auto kind = m->backup_on_host ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice;
-    cudaMemcpyAsync(m->d_ssm_backup, m->d_ssm_slab, ssm_bytes, kind, m->stream);
-    cudaMemcpyAsync(m->d_conv_backup, m->d_conv_slab, conv_bytes, kind, m->stream);
-    cudaStreamSynchronize(m->stream);
+    cudaEventRecord(m->ev_snapshot_start, m->stream);
+    cudaStreamWaitEvent(m->snap_stream, m->ev_snapshot_start, 0);
+    cudaMemcpyAsync(m->d_ssm_backup, m->d_ssm_slab, ssm_bytes, kind, m->snap_stream);
+    cudaMemcpyAsync(m->d_conv_backup, m->d_conv_slab, conv_bytes, kind, m->snap_stream);
+    cudaEventRecord(m->ev_snapshot_done, m->snap_stream);
+    m->snapshot_inflight = true;
+    return 0;
+}
+
+MGTM_API int32_t magatama_model_snapshot_state(void* handle) {
+    using namespace magatama;
+    if (!handle) return -1;
+    auto* m = static_cast<Qwen35Model*>(handle);
+    if (!m->snapshot_inflight) {
+        int32_t rc = snapshot_kick_async(m);
+        if (rc != 0) return rc;
+    }
+    // Stream-level dependency only (ZERO host cudaStreamSynchronize stall!)
+    cudaStreamWaitEvent(m->stream, m->ev_snapshot_done, 0);
+    m->snapshot_inflight = false;
     return 0;
 }
 
@@ -1526,7 +1563,6 @@ MGTM_API int32_t magatama_model_restore_state(void* handle) {
     auto kind = m->backup_on_host ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
     cudaMemcpyAsync(m->d_ssm_slab, m->d_ssm_backup, ssm_bytes, kind, m->stream);
     cudaMemcpyAsync(m->d_conv_slab, m->d_conv_backup, conv_bytes, kind, m->stream);
-    cudaStreamSynchronize(m->stream);
     return 0;
 }
 
@@ -1537,13 +1573,7 @@ MGTM_API int32_t magatama_model_rollback_deltanet(void* handle, int32_t accepted
     if (!m->d_ssm_backup || !m->d_conv_backup || !m->d_dn_qkv_save || !m->d_dn_ab_save) return -2;
     if (accepted_tokens < 0 || accepted_tokens > Qwen35Model::MAX_BATCH) return -3;
 
-    const size_t ssm_bytes = 24ULL * 32 * 128 * 128 * sizeof(float);
-    const size_t conv_bytes = 24ULL * 8192 * 4 * sizeof(float);
-    auto kind = m->backup_on_host ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
-    cudaMemcpyAsync(m->d_ssm_slab, m->d_ssm_backup, ssm_bytes, kind, m->stream);
-    cudaMemcpyAsync(m->d_conv_slab, m->d_conv_backup, conv_bytes, kind, m->stream);
-
-    if (accepted_tokens > 0) {
+    auto emit_replay_body = [&]() {
         int lin_idx = 0;
         for (int l = 0; l < Qwen35Model::NUM_LAYERS; ++l) {
             const auto& L = m->layers[l];
@@ -1552,15 +1582,42 @@ MGTM_API int32_t magatama_model_rollback_deltanet(void* handle, int32_t accepted
             const float* a_save  = m->d_dn_ab_save  + (size_t)(lin_idx * 2)     * Qwen35Model::MAX_BATCH * 32;
             const float* b_save  = m->d_dn_ab_save  + (size_t)(lin_idx * 2 + 1) * Qwen35Model::MAX_BATCH * 32;
             deltanet_conv_silu_replay_kernel<<<8192 / 256, 256, 0, m->stream>>>(
-                raw_qkv, m->d_qkv, L.conv1d_w, L.conv_state, 8192, accepted_tokens
+                raw_qkv, m->d_qkv, L.conv1d_w, L.conv_state, 8192, m->d_replay_n
             );
             deltanet_ssm_replay_only_kernel<<<32, 128, 0, m->stream>>>(
-                m->d_qkv, a_save, b_save, L.A_log, L.dt_bias, L.ssm_state, accepted_tokens
+                m->d_qkv, a_save, b_save, L.A_log, L.dt_bias, L.ssm_state, m->d_replay_n
             );
             lin_idx++;
         }
+    };
+
+    if (accepted_tokens > 0 && !m->rollback_graph_exec) {
+        cudaGraph_t graph = nullptr;
+        if (cudaStreamBeginCapture(m->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+            emit_replay_body();
+            if (cudaStreamEndCapture(m->stream, &graph) == cudaSuccess && graph) {
+                cudaGraphInstantiate(&m->rollback_graph_exec, graph, nullptr, nullptr, 0);
+                cudaGraphDestroy(graph);
+            }
+        }
     }
-    cudaStreamSynchronize(m->stream);
+
+    const size_t ssm_bytes = 24ULL * 32 * 128 * 128 * sizeof(float);
+    const size_t conv_bytes = 24ULL * 8192 * 4 * sizeof(float);
+    auto kind = m->backup_on_host ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
+    cudaMemcpyAsync(m->d_ssm_slab, m->d_ssm_backup, ssm_bytes, kind, m->stream);
+    cudaMemcpyAsync(m->d_conv_slab, m->d_conv_backup, conv_bytes, kind, m->stream);
+
+    if (accepted_tokens > 0) {
+        *(m->h_replay_n_pin) = accepted_tokens;
+        cudaMemcpyAsync(m->d_replay_n, m->h_replay_n_pin, sizeof(int32_t), cudaMemcpyHostToDevice, m->stream);
+        if (m->rollback_graph_exec) {
+            cudaGraphLaunch(m->rollback_graph_exec, m->stream);
+        } else {
+            emit_replay_body();
+        }
+    }
+    // No cudaStreamSynchronize: next draft/verify runs on m->stream and snapshot_kick_async waits via ev_snapshot_start!
     return 0;
 }
 
