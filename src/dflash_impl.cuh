@@ -173,6 +173,7 @@ MGTM_API void magatama_dflash_free(void* dflash_handle) {
         swap_ensure_target_all(df->target_ref);
         cudaStreamSynchronize(df->target_ref->stream);
         df->target_ref->swap_k = 0;
+        df->target_ref->swap_base = 0;
         df->target_ref->dflash_owns_swap = false;
         df->target_ref->dflash_prefetch_inflight = false;
         df->target_ref->target_restore_inflight = false;
@@ -400,7 +401,6 @@ MGTM_API int32_t magatama_dflash_load(
                 if (acc + group_bytes[l] <= free_b) { acc += group_bytes[l]; fit_layers++; }
                 else break;
             }
-            if (fit_layers < 1) fit_layers = 1; // keep >=1 layer resident to avoid K=6 restore stall
             forced_swap_k = DFlashDrafter::NUM_LAYERS - fit_layers;
         } else {
             forced_swap_k = 0;
@@ -420,41 +420,57 @@ MGTM_API int32_t magatama_dflash_load(
         }
     }
 
-    // 5. Bind contiguous overflow prefix 0..effective_swap_k-1 to Target layers VRAM (Shared Ping-Pong);
-    //    any remaining layers whose Target span is smaller (e.g. mixed Q2/Q3 target) are allocated directly in VRAM.
-    int effective_swap_k = 0;
-    for (int s = 0; s < swap_k && s < Qwen35Model::MAX_SWAP_LAYERS; ++s) {
-        uint64_t t_span = target->layer_vram_exclusive[s]
-            ? (target->layer_vram_end[s] - target->layer_vram_begin[s]) : 0;
-        if (t_span >= group_bytes[s] && group_bytes[s] > 0) {
-            effective_swap_k++;
-        } else {
-            break;
+    // 5. Bind contiguous overflow prefix 0..effective_swap_k-1 to Target layers swap_base..swap_base+swap_k-1
+    //    (Bidirectional Ping-Pong): placing swap_base=6 overlaps Target restore during Target prefix layers 0..5
+    //    while keeping 20+ suffix layers + lm_head so DFlash H2D prefetch finishes cleanly before draft under WDDM.
+    int swap_base = (swap_k > 0) ? (std::min)(6, Qwen35Model::NUM_LAYERS - swap_k) : 0;
+    if (const char* env_sb = std::getenv("MAGATAMA_DFLASH_SWAP_BASE")) {
+        swap_base = std::atoi(env_sb);
+        if (swap_base < 0) swap_base = 0;
+        if (swap_base + swap_k > Qwen35Model::NUM_LAYERS) swap_base = Qwen35Model::NUM_LAYERS - swap_k;
+    }
+    auto window_fits = [&](int base_l, int count) -> int {
+        int fit = 0;
+        for (int s = 0; s < count && s < Qwen35Model::MAX_SWAP_LAYERS && (base_l + s) < Qwen35Model::NUM_LAYERS; ++s) {
+            int tl = base_l + s;
+            uint64_t t_span = target->layer_vram_exclusive[tl]
+                ? (target->layer_vram_end[tl] - target->layer_vram_begin[tl]) : 0;
+            if (t_span >= group_bytes[s] && group_bytes[s] > 0) fit++;
+            else break;
+        }
+        return fit;
+    };
+    int effective_swap_k = window_fits(swap_base, swap_k);
+    if (effective_swap_k < swap_k && swap_base != 0) {
+        int fit0 = window_fits(0, swap_k);
+        if (fit0 > effective_swap_k) {
+            swap_base = 0;
+            effective_swap_k = fit0;
         }
     }
     int shared_count = 0;
     for (int s = 0; s < swap_k; ++s) {
-        uint64_t t_span = target->layer_vram_exclusive[s]
-            ? (target->layer_vram_end[s] - target->layer_vram_begin[s]) : 0;
         if (s < effective_swap_k) {
+            const int tl = swap_base + s;
+            const size_t copy_bytes = (size_t)group_bytes[s]; // only save/restore bytes overwritten by DFlash
             if (!target->h_target_swap_src[s]) {
-                if (cudaMallocHost(&target->h_target_swap_src[s], (size_t)t_span) != cudaSuccess) {
+                if (cudaMallocHost(&target->h_target_swap_src[s], copy_bytes) != cudaSuccess) {
                     cudaFreeHost(stage); magatama_dflash_free(df); std::fclose(fp); return -11;
                 }
-                if (cudaMemcpy(target->h_target_swap_src[s], target->d_vram_slab + target->layer_vram_begin[s],
-                               (size_t)t_span, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                if (cudaMemcpy(target->h_target_swap_src[s], target->d_vram_slab + target->layer_vram_begin[tl],
+                               copy_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
                     cudaFreeHost(stage); magatama_dflash_free(df); std::fclose(fp); return -11;
                 }
             }
-            if (cudaMallocHost(&df->h_layer_swap_src[s], (size_t)group_bytes[s]) != cudaSuccess ||
+            if (cudaMallocHost(&df->h_layer_swap_src[s], copy_bytes) != cudaSuccess ||
                 !read_group_to_host(s, df->h_layer_swap_src[s])) {
                 cudaFreeHost(stage); magatama_dflash_free(df); std::fclose(fp); return -11;
             }
-            layer_gpu_base[s]            = target->d_vram_slab + target->layer_vram_begin[s];
+            layer_gpu_base[s]            = target->d_vram_slab + target->layer_vram_begin[tl];
             target->swap_vram[s]         = layer_gpu_base[s];
-            target->swap_target_bytes[s] = (size_t)t_span;
+            target->swap_target_bytes[s] = copy_bytes;
             target->h_dflash_swap_src[s] = df->h_layer_swap_src[s];
-            target->swap_dflash_bytes[s] = (size_t)group_bytes[s];
+            target->swap_dflash_bytes[s] = copy_bytes;
             shared_count++;
         } else {
             // Fallback: allocate directly in VRAM if Target layer cannot be shared
@@ -476,8 +492,8 @@ MGTM_API int32_t magatama_dflash_load(
             constexpr size_t VEC_B  = 256;                      // 128 B aligned to 256 B
             constexpr size_t PER_L  = CONV_B + 2 * VEC_B;       // 66048 B (~64.5 KiB)
             if (cudaMalloc(&target->d_swap_dn_tiny, (size_t)Qwen35Model::MAX_SWAP_LAYERS * PER_L) == cudaSuccess) {
-                for (int s = 0; s < Qwen35Model::MAX_SWAP_LAYERS; ++s) {
-                    auto& TL = target->layers[s];
+                for (int s = 0; s < effective_swap_k; ++s) {
+                    auto& TL = target->layers[swap_base + s];
                     if (TL.is_full_attn) continue;
                     uint8_t* base = target->d_swap_dn_tiny + (size_t)s * PER_L;
                     cudaMemcpy(base,                  TL.conv1d_w, CONV_B,             cudaMemcpyDeviceToDevice);
@@ -491,6 +507,7 @@ MGTM_API int32_t magatama_dflash_load(
         }
         df->swap_k = effective_swap_k;
         target->swap_k = effective_swap_k;
+        target->swap_base = swap_base;
         target->dflash_owns_swap = false;
         target->dflash_prefetch_inflight = false;
         target->target_restore_inflight = false;
@@ -552,9 +569,11 @@ MGTM_API int32_t magatama_dflash_load(
     size_t free_after = 0, total_after = 0;
     cudaMemGetInfo(&free_after, &total_after);
     std::printf(
-        "[DFLASH-MEM] resident=%d/%d layers, shared_swap=%d/%d layers (free_vram=%.1f MiB)\n",
+        "[DFLASH-MEM] resident=%d/%d layers, shared_swap=%d/%d layers (target_layers=%d..%d, free_vram=%.1f MiB)\n",
         DFlashDrafter::NUM_LAYERS - df->swap_k, DFlashDrafter::NUM_LAYERS,
         df->swap_k, DFlashDrafter::NUM_LAYERS,
+        df->swap_k > 0 ? target->swap_base : -1,
+        df->swap_k > 0 ? (target->swap_base + df->swap_k - 1) : -1,
         (double)free_after / (1024.0 * 1024.0)
     );
 
@@ -837,7 +856,9 @@ MGTM_API int32_t magatama_dflash_draft(
     // overlaps 100% with DFlash draft compute & H2D weight swap!
     snapshot_kick_async(target);
 
-    swap_ensure_dflash_all(target);
+    if (df->swap_k > 0 && !target->dflash_prefetch_inflight && !target->dflash_owns_swap) {
+        swap_ensure_dflash_all(target);
+    }
 
     cudaEventRecord(df->ev0, stream);
     dflash_set_pos_kv_kernel<<<1, 1, 0, stream>>>(df->d_pos_kv, pos, df->kv_len, df->kv_len + block_size);
@@ -854,8 +875,11 @@ MGTM_API int32_t magatama_dflash_draft(
             dflash_emit_draft_tail(target, df, block_size, has_margins, 0);
         }
     } else {
-        // Run swapped DFlash layers 0..swap_k-1, immediately pipelining Target restore on copy_stream!
+        // Run swapped DFlash layers 0..swap_k-1 with per-layer prefetch wait, immediately pipelining Target restore!
         for (int l = 0; l < df->swap_k; ++l) {
+            if (target->dflash_prefetch_inflight) {
+                cudaStreamWaitEvent(stream, target->ev_dflash_layer_ready[l], 0);
+            }
             if (df->draft_swap_layer_graph[b_idx][l]) {
                 cudaGraphLaunch(df->draft_swap_layer_graph[b_idx][l], stream);
             } else {
@@ -869,6 +893,7 @@ MGTM_API int32_t magatama_dflash_draft(
             );
             cudaEventRecord(target->ev_target_layer_ready[l], target->copy_stream);
         }
+        target->dflash_prefetch_inflight = false;
         target->target_restore_inflight = true;
 
         // Run remaining resident DFlash layers swap_k..5 + lm_head (overlaps with Target restore!)
@@ -937,12 +962,27 @@ MGTM_API int32_t magatama_dflash_warmup(
                     }
                 }
             } else {
+                const int sb = target->swap_base;
+                const int se = sb + target->swap_k;
+                if (sb > 0) {
+                    cudaGraphExec_t& pg = target->batch_swap_prefix_graph[m_idx][ht_i][sd_i];
+                    if (!pg) {
+                        cudaGraph_t graph = nullptr;
+                        if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                            record_forward_batch_range(target, 0, sb, M, false, sd_i != 0);
+                            if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph) {
+                                cudaGraphInstantiate(&pg, graph, nullptr, nullptr, 0);
+                                cudaGraphDestroy(graph);
+                            }
+                        }
+                    }
+                }
                 for (int s = 0; s < target->swap_k; ++s) {
                     cudaGraphExec_t& lg = target->batch_swap_layer_graph[m_idx][s][ht_i][sd_i];
                     if (!lg) {
                         cudaGraph_t graph = nullptr;
                         if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                            record_forward_batch_range(target, s, s + 1, M, false, sd_i != 0);
+                            record_forward_batch_range(target, sb + s, sb + s + 1, M, false, sd_i != 0);
                             if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph) {
                                 cudaGraphInstantiate(&lg, graph, nullptr, nullptr, 0);
                                 cudaGraphDestroy(graph);
@@ -954,7 +994,7 @@ MGTM_API int32_t magatama_dflash_warmup(
                 if (!sg) {
                     cudaGraph_t graph = nullptr;
                     if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                        record_forward_batch_range(target, target->swap_k, Qwen35Model::NUM_LAYERS, M, want_l, sd_i != 0);
+                        record_forward_batch_range(target, se, Qwen35Model::NUM_LAYERS, M, want_l, sd_i != 0);
                         if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph) {
                             cudaGraphInstantiate(&sg, graph, nullptr, nullptr, 0);
                             cudaGraphDestroy(graph);

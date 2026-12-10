@@ -207,9 +207,10 @@ struct Qwen35Model {
     uint64_t layer_vram_end[NUM_LAYERS] = {};
     bool     layer_vram_exclusive[NUM_LAYERS] = {};
 
-    // VRAM Shared Ping-Pong state (Target layers 0..swap_k-1 <-> DFlash overflow layers 0..swap_k-1)
+    // VRAM Shared Ping-Pong state (Target layers swap_base..swap_base+swap_k-1 <-> DFlash overflow layers 0..swap_k-1)
     static constexpr int MAX_SWAP_LAYERS = 6;
     int          swap_k = 0;
+    int          swap_base = 0;
     uint8_t*     swap_vram[MAX_SWAP_LAYERS] = {};
     size_t       swap_target_bytes[MAX_SWAP_LAYERS] = {};
     uint8_t*     h_target_swap_src[MAX_SWAP_LAYERS] = {};
@@ -225,7 +226,8 @@ struct Qwen35Model {
     bool         dflash_prefetch_inflight = false;
     bool         target_restore_inflight = false;
 
-    // Split per-layer + suffix CUDA Graphs for step_batch when swap_k > 0
+    // Split prefix + per-layer + suffix CUDA Graphs for step_batch when swap_k > 0
+    cudaGraphExec_t batch_swap_prefix_graph[5][2][2] = {};                // [m_idx][has_taps][save_dn]
     cudaGraphExec_t batch_swap_layer_graph[5][MAX_SWAP_LAYERS][2][2] = {}; // [m_idx][s][has_taps][save_dn]
     cudaGraphExec_t batch_swap_suffix_graph[5][2][2][2] = {};              // [m_idx][want_logits][has_taps][save_dn]
 
@@ -255,6 +257,14 @@ static inline void swap_destroy_batch_graphs(Qwen35Model* m) {
                         cudaGraphExecDestroy(m->batch_swap_suffix_graph[mi][wl][ht][sd]);
                         m->batch_swap_suffix_graph[mi][wl][ht][sd] = nullptr;
                     }
+                }
+            }
+        }
+        for (int ht = 0; ht < 2; ++ht) {
+            for (int sd = 0; sd < 2; ++sd) {
+                if (m->batch_swap_prefix_graph[mi][ht][sd]) {
+                    cudaGraphExecDestroy(m->batch_swap_prefix_graph[mi][ht][sd]);
+                    m->batch_swap_prefix_graph[mi][ht][sd] = nullptr;
                 }
             }
         }
@@ -1906,13 +1916,28 @@ MGTM_API int32_t magatama_model_step_batch(
             record_forward_batch_range(m, 0, Qwen35Model::NUM_LAYERS, M, want_logits, save_dn);
         }
     } else {
-        // Lazy-capture per-layer graphs for swapped layers 0..swap_k-1 and suffix graph swap_k..31
+        const int sb = m->swap_base;
+        const int se = sb + m->swap_k;
+        // Lazy-capture prefix (0..sb), per-layer (sb..se), and suffix (se..31) graphs
+        if (sb > 0) {
+            cudaGraphExec_t& pg = m->batch_swap_prefix_graph[m_idx][ht_i][sd_i];
+            if (!pg) {
+                cudaGraph_t graph = nullptr;
+                if (cudaStreamBeginCapture(m->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                    record_forward_batch_range(m, 0, sb, M, false, save_dn);
+                    if (cudaStreamEndCapture(m->stream, &graph) == cudaSuccess && graph) {
+                        cudaGraphInstantiate(&pg, graph, nullptr, nullptr, 0);
+                        cudaGraphDestroy(graph);
+                    }
+                }
+            }
+        }
         for (int s = 0; s < m->swap_k; ++s) {
             cudaGraphExec_t& lg = m->batch_swap_layer_graph[m_idx][s][ht_i][sd_i];
             if (!lg) {
                 cudaGraph_t graph = nullptr;
                 if (cudaStreamBeginCapture(m->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                    record_forward_batch_range(m, s, s + 1, M, false, save_dn);
+                    record_forward_batch_range(m, sb + s, sb + s + 1, M, false, save_dn);
                     if (cudaStreamEndCapture(m->stream, &graph) == cudaSuccess && graph) {
                         cudaGraphInstantiate(&lg, graph, nullptr, nullptr, 0);
                         cudaGraphDestroy(graph);
@@ -1924,7 +1949,7 @@ MGTM_API int32_t magatama_model_step_batch(
         if (!sg) {
             cudaGraph_t graph = nullptr;
             if (cudaStreamBeginCapture(m->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                record_forward_batch_range(m, m->swap_k, Qwen35Model::NUM_LAYERS, M, want_logits, save_dn);
+                record_forward_batch_range(m, se, Qwen35Model::NUM_LAYERS, M, want_logits, save_dn);
                 if (cudaStreamEndCapture(m->stream, &graph) == cudaSuccess && graph) {
                     cudaGraphInstantiate(&sg, graph, nullptr, nullptr, 0);
                     cudaGraphDestroy(graph);
@@ -1958,7 +1983,17 @@ MGTM_API int32_t magatama_model_step_batch(
         );
         cudaMemcpyAsync(m->d_pos, m->h_pos_pinned, sizeof(int32_t), cudaMemcpyHostToDevice, m->stream);
 
-        // Run Target layers 0..swap_k-1, pipelining DFlash H2D prefetch immediately after each layer
+        // Run resident Target prefix layers 0..sb-1 (overlaps with Target restore on copy_stream!)
+        if (sb > 0) {
+            cudaGraphExec_t pg = m->batch_swap_prefix_graph[m_idx][ht_i][sd_i];
+            if (pg) {
+                cudaGraphLaunch(pg, m->stream);
+            } else {
+                record_forward_batch_range(m, 0, sb, M, false, save_dn);
+            }
+        }
+
+        // Run swapped Target layers sb..se-1; pipeline DFlash H2D prefetch only on decode/verify (want_logits)
         for (int s = 0; s < m->swap_k; ++s) {
             if (m->target_restore_inflight) {
                 cudaStreamWaitEvent(m->stream, m->ev_target_layer_ready[s], 0);
@@ -1967,25 +2002,32 @@ MGTM_API int32_t magatama_model_step_batch(
             if (lg) {
                 cudaGraphLaunch(lg, m->stream);
             } else {
-                record_forward_batch_range(m, s, s + 1, M, false, save_dn);
+                record_forward_batch_range(m, sb + s, sb + s + 1, M, false, save_dn);
             }
-            cudaEventRecord(m->ev_target_layer_done[s], m->stream);
-            cudaStreamWaitEvent(m->copy_stream, m->ev_target_layer_done[s], 0);
-            cudaMemcpyAsync(
-                m->swap_vram[s], m->h_dflash_swap_src[s],
-                m->swap_dflash_bytes[s], cudaMemcpyHostToDevice, m->copy_stream
-            );
-            cudaEventRecord(m->ev_dflash_layer_ready[s], m->copy_stream);
+            if (want_logits) {
+                cudaEventRecord(m->ev_target_layer_done[s], m->stream);
+                cudaStreamWaitEvent(m->copy_stream, m->ev_target_layer_done[s], 0);
+                cudaMemcpyAsync(
+                    m->swap_vram[s], m->h_dflash_swap_src[s],
+                    m->swap_dflash_bytes[s], cudaMemcpyHostToDevice, m->copy_stream
+                );
+                cudaEventRecord(m->ev_dflash_layer_ready[s], m->copy_stream);
+            }
         }
         m->target_restore_inflight = false;
-        m->dflash_owns_swap = true;
-        m->dflash_prefetch_inflight = true;
+        if (want_logits) {
+            m->dflash_owns_swap = true;
+            m->dflash_prefetch_inflight = true;
+        } else {
+            m->dflash_owns_swap = false;
+            m->dflash_prefetch_inflight = false;
+        }
 
-        // Run Target suffix layers swap_k..31 + lm_head (overlaps with DFlash H2D on copy_stream!)
+        // Run Target suffix layers se..31 + lm_head (overlaps with DFlash H2D on copy_stream!)
         if (sg) {
             cudaGraphLaunch(sg, m->stream);
         } else {
-            record_forward_batch_range(m, m->swap_k, Qwen35Model::NUM_LAYERS, M, want_logits, save_dn);
+            record_forward_batch_range(m, se, Qwen35Model::NUM_LAYERS, M, want_logits, save_dn);
         }
     }
 
