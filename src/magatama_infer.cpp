@@ -1,0 +1,1239 @@
+// magatama_infer.cpp - Standalone Zero-Python C++17 Native Inference CLI for Magatama
+// Links directly against magatama_cuda.lib (include/magatama_cuda.h)
+// Self-contained HuggingFace tokenizer.json (ByteLevel BPE) + Batched Prefill + M=1 Decode
+
+#include "magatama_cuda.h"
+#include "magatama_spec_sched.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <shellapi.h>
+#include <winnls.h>
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "normaliz.lib")
+#endif
+
+namespace {
+
+static std::vector<std::string> get_utf8_args(int argc, char** argv) {
+    std::vector<std::string> args;
+#ifdef _WIN32
+    int wargc = 0;
+    LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (wargv) {
+        args.reserve(wargc);
+        for (int i = 0; i < wargc; ++i) {
+            int len = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
+            std::string s(len > 0 ? len - 1 : 0, '\0');
+            if (len > 1) WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, &s[0], len, nullptr, nullptr);
+            args.push_back(std::move(s));
+        }
+        LocalFree(wargv);
+        return args;
+    }
+#endif
+    args.reserve(argc);
+    for (int i = 0; i < argc; ++i) args.emplace_back(argv[i]);
+    return args;
+}
+
+static std::string nfc_normalize_utf8(const std::string& input) {
+#ifdef _WIN32
+    if (input.empty()) return input;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, input.data(), (int)input.size(), nullptr, 0);
+    if (wlen <= 0) return input;
+    std::wstring ws(wlen, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, input.data(), (int)input.size(), &ws[0], wlen);
+    int nlen = NormalizeString(NormalizationC, ws.data(), wlen, nullptr, 0);
+    if (nlen <= 0) return input;
+    std::wstring nws(nlen, L'\0');
+    nlen = NormalizeString(NormalizationC, ws.data(), wlen, &nws[0], nlen);
+    if (nlen <= 0) return input;
+    int ulen = WideCharToMultiByte(CP_UTF8, 0, nws.data(), nlen, nullptr, 0, nullptr, nullptr);
+    if (ulen <= 0) return input;
+    std::string out(ulen, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, nws.data(), nlen, &out[0], ulen, nullptr, nullptr);
+    return out;
+#else
+    return input;
+#endif
+}
+
+static inline void utf8_append_cp(std::string& out, uint32_t cp) {
+    if (cp <= 0x7F) {
+        out.push_back((char)cp);
+    } else if (cp <= 0x7FF) {
+        out.push_back((char)(0xC0 | (cp >> 6)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back((char)(0xE0 | (cp >> 12)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back((char)(0xF0 | (cp >> 18)));
+        out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    }
+}
+
+static inline uint32_t utf8_decode_one(const std::string& s, size_t& pos) {
+    unsigned char c = (unsigned char)s[pos];
+    if (c < 0x80) { pos += 1; return c; }
+    if ((c & 0xE0) == 0xC0 && pos + 1 < s.size()) {
+        uint32_t cp = ((uint32_t)(c & 0x1F) << 6) | ((unsigned char)s[pos + 1] & 0x3F);
+        pos += 2; return cp;
+    }
+    if ((c & 0xF0) == 0xE0 && pos + 2 < s.size()) {
+        uint32_t cp = ((uint32_t)(c & 0x0F) << 12) |
+                      (((unsigned char)s[pos + 1] & 0x3F) << 6) |
+                      ((unsigned char)s[pos + 2] & 0x3F);
+        pos += 3; return cp;
+    }
+    if ((c & 0xF8) == 0xF0 && pos + 3 < s.size()) {
+        uint32_t cp = ((uint32_t)(c & 0x07) << 18) |
+                      (((unsigned char)s[pos + 1] & 0x3F) << 12) |
+                      (((unsigned char)s[pos + 2] & 0x3F) << 6) |
+                      ((unsigned char)s[pos + 3] & 0x3F);
+        pos += 4; return cp;
+    }
+    pos += 1;
+    return c;
+}
+
+static inline bool is_unicode_space(uint32_t cp) {
+    if (cp == 0x20 || (cp >= 0x09 && cp <= 0x0D)) return true;
+    if (cp == 0x85 || cp == 0xA0 || cp == 0x1680 || cp == 0x2028 || cp == 0x2029 ||
+        cp == 0x202F || cp == 0x205F || cp == 0x3000) return true;
+    return (cp >= 0x2000 && cp <= 0x200A);
+}
+
+static inline bool is_unicode_number(uint32_t cp) {
+    if (cp >= '0' && cp <= '9') return true;
+    if (cp == 0xB2 || cp == 0xB3 || cp == 0xB9 || (cp >= 0xBC && cp <= 0xBE)) return true;
+    if (cp >= 0xFF10 && cp <= 0xFF19) return true; // Fullwidth digits
+    if (cp == 0x3007) return true;                 // Ideographic number zero
+    if ((cp >= 0x0660 && cp <= 0x0669) || (cp >= 0x06F0 && cp <= 0x06F9)) return true;
+    if ((cp >= 0x2150 && cp <= 0x218B) || (cp >= 0x2460 && cp <= 0x249B)) return true;
+    return false;
+}
+
+static inline bool is_unicode_mark(uint32_t cp) {
+    if (cp >= 0x0300 && cp <= 0x036F) return true; // Combining Diacritical Marks
+    if (cp == 0x3099 || cp == 0x309A) return true; // Combining Kana Voiced Sound Marks
+    if (cp >= 0xFE00 && cp <= 0xFE0F) return true; // Variation Selectors
+    if (cp >= 0x20D0 && cp <= 0x20FF) return true;
+    if (cp >= 0x1AB0 && cp <= 0x1AFF) return true;
+    if (cp >= 0x1DC0 && cp <= 0x1DFF) return true;
+    if (cp >= 0xFE20 && cp <= 0xFE2F) return true;
+    return false;
+}
+
+static inline bool is_unicode_letter(uint32_t cp) {
+    if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return true;
+    if (cp < 0x80) return false;
+    // Hiragana, Katakana, CJK, Hangul, Fullwidth/Halfwidth letters
+    if ((cp >= 0x3041 && cp <= 0x3096) || (cp >= 0x309D && cp <= 0x309F)) return true;
+    if ((cp >= 0x30A1 && cp <= 0x30FA) || (cp >= 0x30FC && cp <= 0x30FF)) return true;
+    if (cp >= 0x4E00 && cp <= 0x9FFF) return true;
+    if (cp >= 0x3400 && cp <= 0x4DBF) return true;
+    if (cp >= 0xF900 && cp <= 0xFAFF) return true;
+    if (cp >= 0x20000 && cp <= 0x2FA1F) return true;
+    if (cp == 0x3005 || cp == 0x3006 || (cp >= 0x3031 && cp <= 0x3035) ||
+        cp == 0x303B || cp == 0x303C) return true;
+    if ((cp >= 0xFF21 && cp <= 0xFF3A) || (cp >= 0xFF41 && cp <= 0xFF5A) ||
+        (cp >= 0xFF66 && cp <= 0xFFBE) || (cp >= 0xFFC2 && cp <= 0xFFDC)) return true;
+    if ((cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0x1100 && cp <= 0x11FF) ||
+        (cp >= 0x3131 && cp <= 0x318E)) return true;
+    // Latin Extended, Greek, Cyrillic, Armenian, Hebrew, Arabic, Devanagari, Thai, etc.
+    if ((cp >= 0x00C0 && cp <= 0x00D6) || (cp >= 0x00D8 && cp <= 0x00F6) ||
+        (cp >= 0x00F8 && cp <= 0x02FF)) return true;
+    if ((cp >= 0x0370 && cp <= 0x052F) && cp != 0x037E && cp != 0x0387) return true;
+    if ((cp >= 0x0531 && cp <= 0x0587) || (cp >= 0x05D0 && cp <= 0x05EA)) return true;
+    if ((cp >= 0x0620 && cp <= 0x064A) || (cp >= 0x066E && cp <= 0x06D5)) return true;
+    if ((cp >= 0x0904 && cp <= 0x0939) || (cp >= 0x0E01 && cp <= 0x0E30)) return true;
+    if (cp >= 0x1E00 && cp <= 0x1EFF) return true;
+    return false;
+}
+
+static inline bool is_LM(uint32_t cp) { return is_unicode_letter(cp) || is_unicode_mark(cp); }
+static inline bool is_LN(uint32_t cp) { return is_unicode_letter(cp) || is_unicode_number(cp); }
+static inline bool is_SLMN(uint32_t cp) {
+    return is_unicode_space(cp) || is_unicode_letter(cp) || is_unicode_mark(cp) || is_unicode_number(cp);
+}
+
+static inline char ascii_lower(uint32_t cp) {
+    return (cp >= 'A' && cp <= 'Z') ? (char)(cp + 32) : (cp < 128 ? (char)cp : 0);
+}
+
+// Exact Qwen3.5 regex pre-tokenizer:
+// (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+static void qwen_pretokenize(const std::string& text, std::vector<std::string>& out) {
+    struct CpPos { uint32_t cp; size_t byte_off; };
+    std::vector<CpPos> cps;
+    cps.reserve(text.size());
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t off = pos;
+        uint32_t cp = utf8_decode_one(text, pos);
+        cps.push_back({cp, off});
+    }
+    const size_t n = cps.size();
+    auto slice = [&](size_t a, size_t b) {
+        size_t b0 = cps[a].byte_off;
+        size_t b1 = (b < n) ? cps[b].byte_off : text.size();
+        out.emplace_back(text.data() + b0, b1 - b0);
+    };
+
+    size_t i = 0;
+    while (i < n) {
+        uint32_t c0 = cps[i].cp;
+
+        // 1. (?i:'s|'t|'re|'ve|'m|'ll|'d)
+        if (c0 == '\'' && i + 1 < n) {
+            char c1 = ascii_lower(cps[i + 1].cp);
+            if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
+                slice(i, i + 2); i += 2; continue;
+            }
+            if (i + 2 < n) {
+                char c2 = ascii_lower(cps[i + 2].cp);
+                if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
+                    slice(i, i + 3); i += 3; continue;
+                }
+            }
+        }
+
+        // 2. [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+        if (c0 != '\r' && c0 != '\n' && !is_LN(c0) && i + 1 < n && is_LM(cps[i + 1].cp)) {
+            size_t j = i + 2;
+            while (j < n && is_LM(cps[j].cp)) ++j;
+            slice(i, j); i = j; continue;
+        }
+        if (is_LM(c0)) {
+            size_t j = i + 1;
+            while (j < n && is_LM(cps[j].cp)) ++j;
+            slice(i, j); i = j; continue;
+        }
+
+        // 3. \p{N}
+        if (is_unicode_number(c0)) {
+            slice(i, i + 1); i += 1; continue;
+        }
+
+        // 4.  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+        if ((c0 == ' ' && i + 1 < n && !is_SLMN(cps[i + 1].cp)) || !is_SLMN(c0)) {
+            size_t j = (c0 == ' ') ? (i + 2) : (i + 1);
+            while (j < n && !is_SLMN(cps[j].cp)) ++j;
+            while (j < n && (cps[j].cp == '\r' || cps[j].cp == '\n')) ++j;
+            slice(i, j); i = j; continue;
+        }
+
+        // 5, 6, 7. Whitespace runs: \s*[\r\n]+ | \s+(?!\S) | \s+
+        if (is_unicode_space(c0)) {
+            size_t j = i;
+            size_t last_nl = (size_t)-1;
+            while (j < n && is_unicode_space(cps[j].cp)) {
+                if (cps[j].cp == '\r' || cps[j].cp == '\n') last_nl = j;
+                ++j;
+            }
+            if (last_nl != (size_t)-1) {
+                slice(i, last_nl + 1); i = last_nl + 1; continue;
+            }
+            if (j == n) {
+                slice(i, j); i = j; continue;
+            }
+            if (j - i >= 2) {
+                slice(i, j - 1); i = j - 1; continue;
+            }
+            slice(i, j); i = j; continue;
+        }
+
+        // Fallback (should not happen)
+        slice(i, i + 1); i += 1;
+    }
+}
+
+// Fast zero-dependency streaming JSON cursor for HuggingFace tokenizer.json
+struct JsonCursor {
+    const char* p;
+    const char* end;
+
+    inline void skip_ws() {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
+    }
+
+    inline bool consume(char c) {
+        skip_ws();
+        if (p < end && *p == c) { ++p; return true; }
+        return false;
+    }
+
+    static inline int hex_val(char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    }
+
+    bool parse_u16(uint32_t& out) {
+        if (p + 4 > end) return false;
+        uint32_t v = 0;
+        for (int i = 0; i < 4; ++i) {
+            int h = hex_val(p[i]);
+            if (h < 0) return false;
+            v = (v << 4) | (uint32_t)h;
+        }
+        p += 4;
+        out = v;
+        return true;
+    }
+
+    bool parse_string(std::string& out) {
+        skip_ws();
+        if (p >= end || *p != '"') return false;
+        ++p;
+        out.clear();
+        while (p < end) {
+            char c = *p++;
+            if (c == '"') return true;
+            if (c != '\\') {
+                out.push_back(c);
+                continue;
+            }
+            if (p >= end) return false;
+            char e = *p++;
+            switch (e) {
+                case '"':  out.push_back('"');  break;
+                case '\\': out.push_back('\\'); break;
+                case '/':  out.push_back('/');  break;
+                case 'b':  out.push_back('\b'); break;
+                case 'f':  out.push_back('\f'); break;
+                case 'n':  out.push_back('\n'); break;
+                case 'r':  out.push_back('\r'); break;
+                case 't':  out.push_back('\t'); break;
+                case 'u': {
+                    uint32_t cp = 0;
+                    if (!parse_u16(cp)) return false;
+                    if (cp >= 0xD800 && cp <= 0xDBFF && p + 6 <= end && p[0] == '\\' && p[1] == 'u') {
+                        p += 2;
+                        uint32_t lo = 0;
+                        if (!parse_u16(lo)) return false;
+                        cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                    }
+                    utf8_append_cp(out, cp);
+                    break;
+                }
+                default: out.push_back(e); break;
+            }
+        }
+        return false;
+    }
+
+    bool parse_int(int32_t& out) {
+        skip_ws();
+        if (p >= end) return false;
+        bool neg = false;
+        if (*p == '-') { neg = true; ++p; }
+        if (p >= end || *p < '0' || *p > '9') return false;
+        int64_t v = 0;
+        while (p < end && *p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); ++p; }
+        out = (int32_t)(neg ? -v : v);
+        return true;
+    }
+
+    bool parse_bool(bool& out) {
+        skip_ws();
+        if (p + 4 <= end && std::memcmp(p, "true", 4) == 0) { p += 4; out = true; return true; }
+        if (p + 5 <= end && std::memcmp(p, "false", 5) == 0) { p += 5; out = false; return true; }
+        return false;
+    }
+
+    bool skip_value() {
+        skip_ws();
+        if (p >= end) return false;
+        char c = *p;
+        if (c == '"') {
+            std::string tmp;
+            return parse_string(tmp);
+        }
+        if (c == '{') {
+            ++p;
+            if (consume('}')) return true;
+            std::string k;
+            while (p < end) {
+                if (!parse_string(k) || !consume(':') || !skip_value()) return false;
+                if (consume('}')) return true;
+                if (!consume(',')) return false;
+            }
+            return false;
+        }
+        if (c == '[') {
+            ++p;
+            if (consume(']')) return true;
+            while (p < end) {
+                if (!skip_value()) return false;
+                if (consume(']')) return true;
+                if (!consume(',')) return false;
+            }
+            return false;
+        }
+        while (p < end && *p != ',' && *p != '}' && *p != ']' &&
+               *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+            ++p;
+        }
+        return true;
+    }
+};
+
+struct AddedToken {
+    int32_t id = -1;
+    std::string content;
+    bool special = false;
+};
+
+struct MergeTarget {
+    int32_t rank;
+    int32_t merged_id;
+};
+
+class ByteLevelBPETokenizer {
+public:
+    std::string byte_to_utf8[256];
+    int16_t cp_to_byte[512];
+    int32_t byte_token_id[256];
+
+    std::unordered_map<std::string, int32_t> vocab;
+    std::vector<std::string> id_to_token;
+    std::unordered_map<uint64_t, MergeTarget> merges;
+    std::vector<AddedToken> added_tokens;
+    std::unordered_map<int32_t, AddedToken> id_to_added;
+
+    ByteLevelBPETokenizer() {
+        init_byte_level_tables();
+    }
+
+    void init_byte_level_tables() {
+        for (int i = 0; i < 512; ++i) cp_to_byte[i] = -1;
+        for (int i = 0; i < 256; ++i) byte_token_id[i] = -1;
+
+        bool direct[256] = {};
+        for (int b = 33; b <= 126; ++b) direct[b] = true;
+        for (int b = 161; b <= 172; ++b) direct[b] = true;
+        for (int b = 174; b <= 255; ++b) direct[b] = true;
+
+        uint32_t extra = 256;
+        for (int b = 0; b < 256; ++b) {
+            uint32_t cp = direct[b] ? (uint32_t)b : extra++;
+            byte_to_utf8[b].clear();
+            utf8_append_cp(byte_to_utf8[b], cp);
+            cp_to_byte[cp] = (int16_t)b;
+        }
+    }
+
+    static inline uint64_t pair_key(int32_t a, int32_t b) {
+        return ((uint64_t)(uint32_t)a << 32) | (uint32_t)b;
+    }
+
+    bool load_from_file(const std::string& path) {
+        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+        if (!ifs) {
+            std::fprintf(stderr, "[ERROR] Cannot open tokenizer: %s\n", path.c_str());
+            return false;
+        }
+        std::streamsize sz = ifs.tellg();
+        ifs.seekg(0, std::ios::beg);
+        std::string data((size_t)sz, '\0');
+        if (sz > 0 && !ifs.read(&data[0], sz)) {
+            std::fprintf(stderr, "[ERROR] Failed reading tokenizer: %s\n", path.c_str());
+            return false;
+        }
+
+        JsonCursor cur{data.data(), data.data() + data.size()};
+        if (!cur.consume('{')) return false;
+
+        std::vector<std::pair<std::string, std::string>> raw_merges;
+        raw_merges.reserve(256000);
+        vocab.reserve(262144);
+
+        std::string key;
+        while (cur.p < cur.end) {
+            if (cur.consume('}')) break;
+            if (!cur.parse_string(key) || !cur.consume(':')) return false;
+
+            if (key == "added_tokens") {
+                if (!parse_added_tokens(cur)) return false;
+            } else if (key == "model") {
+                if (!parse_model(cur, raw_merges)) return false;
+            } else {
+                if (!cur.skip_value()) return false;
+            }
+            if (cur.consume('}')) break;
+            if (!cur.consume(',')) return false;
+        }
+
+        // Build id_to_token table
+        int32_t max_id = 0;
+        for (const auto& kv : vocab) if (kv.second > max_id) max_id = kv.second;
+        for (const auto& at : added_tokens) if (at.id > max_id) max_id = at.id;
+        id_to_token.assign((size_t)max_id + 1, std::string());
+        for (const auto& kv : vocab) {
+            if (kv.second >= 0) id_to_token[(size_t)kv.second] = kv.first;
+        }
+        for (const auto& at : added_tokens) {
+            if (at.id >= 0) id_to_token[(size_t)at.id] = at.content;
+            id_to_added[at.id] = at;
+        }
+
+        // Sort added_tokens by length descending for greedy longest-match
+        std::sort(added_tokens.begin(), added_tokens.end(),
+                  [](const AddedToken& a, const AddedToken& b) {
+                      return a.content.size() > b.content.size();
+                  });
+
+        // Cache single-byte token IDs
+        for (int b = 0; b < 256; ++b) {
+            auto it = vocab.find(byte_to_utf8[b]);
+            if (it != vocab.end()) byte_token_id[b] = it->second;
+        }
+
+        // Build integer-ID merge table
+        merges.reserve(raw_merges.size() * 2);
+        for (size_t rank = 0; rank < raw_merges.size(); ++rank) {
+            auto it_a = vocab.find(raw_merges[rank].first);
+            auto it_b = vocab.find(raw_merges[rank].second);
+            if (it_a == vocab.end() || it_b == vocab.end()) continue;
+            std::string ab = raw_merges[rank].first + raw_merges[rank].second;
+            auto it_ab = vocab.find(ab);
+            if (it_ab == vocab.end()) continue;
+            uint64_t k = pair_key(it_a->second, it_b->second);
+            if (merges.find(k) == merges.end()) {
+                merges.emplace(k, MergeTarget{(int32_t)rank, it_ab->second});
+            }
+        }
+        return !vocab.empty();
+    }
+
+    std::vector<int32_t> encode(const std::string& raw_text) const {
+        std::vector<int32_t> out;
+        size_t pos = 0;
+        std::string segment;
+
+        auto flush_segment = [&]() {
+            if (segment.empty()) return;
+            std::string norm = nfc_normalize_utf8(segment);
+            std::vector<std::string> pieces;
+            qwen_pretokenize(norm, pieces);
+            for (const auto& piece : pieces) {
+                encode_piece(piece, out);
+            }
+            segment.clear();
+        };
+
+        while (pos < raw_text.size()) {
+            const AddedToken* matched = nullptr;
+            for (const auto& at : added_tokens) {
+                if (!at.content.empty() &&
+                    pos + at.content.size() <= raw_text.size() &&
+                    std::memcmp(raw_text.data() + pos, at.content.data(), at.content.size()) == 0) {
+                    matched = &at;
+                    break;
+                }
+            }
+            if (matched) {
+                flush_segment();
+                out.push_back(matched->id);
+                pos += matched->content.size();
+            } else {
+                segment.push_back(raw_text[pos++]);
+            }
+        }
+        flush_segment();
+        return out;
+    }
+
+    std::string decode_token_raw_bytes(int32_t id, bool skip_special = false) const {
+        auto it = id_to_added.find(id);
+        if (it != id_to_added.end()) {
+            if (skip_special && it->second.special) return std::string();
+            return it->second.content;
+        }
+        if (id < 0 || (size_t)id >= id_to_token.size()) return std::string();
+        const std::string& tok = id_to_token[(size_t)id];
+        std::string raw;
+        raw.reserve(tok.size());
+        size_t p = 0;
+        while (p < tok.size()) {
+            uint32_t cp = utf8_decode_one(tok, p);
+            if (cp < 512 && cp_to_byte[cp] >= 0) {
+                raw.push_back((char)(unsigned char)cp_to_byte[cp]);
+            } else {
+                utf8_append_cp(raw, cp);
+            }
+        }
+        return raw;
+    }
+
+    std::string decode(const std::vector<int32_t>& ids, bool skip_special = false) const {
+        std::string out;
+        for (int32_t id : ids) out += decode_token_raw_bytes(id, skip_special);
+        return out;
+    }
+
+    // Streaming UTF-8 decoder: buffers incomplete multi-byte UTF-8 sequences until complete
+    std::string decode_streaming(int32_t id, std::string& pending, bool skip_special = false) const {
+        pending += decode_token_raw_bytes(id, skip_special);
+        size_t valid_end = 0;
+        size_t i = 0;
+        while (i < pending.size()) {
+            unsigned char c = (unsigned char)pending[i];
+            size_t need = 1;
+            if (c < 0x80) need = 1;
+            else if ((c & 0xE0) == 0xC0) need = 2;
+            else if ((c & 0xF0) == 0xE0) need = 3;
+            else if ((c & 0xF8) == 0xF0) need = 4;
+            else { i += 1; valid_end = i; continue; } // invalid lead byte, emit as-is
+            if (i + need > pending.size()) break;
+            i += need;
+            valid_end = i;
+        }
+        std::string ready = pending.substr(0, valid_end);
+        pending.erase(0, valid_end);
+        return ready;
+    }
+
+private:
+    void encode_piece(const std::string& piece, std::vector<int32_t>& out) const {
+        if (piece.empty()) return;
+        std::vector<int32_t> ids;
+        ids.reserve(piece.size());
+        for (unsigned char b : piece) {
+            int32_t tid = byte_token_id[b];
+            if (tid >= 0) ids.push_back(tid);
+        }
+        if (ids.size() <= 1) {
+            if (!ids.empty()) out.push_back(ids[0]);
+            return;
+        }
+
+        // Standard BPE merge loop: repeatedly merge lowest-rank adjacent pair
+        while (ids.size() >= 2) {
+            int32_t best_rank = INT32_MAX;
+            int32_t best_a = -1, best_b = -1, best_merged = -1;
+            for (size_t i = 0; i + 1 < ids.size(); ++i) {
+                auto it = merges.find(pair_key(ids[i], ids[i + 1]));
+                if (it != merges.end() && it->second.rank < best_rank) {
+                    best_rank = it->second.rank;
+                    best_a = ids[i];
+                    best_b = ids[i + 1];
+                    best_merged = it->second.merged_id;
+                }
+            }
+            if (best_rank == INT32_MAX) break;
+            size_t w = 0;
+            for (size_t i = 0; i < ids.size(); ) {
+                if (i + 1 < ids.size() && ids[i] == best_a && ids[i + 1] == best_b) {
+                    ids[w++] = best_merged;
+                    i += 2;
+                } else {
+                    ids[w++] = ids[i++];
+                }
+            }
+            ids.resize(w);
+        }
+        for (int32_t id : ids) out.push_back(id);
+    }
+
+    bool parse_added_tokens(JsonCursor& cur) {
+        if (!cur.consume('[')) return false;
+        if (cur.consume(']')) return true;
+        while (cur.p < cur.end) {
+            if (!cur.consume('{')) return false;
+            AddedToken at;
+            if (!cur.consume('}')) {
+                std::string k;
+                while (cur.p < cur.end) {
+                    if (!cur.parse_string(k) || !cur.consume(':')) return false;
+                    if (k == "id") { if (!cur.parse_int(at.id)) return false; }
+                    else if (k == "content") { if (!cur.parse_string(at.content)) return false; }
+                    else if (k == "special") { if (!cur.parse_bool(at.special)) return false; }
+                    else { if (!cur.skip_value()) return false; }
+                    if (cur.consume('}')) break;
+                    if (!cur.consume(',')) return false;
+                }
+            }
+            if (at.id >= 0 && !at.content.empty()) added_tokens.push_back(std::move(at));
+            if (cur.consume(']')) return true;
+            if (!cur.consume(',')) return false;
+        }
+        return false;
+    }
+
+    bool parse_model(JsonCursor& cur, std::vector<std::pair<std::string, std::string>>& raw_merges) {
+        if (!cur.consume('{')) return false;
+        if (cur.consume('}')) return true;
+        std::string k;
+        while (cur.p < cur.end) {
+            if (!cur.parse_string(k) || !cur.consume(':')) return false;
+            if (k == "vocab") {
+                if (!cur.consume('{')) return false;
+                if (!cur.consume('}')) {
+                    std::string tok;
+                    int32_t id = 0;
+                    while (cur.p < cur.end) {
+                        if (!cur.parse_string(tok) || !cur.consume(':') || !cur.parse_int(id)) return false;
+                        vocab.emplace(std::move(tok), id);
+                        if (cur.consume('}')) break;
+                        if (!cur.consume(',')) return false;
+                    }
+                }
+            } else if (k == "merges") {
+                if (!cur.consume('[')) return false;
+                if (!cur.consume(']')) {
+                    std::string a, b, pair_str;
+                    while (cur.p < cur.end) {
+                        cur.skip_ws();
+                        if (cur.p < cur.end && *cur.p == '[') {
+                            ++cur.p;
+                            if (!cur.parse_string(a) || !cur.consume(',') ||
+                                !cur.parse_string(b) || !cur.consume(']')) return false;
+                            raw_merges.emplace_back(std::move(a), std::move(b));
+                        } else {
+                            if (!cur.parse_string(pair_str)) return false;
+                            size_t sp = pair_str.find(' ');
+                            if (sp != std::string::npos) {
+                                raw_merges.emplace_back(pair_str.substr(0, sp), pair_str.substr(sp + 1));
+                            }
+                        }
+                        if (cur.consume(']')) break;
+                        if (!cur.consume(',')) return false;
+                    }
+                }
+            } else {
+                if (!cur.skip_value()) return false;
+            }
+            if (cur.consume('}')) return true;
+            if (!cur.consume(',')) return false;
+        }
+        return false;
+    }
+};
+
+} // namespace
+
+static void print_usage(const char* prog) {
+    std::fprintf(stderr,
+        "Usage: %s [options]\n"
+        "  --model <path>         Path to .mgtm model file\n"
+        "  --tokenizer <path>     Path to HuggingFace tokenizer.json\n"
+        "  --prompt <text>        Input prompt text (UTF-8)\n"
+        "  --prompt-file <path>   Read UTF-8 prompt from file\n"
+        "  --max-tokens <N>       Max generated tokens (default: 128)\n"
+        "  --max-ctx <C>          Max context length (default: 4096)\n"
+        "  --mode <mode>          Decode mode: baseline|mtp|dflash|dspark|dfly (default: baseline)\n"
+        "  --mtp <path>           Path to native MTP drafter .mgtm file\n"
+        "  --dflash <path>        Path to native DFlash drafter .mgtm file\n"
+        "  --verify-m <2|4|8|16>  Override fixed verify width M for mtp/dflash\n"
+        "  --chat                 Wrap prompt in Qwen3.5 chat template (empty <think>\\n\\n</think>\\n\\n)\n"
+        "  --no-think             Explicitly force empty <think>\\n\\n</think>\\n\\n with --chat\n"
+        "  --bench                Print detailed prefill/decode benchmark breakdown\n"
+        "  --print-ids            Print generated token IDs after output\n"
+        "  --tokenize-only        Print encoded token IDs and round-trip decode, then exit\n",
+        prog);
+}
+
+int main(int argc, char** argv) {
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+#endif
+    using Clock = std::chrono::steady_clock;
+
+    std::string model_path = R"(E:\LLM\models\qwen3.5-9b-magatama-q3-rco.mgtm)";
+    std::string tok_path   = R"(E:\LLM\models\qwen3.5-9b\tokenizer.json)";
+    std::string prompt     = "Hello! Introduce yourself briefly.";
+    std::string prompt_file;
+    std::string mode_str   = "baseline";
+    std::string mtp_path;
+    std::string dflash_path;
+    int32_t verify_m   = 0;
+    int32_t max_tokens = 128;
+    int32_t max_ctx    = 4096;
+    bool use_chat      = false;
+    bool no_think      = true;
+    bool bench_mode    = false;
+    bool print_ids     = false;
+    bool tokenize_only = false;
+
+    auto args = get_utf8_args(argc, argv);
+    for (size_t i = 1; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        if ((a == "--model" || a == "-m") && i + 1 < args.size()) {
+            model_path = args[++i];
+        } else if ((a == "--tokenizer" || a == "-t") && i + 1 < args.size()) {
+            tok_path = args[++i];
+        } else if ((a == "--prompt" || a == "-p") && i + 1 < args.size()) {
+            prompt = args[++i];
+        } else if (a == "--prompt-file" && i + 1 < args.size()) {
+            prompt_file = args[++i];
+        } else if (a == "--mode" && i + 1 < args.size()) {
+            mode_str = args[++i];
+        } else if (a == "--mtp" && i + 1 < args.size()) {
+            mtp_path = args[++i];
+        } else if (a == "--dflash" && i + 1 < args.size()) {
+            dflash_path = args[++i];
+        } else if (a == "--verify-m" && i + 1 < args.size()) {
+            verify_m = std::atoi(args[++i].c_str());
+        } else if ((a == "--max-tokens" || a == "-n") && i + 1 < args.size()) {
+            max_tokens = std::atoi(args[++i].c_str());
+        } else if ((a == "--max-ctx" || a == "-c") && i + 1 < args.size()) {
+            max_ctx = std::atoi(args[++i].c_str());
+        } else if (a == "--chat") {
+            use_chat = true;
+        } else if (a == "--no-think") {
+            no_think = true;
+        } else if (a == "--bench") {
+            bench_mode = true;
+        } else if (a == "--print-ids") {
+            print_ids = true;
+        } else if (a == "--tokenize-only") {
+            tokenize_only = true;
+        } else if (a == "--help" || a == "-h") {
+            print_usage(args[0].c_str());
+            return 0;
+        } else {
+            std::fprintf(stderr, "[ERROR] Unknown argument: %s\n", a.c_str());
+            print_usage(args[0].c_str());
+            return 1;
+        }
+    }
+
+    magatama::SpecMode spec_mode = magatama::SpecMode::BASELINE;
+    if (mode_str == "baseline")      spec_mode = magatama::SpecMode::BASELINE;
+    else if (mode_str == "mtp")      spec_mode = magatama::SpecMode::MTP;
+    else if (mode_str == "dflash")   spec_mode = magatama::SpecMode::DFLASH;
+    else if (mode_str == "dspark")   spec_mode = magatama::SpecMode::DSPARK;
+    else if (mode_str == "dfly")     spec_mode = magatama::SpecMode::DFLY;
+    else {
+        std::fprintf(stderr, "[ERROR] Unknown --mode: %s (expected baseline|mtp|dflash|dspark|dfly)\n", mode_str.c_str());
+        return 1;
+    }
+
+    if (verify_m != 0 && verify_m != 2 && verify_m != 4 && verify_m != 8 && verify_m != 16) {
+        std::fprintf(stderr, "[ERROR] Invalid --verify-m %d (expected 2, 4, 8, or 16)\n", verify_m);
+        return 1;
+    }
+
+    if (!prompt_file.empty()) {
+        std::ifstream pf(prompt_file, std::ios::binary);
+        if (!pf) {
+            std::fprintf(stderr, "[ERROR] Cannot open prompt file: %s\n", prompt_file.c_str());
+            return 1;
+        }
+        prompt.assign((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+    }
+
+    auto t_tok0 = Clock::now();
+    ByteLevelBPETokenizer tok;
+    if (!tok.load_from_file(tok_path)) {
+        std::fprintf(stderr, "[ERROR] Failed to load tokenizer from %s\n", tok_path.c_str());
+        return 1;
+    }
+    double tok_load_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_tok0).count();
+
+    std::string full_prompt = prompt;
+    if (use_chat) {
+        full_prompt = "<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n";
+        if (no_think) full_prompt += "<think>\n\n</think>\n\n";
+    }
+
+    std::vector<int32_t> prompt_ids = tok.encode(full_prompt);
+    if (prompt_ids.empty()) {
+        std::fprintf(stderr, "[ERROR] Encoded prompt is empty.\n");
+        return 1;
+    }
+
+    if (tokenize_only) {
+        std::printf("Tokenizer loaded in %.1f ms (vocab=%zu, merges=%zu, added=%zu)\n",
+                    tok_load_ms, tok.vocab.size(), tok.merges.size(), tok.added_tokens.size());
+        std::printf("Token count: %zu\nIDs: [", prompt_ids.size());
+        for (size_t i = 0; i < prompt_ids.size(); ++i) {
+            std::printf("%d%s", prompt_ids[i], (i + 1 < prompt_ids.size()) ? ", " : "");
+        }
+        std::printf("]\nDecoded: %s\n", tok.decode(prompt_ids, false).c_str());
+        return 0;
+    }
+
+    // Load model via magatama_cuda.lib
+    void* handle = nullptr;
+    MgtmModelInfo info{};
+    auto t_load0 = Clock::now();
+    int32_t rc = magatama_model_load(model_path.c_str(), max_ctx, &handle, &info);
+    double load_s = std::chrono::duration<double>(Clock::now() - t_load0).count();
+    if (rc != 0 || !handle) {
+        std::fprintf(stderr, "[ERROR] magatama_model_load failed (rc=%d)\n", rc);
+        return 1;
+    }
+
+    std::printf("[LOADED] model=%.2fs | tokenizer=%.1fms | layers=%d hidden=%d vocab=%d max_ctx=%d\n"
+                "  VRAM weights=%.1f MiB | state+KV=%.1f MiB | host_embed=%.1f MiB | free_VRAM=%.1f MiB\n",
+                load_s, tok_load_ms, info.num_layers, info.hidden_size, info.vocab_size, info.max_ctx,
+                (double)info.vram_weights_bytes / 1048576.0,
+                (double)info.vram_state_kv_bytes / 1048576.0,
+                (double)info.host_embed_bytes / 1048576.0,
+                (double)info.free_vram_after_load / 1048576.0);
+    std::fflush(stdout);
+
+    const int32_t n_prompt = (int32_t)prompt_ids.size();
+    if (n_prompt >= max_ctx) {
+        std::fprintf(stderr, "[ERROR] Prompt length (%d) >= max_ctx (%d)\n", n_prompt, max_ctx);
+        magatama_model_free(handle);
+        return 1;
+    }
+
+    // Load native speculative drafter(s) according to --mode
+    void* mtp_handle    = nullptr;
+    void* dflash_handle = nullptr;
+    auto cleanup_all = [&]() {
+        if (dflash_handle) { magatama_dflash_free(dflash_handle); dflash_handle = nullptr; }
+        if (mtp_handle)    { magatama_mtp_free(mtp_handle);       mtp_handle    = nullptr; }
+        if (handle)        { magatama_model_free(handle);         handle        = nullptr; }
+    };
+
+    const bool want_mtp = (spec_mode == magatama::SpecMode::MTP)
+                       || (spec_mode == magatama::SpecMode::DFLY)
+                       || (spec_mode == magatama::SpecMode::DSPARK && (!mtp_path.empty() || dflash_path.empty()));
+    const bool want_dflash = (spec_mode == magatama::SpecMode::DFLASH)
+                          || (spec_mode == magatama::SpecMode::DFLY)
+                          || (spec_mode == magatama::SpecMode::DSPARK && !dflash_path.empty());
+
+    if (want_mtp && mtp_path.empty()) {
+        mtp_path = R"(E:\LLM\models\qwen3.5-9b-mtp-q2.mgtm)";
+    }
+    if (want_dflash && dflash_path.empty()) {
+        dflash_path = R"(E:\LLM\models\qwen3.5-9b-dflash-q2.mgtm)";
+    }
+
+    if (want_mtp) {
+        auto t_m0 = Clock::now();
+        rc = magatama_mtp_load(handle, mtp_path.c_str(), max_ctx, &mtp_handle);
+        double m_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_m0).count();
+        if (rc != 0 || !mtp_handle) {
+            std::fprintf(stderr, "[ERROR] magatama_mtp_load failed (%s, rc=%d)\n", mtp_path.c_str(), rc);
+            cleanup_all();
+            return 1;
+        }
+        std::printf("[LOADED] MTP drafter=%s (%.1f ms)\n", mtp_path.c_str(), m_ms);
+    }
+    if (want_dflash) {
+        auto t_d0 = Clock::now();
+        rc = magatama_dflash_load(handle, dflash_path.c_str(), max_ctx, &dflash_handle);
+        double d_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_d0).count();
+        if (rc != 0 || !dflash_handle) {
+            std::fprintf(stderr, "[ERROR] magatama_dflash_load failed (%s, rc=%d)\n", dflash_path.c_str(), rc);
+            cleanup_all();
+            return 1;
+        }
+        std::printf("[LOADED] DFlash drafter=%s (%.1f ms)\n", dflash_path.c_str(), d_ms);
+    }
+
+    // Configure target hidden-state tap layers BEFORE prefill
+    if (mtp_handle && dflash_handle) {
+        static const int32_t kTaps9[9] = {1, 5, 9, 13, 17, 21, 25, 29, 31};
+        rc = magatama_model_set_tap_layers(handle, kTaps9, 9);
+    } else if (dflash_handle) {
+        static const int32_t kTaps8[8] = {1, 5, 9, 13, 17, 21, 25, 29};
+        rc = magatama_model_set_tap_layers(handle, kTaps8, 8);
+    } else if (mtp_handle) {
+        static const int32_t kTaps1[1] = {31};
+        rc = magatama_model_set_tap_layers(handle, kTaps1, 1);
+    } else {
+        rc = magatama_model_set_tap_layers(handle, nullptr, 0);
+    }
+    if (rc != 0) {
+        std::fprintf(stderr, "[ERROR] magatama_model_set_tap_layers failed (rc=%d)\n", rc);
+        cleanup_all();
+        return 1;
+    }
+    std::fflush(stdout);
+
+    // Batched Prefill: greedy chunking over {16, 8, 4, 2, 1}
+    // compute_logits=0 for [0 .. n_prompt-2], compute_logits=1 for final token [n_prompt-1]
+    static const int32_t kChunks[5] = {16, 8, 4, 2, 1};
+    double prefill_gpu_ms = 0.0;
+    int32_t first_tok = -1;
+    int32_t dummy_out[16];
+    int prefill_calls = 0;
+
+    auto t_pf0 = Clock::now();
+    int32_t pos = 0;
+    while (pos < n_prompt - 1) {
+        int32_t rem = (n_prompt - 1) - pos;
+        int32_t chunk = 1;
+        for (int c = 0; c < 5; ++c) {
+            if (kChunks[c] <= rem) { chunk = kChunks[c]; break; }
+        }
+        float step_ms = 0.0f;
+        rc = magatama_model_step_batch(handle, &prompt_ids[(size_t)pos], chunk, pos, 0, dummy_out, &step_ms);
+        if (rc != 0) {
+            std::fprintf(stderr, "[ERROR] prefill batch failed at pos=%d M=%d rc=%d\n", pos, chunk, rc);
+            cleanup_all();
+            return 1;
+        }
+        if (dflash_handle) {
+            rc = magatama_dflash_ingest_ctx(handle, dflash_handle, chunk, pos);
+            if (rc != 0) {
+                std::fprintf(stderr, "[ERROR] dflash prefill ingest failed at pos=%d M=%d rc=%d\n", pos, chunk, rc);
+                cleanup_all();
+                return 1;
+            }
+        }
+        prefill_gpu_ms += (double)step_ms;
+        pos += chunk;
+        prefill_calls++;
+    }
+    {
+        float step_ms = 0.0f;
+        rc = magatama_model_step_batch(handle, &prompt_ids[(size_t)(n_prompt - 1)], 1, n_prompt - 1, 1, &first_tok, &step_ms);
+        if (rc != 0) {
+            std::fprintf(stderr, "[ERROR] final prefill step failed at pos=%d rc=%d\n", n_prompt - 1, rc);
+            cleanup_all();
+            return 1;
+        }
+        if (dflash_handle) {
+            rc = magatama_dflash_ingest_ctx(handle, dflash_handle, 1, n_prompt - 1);
+            if (rc != 0) {
+                std::fprintf(stderr, "[ERROR] dflash final prefill ingest failed at pos=%d rc=%d\n", n_prompt - 1, rc);
+                cleanup_all();
+                return 1;
+            }
+        }
+        prefill_gpu_ms += (double)step_ms;
+        pos = n_prompt;
+        prefill_calls++;
+    }
+    double ttft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_pf0).count();
+
+    // Resolve EOS token IDs
+    int32_t eos_endoftext = 248044;
+    int32_t eos_im_end    = 248046;
+    for (const auto& at : tok.added_tokens) {
+        if (at.content == "<|endoftext|>") eos_endoftext = at.id;
+        else if (at.content == "<|im_end|>") eos_im_end = at.id;
+    }
+
+    // Baseline M=1 Decode loop using magatama_model_step
+    std::vector<int32_t> generated;
+    generated.reserve((size_t)max_tokens);
+    generated.push_back(first_tok);
+
+    std::string pending_utf8;
+    std::printf("\n=== GENERATED OUTPUT ===\n");
+    if (first_tok != eos_endoftext && first_tok != eos_im_end) {
+        std::string s = tok.decode_streaming(first_tok, pending_utf8, true);
+        if (!s.empty()) { std::fwrite(s.data(), 1, s.size(), stdout); std::fflush(stdout); }
+    }
+
+    double decode_gpu_ms = 0.0;
+    int32_t dec_steps = 0;
+    int32_t cur_tok = first_tok;
+    magatama::SpecStats spec_stats{};
+    bool used_spec = (spec_mode != magatama::SpecMode::BASELINE);
+
+    auto t_dec0 = Clock::now();
+    if (!used_spec) {
+        for (int32_t step = 1; step < max_tokens; ++step) {
+            if (cur_tok == eos_endoftext || cur_tok == eos_im_end || pos >= max_ctx) break;
+            int32_t next_tok = -1;
+            float step_ms = 0.0f;
+            rc = magatama_model_step(handle, cur_tok, pos, 1, &next_tok, &step_ms);
+            if (rc != 0) {
+                std::fprintf(stderr, "\n[ERROR] decode step failed at pos=%d rc=%d\n", pos, rc);
+                break;
+            }
+            decode_gpu_ms += (double)step_ms;
+            dec_steps++;
+            cur_tok = next_tok;
+            generated.push_back(cur_tok);
+            pos++;
+
+            if (cur_tok != eos_endoftext && cur_tok != eos_im_end) {
+                std::string s = tok.decode_streaming(cur_tok, pending_utf8, true);
+                if (!s.empty()) { std::fwrite(s.data(), 1, s.size(), stdout); std::fflush(stdout); }
+            }
+        }
+    } else if (cur_tok != eos_endoftext && cur_tok != eos_im_end && max_tokens > 1 && pos < max_ctx) {
+        struct SpecRuntime {
+            void* target = nullptr;
+            void* mtp    = nullptr;
+            void* dflash = nullptr;
+            int32_t max_ctx = 4096;
+            int32_t mtp_saved_kv_pos = 0;
+        } rt{handle, mtp_handle, dflash_handle, max_ctx, 0};
+
+        magatama::TargetCallbacks target_cb;
+        target_cb.handle = handle;
+        target_cb.step = [&](void* h, int32_t token_id, int32_t p, int32_t compute_logits,
+                             int32_t* out_next_token, float* out_step_ms) -> int32_t {
+            int32_t r = magatama_model_step_batch(h, &token_id, 1, p, compute_logits, out_next_token, out_step_ms);
+            if (r == 0 && rt.dflash) {
+                r = magatama_dflash_crop_kv(rt.dflash, p);
+                if (r == 0) r = magatama_dflash_ingest_ctx(h, rt.dflash, 1, p);
+            }
+            return r;
+        };
+        target_cb.step_batch = [&](void* h, const int32_t* token_ids, int32_t M, int32_t pos0,
+                                   int32_t compute_logits, int32_t* out_next_tokens, float* out_step_ms) -> int32_t {
+            int32_t r = magatama_model_step_batch(h, token_ids, M, pos0, compute_logits, out_next_tokens, out_step_ms);
+            if (r == 0 && rt.dflash && compute_logits != 0) {
+                r = magatama_dflash_crop_kv(rt.dflash, pos0);
+                if (r == 0) r = magatama_dflash_ingest_ctx(h, rt.dflash, M, pos0);
+            }
+            return r;
+        };
+        target_cb.snapshot_state = magatama_model_snapshot_state;
+        target_cb.restore_state  = magatama_model_restore_state;
+
+        magatama::DrafterCallbacks mtp_cb;
+        if (mtp_handle) {
+            mtp_cb.kind = magatama::DrafterKind::MTP;
+            mtp_cb.user_data = &rt;
+            mtp_cb.max_k = 7;
+            mtp_cb.is_autoregressive = true;
+            mtp_cb.draft_block = [](void* ud, const magatama::DraftRequest& req, magatama::DraftOutput* out) -> int32_t {
+                auto* r = static_cast<SpecRuntime*>(ud);
+                r->mtp_saved_kv_pos = magatama_mtp_get_kv_pos(r->mtp);
+                float dms = 0.0f;
+                int32_t err = magatama_mtp_draft(
+                    r->target, r->mtp,
+                    req.last_token, req.pos, req.tap_row_idx, req.max_draft_tokens,
+                    out->tokens, out->margins, &dms
+                );
+                if (err != 0) return err;
+                out->count = req.max_draft_tokens;
+                out->has_margins = true;
+                out->draft_ms = dms;
+                return 0;
+            };
+            mtp_cb.on_commit = [](void* ud, int32_t n_acc, int32_t, int32_t, int32_t, int32_t, int32_t) {
+                auto* r = static_cast<SpecRuntime*>(ud);
+                magatama_mtp_sync_kv_pos(r->mtp, r->mtp_saved_kv_pos + n_acc);
+            };
+        }
+
+        magatama::DrafterCallbacks dflash_cb;
+        if (dflash_handle) {
+            dflash_cb.kind = magatama::DrafterKind::DFLASH;
+            dflash_cb.user_data = &rt;
+            dflash_cb.max_k = 15;
+            dflash_cb.is_autoregressive = false;
+            dflash_cb.draft_block = [](void* ud, const magatama::DraftRequest& req, magatama::DraftOutput* out) -> int32_t {
+                auto* r = static_cast<SpecRuntime*>(ud);
+                int32_t bs = 4;
+                if (req.max_draft_tokens + 1 > 8) bs = 16;
+                else if (req.max_draft_tokens + 1 > 4) bs = 8;
+                if (req.pos + bs > r->max_ctx) {
+                    if (req.pos + 8 <= r->max_ctx) bs = 8;
+                    else if (req.pos + 4 <= r->max_ctx) bs = 4;
+                    else return -1;
+                }
+                int32_t err = magatama_dflash_crop_kv(r->dflash, req.pos);
+                if (err != 0) return err;
+                float dms = 0.0f;
+                err = magatama_dflash_draft(
+                    r->target, r->dflash,
+                    req.last_token, req.pos, bs,
+                    out->tokens, out->margins, &dms
+                );
+                if (err != 0) return err;
+                out->count = (std::min)(req.max_draft_tokens, bs - 1);
+                out->has_margins = true;
+                out->draft_ms = dms;
+                return 0;
+            };
+            dflash_cb.on_commit = [](void* ud, int32_t, int32_t, int32_t, int32_t new_pos, int32_t, int32_t) {
+                auto* r = static_cast<SpecRuntime*>(ud);
+                magatama_dflash_crop_kv(r->dflash, new_pos);
+            };
+        }
+
+        magatama::SpecConfig cfg;
+        cfg.mode      = spec_mode;
+        cfg.max_ctx   = max_ctx;
+        cfg.eos_token = eos_im_end;
+        if (verify_m > 0) {
+            cfg.mtp_m    = verify_m;
+            cfg.dflash_m = verify_m;
+        }
+
+        magatama::SpeculativeScheduler sched(target_cb, cfg, mtp_cb, dflash_cb);
+        std::vector<int32_t> spec_tokens;
+        rc = sched.generate(first_tok, pos, max_tokens - 1, &spec_tokens, 0, 1,
+            [&](int32_t tok_id) -> bool {
+                cur_tok = tok_id;
+                generated.push_back(tok_id);
+                dec_steps++;
+                if (tok_id == eos_endoftext || tok_id == eos_im_end) {
+                    return false;
+                }
+                std::string s = tok.decode_streaming(tok_id, pending_utf8, true);
+                if (!s.empty()) { std::fwrite(s.data(), 1, s.size(), stdout); std::fflush(stdout); }
+                return true;
+            });
+        if (rc != 0) {
+            std::fprintf(stderr, "\n[ERROR] SpeculativeScheduler::generate failed (rc=%d)\n", rc);
+        }
+        spec_stats = sched.finalized_stats();
+        decode_gpu_ms = spec_stats.draft_ms + spec_stats.verify_ms + spec_stats.rollback_ms;
+        pos = sched.current_pos();
+    }
+    double decode_wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_dec0).count();
+
+    if (!pending_utf8.empty()) {
+        std::fwrite(pending_utf8.data(), 1, pending_utf8.size(), stdout);
+    }
+    std::printf("\n========================\n");
+
+    if (print_ids) {
+        std::printf("GEN_IDS (%zu): [", generated.size());
+        for (size_t i = 0; i < generated.size(); ++i) {
+            std::printf("%d%s", generated[i], (i + 1 < generated.size()) ? ", " : "");
+        }
+        std::printf("]\n");
+    }
+
+    double prefill_gpu_tps  = (prefill_gpu_ms > 0.0) ? ((double)n_prompt * 1000.0 / prefill_gpu_ms) : 0.0;
+    double prefill_wall_tps = (ttft_ms > 0.0)        ? ((double)n_prompt * 1000.0 / ttft_ms) : 0.0;
+    double dec_gpu_ms_tok   = (dec_steps > 0)        ? (decode_gpu_ms / (double)dec_steps) : 0.0;
+    double dec_gpu_tps      = (decode_gpu_ms > 0.0)  ? ((double)dec_steps * 1000.0 / decode_gpu_ms) : 0.0;
+    double dec_wall_ms_tok  = (dec_steps > 0)        ? (decode_wall_ms / (double)dec_steps) : 0.0;
+    double dec_wall_tps     = (decode_wall_ms > 0.0) ? ((double)dec_steps * 1000.0 / decode_wall_ms) : 0.0;
+
+    std::printf("[TIMING]\n"
+                "  Prefill : %d tok (%d calls) | GPU=%.2f ms (%.2f tok/s) | Wall/TTFT=%.2f ms (%.2f tok/s)\n"
+                "  Decode  : %d steps (%zu total tok) | GPU=%.2f ms/tok (%.2f tok/s) | Wall=%.2f ms/tok (%.2f tok/s)\n",
+                n_prompt, prefill_calls, prefill_gpu_ms, prefill_gpu_tps, ttft_ms, prefill_wall_tps,
+                dec_steps, generated.size(), dec_gpu_ms_tok, dec_gpu_tps, dec_wall_ms_tok, dec_wall_tps);
+    if (used_spec) {
+        spec_stats.print_summary(stdout, magatama::spec_mode_name(spec_mode));
+    }
+    if (bench_mode) {
+        std::printf("  EOS hit : %s | First tok ID=%d | Last tok ID=%d\n",
+                    (cur_tok == eos_endoftext || cur_tok == eos_im_end) ? "yes" : "no",
+                    first_tok, cur_tok);
+    }
+
+    cleanup_all();
+    return 0;
+}

@@ -100,6 +100,84 @@ MGTM_API int32_t magatama_model_step(
     float* out_step_ms
 );
 
+// Shared batched step (M in {1, 2, 4, 8, 16}) for fast Prefill & Speculative Verify
+MGTM_API int32_t magatama_model_step_batch(
+    void* handle,
+    const int32_t* token_ids,
+    int32_t M,
+    int32_t pos0,
+    int32_t compute_logits,
+    int32_t* out_next_tokens,
+    float* out_step_ms
+);
+
+// DeltaNet + conv state snapshot / restore for lossless speculative rollback
+MGTM_API int32_t magatama_model_snapshot_state(void* handle);
+MGTM_API int32_t magatama_model_restore_state(void* handle);
+
+// Hidden-state tap for MTP / DFlash / DSpark / DFly drafters
+MGTM_API int32_t magatama_model_set_tap_layers(
+    void* handle,
+    const int32_t* layer_ids,
+    int32_t num_taps
+);
+MGTM_API int32_t magatama_model_get_tapped_hidden(
+    void* handle,
+    float* out_host_f32,
+    int32_t M
+);
+
+// Native CUDA MTP (Multi-Token Prediction) Drafter API
+MGTM_API int32_t magatama_mtp_load(
+    void* target_handle,
+    const char* mtp_mgtm_path,
+    int32_t max_ctx,
+    void** out_mtp_handle
+);
+MGTM_API void magatama_mtp_free(void* mtp_handle);
+MGTM_API int32_t magatama_mtp_reset(void* mtp_handle);
+MGTM_API int32_t magatama_mtp_sync_kv_pos(void* mtp_handle, int32_t kv_len);
+MGTM_API int32_t magatama_mtp_get_kv_pos(void* mtp_handle);
+MGTM_API int32_t magatama_mtp_draft(
+    void* target_handle,
+    void* mtp_handle,
+    int32_t last_token,
+    int32_t pos,
+    int32_t tap_row_idx,
+    int32_t num_drafts,
+    int32_t* out_draft_tokens,
+    float* out_draft_margins,
+    float* out_draft_ms
+);
+
+// Native CUDA DFlash (z-lab/Qwen3.5-9B-DFlash) parallel block-diffusion drafter
+MGTM_API int32_t magatama_dflash_load(
+    void* target_handle,
+    const char* dflash_mgtm_path,
+    int32_t max_ctx,
+    void** out_dflash_handle
+);
+MGTM_API void magatama_dflash_free(void* dflash_handle);
+MGTM_API int32_t magatama_dflash_reset(void* dflash_handle);
+MGTM_API int32_t magatama_dflash_crop_kv(void* dflash_handle, int32_t new_kv_len);
+MGTM_API int32_t magatama_dflash_get_kv_pos(void* dflash_handle);
+MGTM_API int32_t magatama_dflash_ingest_ctx(
+    void* target_handle,
+    void* dflash_handle,
+    int32_t num_tokens,
+    int32_t pos0
+);
+MGTM_API int32_t magatama_dflash_draft(
+    void* target_handle,
+    void* dflash_handle,
+    int32_t anchor_token,
+    int32_t pos,
+    int32_t block_size,
+    int32_t* out_draft_tokens,
+    float* out_draft_margins,
+    float* out_draft_ms
+);
+
 #ifdef __cplusplus
 }
 #endif

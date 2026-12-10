@@ -6,6 +6,7 @@ param(
     [string]$Nvcc = "nvcc",
     [switch]$UseExternalNormsRope,
     [switch]$BuildBench,
+    [switch]$SkipInfer,
     [switch]$AllowStackFrame,
     [switch]$Clean
 )
@@ -108,5 +109,23 @@ if ($BuildBench) {
     $rc = $LASTEXITCODE; $ErrorActionPreference = $prev
     if ($rc -ne 0) { throw "[magatama] bench nvcc failed ($rc)" }
     if (-not (Test-PtxasSpillGate -LogPath $BenchLog -AllowStack:$AllowStackFrame)) { Remove-Item -Force -ErrorAction SilentlyContinue $BenchOut; exit 1 }
+}
+
+$InferCpp = Join-Path $RootDir "src\magatama_infer.cpp"
+$ImportLib = Join-Path $BuildPath "magatama_cuda.lib"
+if ((-not $SkipInfer) -and (Test-Path $InferCpp) -and (Test-Path $ImportLib)) {
+    $InferObj = Join-Path $BuildPath "magatama_infer.obj"
+    $InferExe = Join-Path $BuildPath "magatama_infer.exe"
+    Write-Host "[magatama] Building $InferExe ..."
+    $ClArgs = @(
+        "/nologo", "/O2", "/std:c++17", "/EHsc", "/MD", "/utf-8", "/W3",
+        "/I$(Join-Path $RootDir 'include')",
+        $InferCpp,
+        "/Fo:$InferObj",
+        "/Fe:$InferExe",
+        "/link", $ImportLib
+    )
+    & cl.exe @ClArgs
+    if ($LASTEXITCODE -ne 0) { throw "[magatama] cl.exe failed building magatama_infer.exe ($LASTEXITCODE)" }
 }
 Write-Host "[magatama] Build complete." -ForegroundColor Green
