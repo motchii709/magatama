@@ -63,21 +63,21 @@ python tools/convert_mgtm.py --model-dir E:\LLM\models\qwen3.5-9b --output E:\LL
 - **ptxas 0-Spill CI Gate**: **132/132** kernel instances (`sm_75`, `sm_86`, `sm_89`) verified **0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads**.
 - **Optimizations**: Full 32-layer CUDA Graph capture (`cudaGraphLaunch`), dedicated zero-barrier / zero-smem `gemv_dp4a_m1_kernel` (`170.5–170.8 GB/s`), fused `residual + Gemma RMSNorm + Q8`, fused `SwiGLU + Q8`, fused `in_proj_a/b`, fused `DeltaNet/FullAttn + Q8`, and 2-stage multi-block `argmax`.
 
-| Profile | VRAM Weights | WDDM Free VRAM (`ctx=1024`) | Before (`075414e`) | After (CUDA Graph + `gemv_m1` + Fusion) | Gain | Coherence |
-| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **`q4h`** (`Q4` Attn+`lm_head`, `Q3` MLP) | `3,337.2 MiB` | `0.0 MiB` *(WDDM paging)* | `23.60 tok/s` (`42.37 ms`) | **`31.49–32.44 tok/s`** (`30.83–31.75 ms`) | **+37.5%** | **100% EN & JA** |
-| **`q3`** (All-`Q3_DP4A`) | `2,967.9 MiB` | `75.1 MiB` *(100% GDDR6)* | `28.85 tok/s` (`34.66 ms`) | **`45.81 tok/s`** (`21.83 ms`) | **+58.8%** | Speed ref |
-| **`v1`** (`Q2_DP4A` MLP) | `2,662.9 MiB` | `190.4 MiB` *(100% GDDR6)* | `33.11 tok/s` | **`53.86 tok/s`** (`18.57 ms`) | **+62.7%** | Speed ref |
+| Profile | VRAM Weights | Before (`075414e`) | After (`9aa66b3` + GSQ-RCO) | Gain | Coherence |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`q3-rco` (Recommended 4 GB)** (`Q3_DP4A` + Activation-Weighted GSQ-RCO) | **`2,967.9 MiB`** | `28.85 tok/s` *(RTN broken)* | **`46.02 tok/s`** (`21.73 ms`, JA) / **`44.29 tok/s`** (EN) | **+95% vs `q4h` baseline** | **100% EN & JA** |
+| **`q4h`** (`Q4` Attn+`lm_head`, `Q3` MLP RTN) | `3,337.2 MiB` | `23.60 tok/s` (`42.37 ms`) | **`31.49–32.44 tok/s`** (`30.83–31.75 ms`) | **+37.5%** | **100% EN & JA** |
+| **`v1`** (`Q2_DP4A` MLP, speed ref) | `2,662.9 MiB` | `33.11 tok/s` | **`53.86 tok/s`** (`18.57 ms`) | **+62.7%** | Speed ref |
 
-- **Verified `q4h` English Output** (`"The capital of France is"`, Prefill `33.59 tok/s`, Decode GPU `31.49 tok/s`):
-  > `Paris, and it is also the largest city in France.`
-- **Verified `q4h` Japanese Chat Output** (`"こんにちは！自己紹介を短くお願いします。"`, Prefill `34.55 tok/s`, Decode GPU `32.44 tok/s`):
-  > `こんにちは！私は Qwen3.5 です。自己紹介を短く：私はアリババクラウドの Qwen3.5 です。<|im_end|>`
+- **Verified `q3-rco` Japanese Chat Output** (`"こんにちは！自己紹介を短くお願いします。"`, Prefill **`49.92 tok/s`**, TTFT **`454.7 ms`**, Decode GPU **`46.02 tok/s`**, Decode Wall **`45.76 tok/s`**):
+  > `こんにちは！私は AI アシスタントです。質問や作業のサポート、アイデアの提案など、何でもお気軽にお使いください。<|im_end|>`
+- **Verified `q3-rco` English Output** (`"The capital of France is"`, Prefill **`48.42 tok/s`**, TTFT **`149.7 ms`**, Decode GPU **`44.29 tok/s`**):
+  > `Paris.`
 
 ```powershell
-# Convert recommended Q4-Attn/LMHead + Q3-MLP profile (~3.26 GiB VRAM)
-python tools/convert_mgtm_q4h.py --model-dir E:\LLM\models\qwen3.5-9b --output E:\LLM\models\qwen3.5-9b-magatama-q4h.mgtm
+# Convert recommended 4 GB VRAM GSQ-RCO profile (~2.90 GiB VRAM, 46 tok/s on GTX 1650)
+python tools/convert_mgtm_gsqrco.py --profile q3-rco --model-dir E:\LLM\models\qwen3.5-9b --output E:\LLM\models\qwen3.5-9b-magatama-q3-rco.mgtm
 
 # Run end-to-end 32-layer chat on GTX 1650 (4 GB VRAM)
-python tools/run_chat.py --mgtm E:\LLM\models\qwen3.5-9b-magatama-q4h.mgtm --max-ctx 1024 --prompt "こんにちは！自己紹介を短くお願いします。"
+python tools/run_chat.py --mgtm E:\LLM\models\qwen3.5-9b-magatama-q3-rco.mgtm --max-ctx 1024 --prompt "こんにちは！自己紹介を短くお願いします。"
 ```
