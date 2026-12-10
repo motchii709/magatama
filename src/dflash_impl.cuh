@@ -420,12 +420,23 @@ MGTM_API int32_t magatama_dflash_load(
         }
     }
 
-    // 5. Bind overflow layers 0..swap_k-1 to Target layers 0..swap_k-1 VRAM (Shared Ping-Pong)
+    // 5. Bind contiguous overflow prefix 0..effective_swap_k-1 to Target layers VRAM (Shared Ping-Pong);
+    //    any remaining layers whose Target span is smaller (e.g. mixed Q2/Q3 target) are allocated directly in VRAM.
+    int effective_swap_k = 0;
+    for (int s = 0; s < swap_k && s < Qwen35Model::MAX_SWAP_LAYERS; ++s) {
+        uint64_t t_span = target->layer_vram_exclusive[s]
+            ? (target->layer_vram_end[s] - target->layer_vram_begin[s]) : 0;
+        if (t_span >= group_bytes[s] && group_bytes[s] > 0) {
+            effective_swap_k++;
+        } else {
+            break;
+        }
+    }
     int shared_count = 0;
     for (int s = 0; s < swap_k; ++s) {
         uint64_t t_span = target->layer_vram_exclusive[s]
             ? (target->layer_vram_end[s] - target->layer_vram_begin[s]) : 0;
-        if (s < Qwen35Model::MAX_SWAP_LAYERS && t_span >= group_bytes[s] && group_bytes[s] > 0) {
+        if (s < effective_swap_k) {
             if (!target->h_target_swap_src[s]) {
                 if (cudaMallocHost(&target->h_target_swap_src[s], (size_t)t_span) != cudaSuccess) {
                     cudaFreeHost(stage); magatama_dflash_free(df); std::fclose(fp); return -11;
@@ -457,7 +468,7 @@ MGTM_API int32_t magatama_dflash_load(
     cudaFreeHost(stage);
     std::fclose(fp);
 
-    if (shared_count == swap_k && swap_k > 0) {
+    if (shared_count == effective_swap_k && effective_swap_k > 0) {
         // Keep tiny DeltaNet rollback weights (conv1d_w 64 KiB + A_log 128 B + dt_bias 128 B)
         // permanently resident so rollback_deltanet never reads swapped VRAM!
         if (!target->d_swap_dn_tiny) {
@@ -478,8 +489,8 @@ MGTM_API int32_t magatama_dflash_load(
                 }
             }
         }
-        df->swap_k = swap_k;
-        target->swap_k = swap_k;
+        df->swap_k = effective_swap_k;
+        target->swap_k = effective_swap_k;
         target->dflash_owns_swap = false;
         target->dflash_prefetch_inflight = false;
         target->target_restore_inflight = false;
