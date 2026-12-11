@@ -15,6 +15,7 @@
 #include <ctime>
 #include <fstream>
 #include <iostream>
+#include <queue>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -54,29 +55,10 @@ static std::vector<std::string> get_utf8_args(int argc, char** argv) {
     return args;
 }
 
-static std::string nfc_normalize_utf8(const std::string& input) {
-#ifdef _WIN32
-    if (input.empty()) return input;
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, input.data(), (int)input.size(), nullptr, 0);
-    if (wlen <= 0) return input;
-    std::wstring ws(wlen, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, input.data(), (int)input.size(), &ws[0], wlen);
-    int nlen = NormalizeString(NormalizationC, ws.data(), wlen, nullptr, 0);
-    if (nlen <= 0) return input;
-    std::wstring nws(nlen, L'\0');
-    nlen = NormalizeString(NormalizationC, ws.data(), wlen, &nws[0], nlen);
-    if (nlen <= 0) return input;
-    int ulen = WideCharToMultiByte(CP_UTF8, 0, nws.data(), nlen, nullptr, 0, nullptr, nullptr);
-    if (ulen <= 0) return input;
-    std::string out(ulen, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, nws.data(), nlen, &out[0], ulen, nullptr, nullptr);
-    return out;
-#else
-    return input;
-#endif
-}
-
 static inline void utf8_append_cp(std::string& out, uint32_t cp) {
+    if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+        cp = 0xFFFD;
+    }
     if (cp <= 0x7F) {
         out.push_back((char)cp);
     } else if (cp <= 0x7FF) {
@@ -94,28 +76,174 @@ static inline void utf8_append_cp(std::string& out, uint32_t cp) {
     }
 }
 
+// Validated UTF-8 decoder (Issue #57): rejects invalid continuation bytes,
+// overlong encodings, UTF-16 surrogates (U+D800..U+DFFF), and > U+10FFFF.
 static inline uint32_t utf8_decode_one(const std::string& s, size_t& pos) {
     unsigned char c = (unsigned char)s[pos];
     if (c < 0x80) { pos += 1; return c; }
-    if ((c & 0xE0) == 0xC0 && pos + 1 < s.size()) {
-        uint32_t cp = ((uint32_t)(c & 0x1F) << 6) | ((unsigned char)s[pos + 1] & 0x3F);
-        pos += 2; return cp;
+    if ((c & 0xE0) == 0xC0) {
+        if (pos + 1 < s.size()) {
+            unsigned char c1 = (unsigned char)s[pos + 1];
+            if ((c1 & 0xC0) == 0x80) {
+                uint32_t cp = ((uint32_t)(c & 0x1F) << 6) | (c1 & 0x3F);
+                if (cp >= 0x80) { pos += 2; return cp; }
+            }
+        }
+        pos += 1;
+        return 0xFFFD;
     }
-    if ((c & 0xF0) == 0xE0 && pos + 2 < s.size()) {
-        uint32_t cp = ((uint32_t)(c & 0x0F) << 12) |
-                      (((unsigned char)s[pos + 1] & 0x3F) << 6) |
-                      ((unsigned char)s[pos + 2] & 0x3F);
-        pos += 3; return cp;
+    if ((c & 0xF0) == 0xE0) {
+        if (pos + 2 < s.size()) {
+            unsigned char c1 = (unsigned char)s[pos + 1];
+            unsigned char c2 = (unsigned char)s[pos + 2];
+            if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80) {
+                uint32_t cp = ((uint32_t)(c & 0x0F) << 12) |
+                              ((uint32_t)(c1 & 0x3F) << 6) |
+                              (uint32_t)(c2 & 0x3F);
+                if (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) {
+                    pos += 3; return cp;
+                }
+            }
+        }
+        pos += 1;
+        return 0xFFFD;
     }
-    if ((c & 0xF8) == 0xF0 && pos + 3 < s.size()) {
-        uint32_t cp = ((uint32_t)(c & 0x07) << 18) |
-                      (((unsigned char)s[pos + 1] & 0x3F) << 12) |
-                      (((unsigned char)s[pos + 2] & 0x3F) << 6) |
-                      ((unsigned char)s[pos + 3] & 0x3F);
-        pos += 4; return cp;
+    if ((c & 0xF8) == 0xF0) {
+        if (pos + 3 < s.size()) {
+            unsigned char c1 = (unsigned char)s[pos + 1];
+            unsigned char c2 = (unsigned char)s[pos + 2];
+            unsigned char c3 = (unsigned char)s[pos + 3];
+            if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80) {
+                uint32_t cp = ((uint32_t)(c & 0x07) << 18) |
+                              ((uint32_t)(c1 & 0x3F) << 12) |
+                              ((uint32_t)(c2 & 0x3F) << 6) |
+                              (uint32_t)(c3 & 0x3F);
+                if (cp >= 0x10000 && cp <= 0x10FFFF) {
+                    pos += 4; return cp;
+                }
+            }
+        }
+        pos += 1;
+        return 0xFFFD;
     }
     pos += 1;
-    return c;
+    return 0xFFFD;
+}
+
+// Portable NFC canonical composition (Issue #14): handles Japanese Kana dakuten/handakuten,
+// Hangul Jamo algorithmic composition (Unicode §3.12), and common Latin diacritics.
+static uint32_t nfc_compose_pair(uint32_t base, uint32_t comb) {
+    // Japanese Hiragana / Katakana combining dakuten (U+3099) & handakuten (U+309A)
+    if (comb == 0x3099) {
+        // Hiragana ka..to (304B..3068) & ha..ho (306F..307B)
+        if ((base >= 0x304B && base <= 0x3061 && (base & 1) == 1) ||
+            (base >= 0x3064 && base <= 0x3068 && (base & 1) == 0) ||
+            (base == 0x306F || base == 0x3072 || base == 0x3075 || base == 0x3078 || base == 0x307B)) {
+            return base + 1;
+        }
+        if (base == 0x3046) return 0x3094; // う + ゛ -> ゔ
+        if (base == 0x309D) return 0x309E; // ゝ + ゛ -> ゞ
+        // Katakana ka..to (30AB..30C8) & ha..ho (30CF..30DB)
+        if ((base >= 0x30AB && base <= 0x30C1 && (base & 1) == 1) ||
+            (base >= 0x30C4 && base <= 0x30C8 && (base & 1) == 0) ||
+            (base == 0x30CF || base == 0x30D2 || base == 0x30D5 || base == 0x30D8 || base == 0x30DB)) {
+            return base + 1;
+        }
+        if (base == 0x30A6) return 0x30F4; // ウ + ゛ -> ヴ
+        if (base == 0x30EF) return 0x30F7; // ワ + ゛ -> ヷ
+        if (base == 0x30F0) return 0x30F8; // ヰ + ゛ -> ヸ
+        if (base == 0x30F1) return 0x30F9; // ヱ + ゛ -> ヹ
+        if (base == 0x30F2) return 0x30FA; // ヲ + ゛ -> ヺ
+        if (base == 0x30FD) return 0x30FE; // ヽ + ゛ -> ヾ
+        return 0;
+    }
+    if (comb == 0x309A) {
+        if (base == 0x306F || base == 0x3072 || base == 0x3075 || base == 0x3078 || base == 0x307B ||
+            base == 0x30CF || base == 0x30D2 || base == 0x30D5 || base == 0x30D8 || base == 0x30DB) {
+            return base + 2;
+        }
+        return 0;
+    }
+    // Hangul L + V -> LV, LV + T -> LVT
+    if (base >= 0x1100 && base <= 0x1112 && comb >= 0x1161 && comb <= 0x1175) {
+        return 0xAC00 + ((base - 0x1100) * 21 + (comb - 0x1161)) * 28;
+    }
+    if (base >= 0xAC00 && base <= 0xD7A3 && ((base - 0xAC00) % 28) == 0 &&
+        comb >= 0x11A8 && comb <= 0x11C2) {
+        return base + (comb - 0x11A7);
+    }
+    // Common Latin-1 combining marks (grave, acute, circumflex, tilde, diaeresis, ring, cedilla)
+    struct Pair { uint32_t b, c, r; };
+    static const Pair kLatin[] = {
+        {'A', 0x0300, 0x00C0}, {'A', 0x0301, 0x00C1}, {'A', 0x0302, 0x00C2},
+        {'A', 0x0303, 0x00C3}, {'A', 0x0308, 0x00C4}, {'A', 0x030A, 0x00C5},
+        {'C', 0x0327, 0x00C7}, {'E', 0x0300, 0x00C8}, {'E', 0x0301, 0x00C9},
+        {'E', 0x0302, 0x00CA}, {'E', 0x0308, 0x00CB}, {'I', 0x0300, 0x00CC},
+        {'I', 0x0301, 0x00CD}, {'I', 0x0302, 0x00CE}, {'I', 0x0308, 0x00CF},
+        {'N', 0x0303, 0x00D1}, {'O', 0x0300, 0x00D2}, {'O', 0x0301, 0x00D3},
+        {'O', 0x0302, 0x00D4}, {'O', 0x0303, 0x00D5}, {'O', 0x0308, 0x00D6},
+        {'U', 0x0300, 0x00D9}, {'U', 0x0301, 0x00DA}, {'U', 0x0302, 0x00DB},
+        {'U', 0x0308, 0x00DC}, {'Y', 0x0301, 0x00DD},
+        {'a', 0x0300, 0x00E0}, {'a', 0x0301, 0x00E1}, {'a', 0x0302, 0x00E2},
+        {'a', 0x0303, 0x00E3}, {'a', 0x0308, 0x00E4}, {'a', 0x030A, 0x00E5},
+        {'c', 0x0327, 0x00E7}, {'e', 0x0300, 0x00E8}, {'e', 0x0301, 0x00E9},
+        {'e', 0x0302, 0x00EA}, {'e', 0x0308, 0x00EB}, {'i', 0x0300, 0x00EC},
+        {'i', 0x0301, 0x00ED}, {'i', 0x0302, 0x00EE}, {'i', 0x0308, 0x00EF},
+        {'n', 0x0303, 0x00F1}, {'o', 0x0300, 0x00F2}, {'o', 0x0301, 0x00F3},
+        {'o', 0x0302, 0x00F4}, {'o', 0x0303, 0x00F5}, {'o', 0x0308, 0x00F6},
+        {'u', 0x0300, 0x00F9}, {'u', 0x0301, 0x00FA}, {'u', 0x0302, 0x00FB},
+        {'u', 0x0308, 0x00FC}, {'y', 0x0301, 0x00FD}, {'y', 0x0308, 0x00FF},
+    };
+    if (comb >= 0x0300 && comb <= 0x0327 && base < 0x80) {
+        for (const auto& p : kLatin) {
+            if (p.b == base && p.c == comb) return p.r;
+        }
+    }
+    return 0;
+}
+
+static std::string nfc_normalize_utf8_portable(const std::string& input) {
+    if (input.empty()) return input;
+    std::vector<uint32_t> cps;
+    cps.reserve(input.size());
+    size_t pos = 0;
+    while (pos < input.size()) {
+        uint32_t cp = utf8_decode_one(input, pos);
+        if (!cps.empty()) {
+            uint32_t comp = nfc_compose_pair(cps.back(), cp);
+            if (comp != 0) {
+                cps.back() = comp;
+                continue;
+            }
+        }
+        cps.push_back(cp);
+    }
+    std::string out;
+    out.reserve(input.size());
+    for (uint32_t cp : cps) utf8_append_cp(out, cp);
+    return out;
+}
+
+static std::string nfc_normalize_utf8(const std::string& input) {
+    if (input.empty()) return input;
+#ifdef _WIN32
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, input.data(), (int)input.size(), nullptr, 0);
+    if (wlen <= 0) return nfc_normalize_utf8_portable(input);
+    std::wstring ws(wlen, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, input.data(), (int)input.size(), &ws[0], wlen);
+    int nlen = NormalizeString(NormalizationC, ws.data(), wlen, nullptr, 0);
+    if (nlen <= 0) return nfc_normalize_utf8_portable(input);
+    std::wstring nws(nlen, L'\0');
+    nlen = NormalizeString(NormalizationC, ws.data(), wlen, &nws[0], nlen);
+    if (nlen <= 0) return nfc_normalize_utf8_portable(input);
+    int ulen = WideCharToMultiByte(CP_UTF8, 0, nws.data(), nlen, nullptr, 0, nullptr, nullptr);
+    if (ulen <= 0) return nfc_normalize_utf8_portable(input);
+    std::string out(ulen, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, nws.data(), nlen, &out[0], ulen, nullptr, nullptr);
+    return out;
+#else
+    return nfc_normalize_utf8_portable(input);
+#endif
 }
 
 static inline bool is_unicode_space(uint32_t cp) {
@@ -331,11 +459,14 @@ struct JsonCursor {
                 case 'u': {
                     uint32_t cp = 0;
                     if (!parse_u16(cp)) return false;
-                    if (cp >= 0xD800 && cp <= 0xDBFF && p + 6 <= end && p[0] == '\\' && p[1] == 'u') {
+                    if (cp >= 0xD800 && cp <= 0xDBFF) {
+                        if (p + 6 > end || p[0] != '\\' || p[1] != 'u') return false;
                         p += 2;
                         uint32_t lo = 0;
-                        if (!parse_u16(lo)) return false;
+                        if (!parse_u16(lo) || lo < 0xDC00 || lo > 0xDFFF) return false;
                         cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                    } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                        return false; // Reject lone low surrogate (Issue #57)
                     }
                     utf8_append_cp(out, cp);
                     break;
@@ -406,6 +537,10 @@ struct AddedToken {
     int32_t id = -1;
     std::string content;
     bool special = false;
+    bool single_word = false;
+    bool lstrip = false;
+    bool rstrip = false;
+    bool normalized = true;
 };
 
 struct MergeTarget {
@@ -418,11 +553,13 @@ public:
     std::string byte_to_utf8[256];
     int16_t cp_to_byte[512];
     int32_t byte_token_id[256];
+    int32_t unk_token_id = -1;
 
     std::unordered_map<std::string, int32_t> vocab;
     std::vector<std::string> id_to_token;
     std::unordered_map<uint64_t, MergeTarget> merges;
     std::vector<AddedToken> added_tokens;
+    std::vector<size_t> added_by_first_byte[256];
     std::unordered_map<int32_t, AddedToken> id_to_added;
 
     ByteLevelBPETokenizer() {
@@ -501,16 +638,34 @@ public:
             id_to_added[at.id] = at;
         }
 
-        // Sort added_tokens by length descending for greedy longest-match
+        // Sort added_tokens by length descending for greedy longest-match, and index by first byte (Issue #13)
         std::sort(added_tokens.begin(), added_tokens.end(),
                   [](const AddedToken& a, const AddedToken& b) {
                       return a.content.size() > b.content.size();
                   });
+        for (int b = 0; b < 256; ++b) added_by_first_byte[b].clear();
+        for (size_t i = 0; i < added_tokens.size(); ++i) {
+            if (!added_tokens[i].content.empty()) {
+                added_by_first_byte[(unsigned char)added_tokens[i].content[0]].push_back(i);
+            }
+        }
 
-        // Cache single-byte token IDs
+        // Cache single-byte token IDs and validate 256-byte coverage (Issue #57)
+        int missing_bytes = 0;
         for (int b = 0; b < 256; ++b) {
             auto it = vocab.find(byte_to_utf8[b]);
             if (it != vocab.end()) byte_token_id[b] = it->second;
+            else missing_bytes++;
+        }
+        unk_token_id = -1;
+        for (const char* cand : {"<unk>", "<|unk|>", "<|endoftext|>"}) {
+            auto it = vocab.find(cand);
+            if (it != vocab.end()) { unk_token_id = it->second; break; }
+        }
+        if (missing_bytes > 0) {
+            std::fprintf(stderr,
+                "[WARN][Tokenizer] %d/256 ByteLevel byte symbols missing from vocab (fallback unk_id=%d)\n",
+                missing_bytes, unk_token_id);
         }
 
         // Build integer-ID merge table
@@ -528,6 +683,28 @@ public:
             }
         }
         return !vocab.empty();
+    }
+
+    static inline bool is_word_cp(uint32_t cp) {
+        return is_unicode_letter(cp) || is_unicode_number(cp) || cp == '_';
+    }
+
+    static bool check_single_word_bounds(const std::string& text, size_t start, size_t len) {
+        if (start > 0) {
+            // Walk back to the start of the previous UTF-8 codepoint
+            size_t p = start - 1;
+            while (p > 0 && (((unsigned char)text[p] & 0xC0) == 0x80)) --p;
+            size_t tmp = p;
+            uint32_t prev_cp = utf8_decode_one(text, tmp);
+            if (is_word_cp(prev_cp)) return false;
+        }
+        size_t end = start + len;
+        if (end < text.size()) {
+            size_t tmp = end;
+            uint32_t next_cp = utf8_decode_one(text, tmp);
+            if (is_word_cp(next_cp)) return false;
+        }
+        return true;
     }
 
     std::vector<int32_t> encode(const std::string& raw_text) const {
@@ -548,18 +725,40 @@ public:
 
         while (pos < raw_text.size()) {
             const AddedToken* matched = nullptr;
-            for (const auto& at : added_tokens) {
-                if (!at.content.empty() &&
-                    pos + at.content.size() <= raw_text.size() &&
+            const auto& bucket = added_by_first_byte[(unsigned char)raw_text[pos]];
+            for (size_t idx : bucket) {
+                const auto& at = added_tokens[idx];
+                if (pos + at.content.size() <= raw_text.size() &&
                     std::memcmp(raw_text.data() + pos, at.content.data(), at.content.size()) == 0) {
+                    if (at.single_word && !check_single_word_bounds(raw_text, pos, at.content.size())) {
+                        continue;
+                    }
                     matched = &at;
                     break;
                 }
             }
             if (matched) {
+                if (matched->lstrip) {
+                    while (!segment.empty()) {
+                        size_t p = segment.size() - 1;
+                        while (p > 0 && (((unsigned char)segment[p] & 0xC0) == 0x80)) --p;
+                        size_t tmp = p;
+                        uint32_t cp = utf8_decode_one(segment, tmp);
+                        if (is_unicode_space(cp)) segment.resize(p);
+                        else break;
+                    }
+                }
                 flush_segment();
                 out.push_back(matched->id);
                 pos += matched->content.size();
+                if (matched->rstrip) {
+                    while (pos < raw_text.size()) {
+                        size_t tmp = pos;
+                        uint32_t cp = utf8_decode_one(raw_text, tmp);
+                        if (is_unicode_space(cp)) pos = tmp;
+                        else break;
+                    }
+                }
             } else {
                 segment.push_back(raw_text[pos++]);
             }
@@ -596,68 +795,120 @@ public:
         return out;
     }
 
-    // Streaming UTF-8 decoder: buffers incomplete multi-byte UTF-8 sequences until complete
+    // Streaming UTF-8 decoder (Issue #57): validates continuation bytes, overlong,
+    // surrogates, and >U+10FFFF; replaces invalid bytes with U+FFFD while buffering
+    // incomplete multi-byte sequences until complete.
     std::string decode_streaming(int32_t id, std::string& pending, bool skip_special = false) const {
         pending += decode_token_raw_bytes(id, skip_special);
-        size_t valid_end = 0;
+        std::string ready;
+        ready.reserve(pending.size());
         size_t i = 0;
         while (i < pending.size()) {
             unsigned char c = (unsigned char)pending[i];
-            size_t need = 1;
-            if (c < 0x80) need = 1;
-            else if ((c & 0xE0) == 0xC0) need = 2;
+            if (c < 0x80) {
+                ready.push_back((char)c);
+                i += 1;
+                continue;
+            }
+            size_t need = 0;
+            if ((c & 0xE0) == 0xC0) need = 2;
             else if ((c & 0xF0) == 0xE0) need = 3;
             else if ((c & 0xF8) == 0xF0) need = 4;
-            else { i += 1; valid_end = i; continue; } // invalid lead byte, emit as-is
-            if (i + need > pending.size()) break;
-            i += need;
-            valid_end = i;
+            else {
+                utf8_append_cp(ready, 0xFFFD);
+                i += 1;
+                continue;
+            }
+            if (i + need > pending.size()) {
+                // Check already-available continuation bytes; if any are invalid, emit U+FFFD now
+                bool cont_ok = true;
+                for (size_t k = 1; i + k < pending.size(); ++k) {
+                    if (((unsigned char)pending[i + k] & 0xC0) != 0x80) { cont_ok = false; break; }
+                }
+                if (cont_ok) break; // valid incomplete tail: wait for next token
+                utf8_append_cp(ready, 0xFFFD);
+                i += 1;
+                continue;
+            }
+            size_t next_i = i;
+            uint32_t cp = utf8_decode_one(pending, next_i);
+            utf8_append_cp(ready, cp);
+            i = next_i;
         }
-        std::string ready = pending.substr(0, valid_end);
-        pending.erase(0, valid_end);
+        pending.erase(0, i);
         return ready;
     }
 
 private:
+    // O(L log L) BPE merge using doubly-linked list + min-heap (Issue #13)
     void encode_piece(const std::string& piece, std::vector<int32_t>& out) const {
         if (piece.empty()) return;
-        std::vector<int32_t> ids;
-        ids.reserve(piece.size());
+        std::vector<int32_t> val;
+        val.reserve(piece.size());
         for (unsigned char b : piece) {
             int32_t tid = byte_token_id[b];
-            if (tid >= 0) ids.push_back(tid);
+            if (tid >= 0) val.push_back(tid);
+            else if (unk_token_id >= 0) val.push_back(unk_token_id);
         }
-        if (ids.size() <= 1) {
-            if (!ids.empty()) out.push_back(ids[0]);
+        const size_t n = val.size();
+        if (n <= 1) {
+            if (n == 1) out.push_back(val[0]);
             return;
         }
 
-        // Standard BPE merge loop: repeatedly merge lowest-rank adjacent pair
-        while (ids.size() >= 2) {
-            int32_t best_rank = INT32_MAX;
-            int32_t best_a = -1, best_b = -1, best_merged = -1;
-            for (size_t i = 0; i + 1 < ids.size(); ++i) {
-                auto it = merges.find(pair_key(ids[i], ids[i + 1]));
-                if (it != merges.end() && it->second.rank < best_rank) {
-                    best_rank = it->second.rank;
-                    best_a = ids[i];
-                    best_b = ids[i + 1];
-                    best_merged = it->second.merged_id;
-                }
-            }
-            if (best_rank == INT32_MAX) break;
-            size_t w = 0;
-            for (size_t i = 0; i < ids.size(); ) {
-                if (i + 1 < ids.size() && ids[i] == best_a && ids[i + 1] == best_b) {
-                    ids[w++] = best_merged;
-                    i += 2;
-                } else {
-                    ids[w++] = ids[i++];
-                }
-            }
-            ids.resize(w);
+        std::vector<int32_t> prev(n), next(n);
+        std::vector<uint8_t> alive(n, 1);
+        for (size_t i = 0; i < n; ++i) {
+            prev[i] = (i == 0) ? -1 : (int32_t)(i - 1);
+            next[i] = (i + 1 < n) ? (int32_t)(i + 1) : -1;
         }
-        for (int32_t id : ids) out.push_back(id);
+
+        struct Cand {
+            int32_t rank;
+            int32_t left;
+            int32_t right;
+            int32_t a;
+            int32_t b;
+            int32_t merged;
+            bool operator>(const Cand& o) const {
+                if (rank != o.rank) return rank > o.rank;
+                return left > o.left;
+            }
+        };
+        std::priority_queue<Cand, std::vector<Cand>, std::greater<Cand>> pq;
+
+        auto push_pair = [&](int32_t l, int32_t r) {
+            if (l < 0 || r < 0) return;
+            auto it = merges.find(pair_key(val[l], val[r]));
+            if (it != merges.end()) {
+                pq.push(Cand{it->second.rank, l, r, val[l], val[r], it->second.merged_id});
+            }
+        };
+
+        for (size_t i = 0; i + 1 < n; ++i) {
+            push_pair((int32_t)i, (int32_t)(i + 1));
+        }
+
+        while (!pq.empty()) {
+            Cand c = pq.top();
+            pq.pop();
+            if (!alive[c.left] || !alive[c.right]) continue;
+            if (next[c.left] != c.right) continue;
+            if (val[c.left] != c.a || val[c.right] != c.b) continue;
+
+            val[c.left] = c.merged;
+            alive[c.right] = 0;
+            int32_t rr = next[c.right];
+            next[c.left] = rr;
+            if (rr >= 0) prev[rr] = c.left;
+
+            push_pair(prev[c.left], c.left);
+            push_pair(c.left, rr);
+        }
+
+        for (int32_t i = 0; i >= 0; i = next[i]) {
+            if (alive[i]) out.push_back(val[i]);
+        }
     }
 
     bool parse_added_tokens(JsonCursor& cur) {
@@ -673,6 +924,10 @@ private:
                     if (k == "id") { if (!cur.parse_int(at.id)) return false; }
                     else if (k == "content") { if (!cur.parse_string(at.content)) return false; }
                     else if (k == "special") { if (!cur.parse_bool(at.special)) return false; }
+                    else if (k == "single_word") { if (!cur.parse_bool(at.single_word)) return false; }
+                    else if (k == "lstrip") { if (!cur.parse_bool(at.lstrip)) return false; }
+                    else if (k == "rstrip") { if (!cur.parse_bool(at.rstrip)) return false; }
+                    else if (k == "normalized") { if (!cur.parse_bool(at.normalized)) return false; }
                     else { if (!cur.skip_value()) return false; }
                     if (cur.consume('}')) break;
                     if (!cur.consume(',')) return false;
@@ -756,8 +1011,9 @@ static void print_usage(const char* prog) {
         "  --mtp <path>           Path to native MTP drafter .mgtm file\n"
         "  --dflash <path>        Path to native DFlash drafter .mgtm file\n"
         "  --verify-m <2|4|8|16>  Override fixed verify width M for mtp/dflash\n"
-        "  --chat                 Wrap prompt in Qwen3.5 chat template (empty <think>\\n\\n</think>\\n\\n)\n"
-        "  --no-think             Explicitly force empty <think>\\n\\n</think>\\n\\n with --chat\n"
+        "  --chat                 Wrap prompt in Qwen3.5 chat template\n"
+        "  --think                Allow model thinking in --chat / --interactive / --serve (default)\n"
+        "  --no-think             Insert empty <think>\\n\\n</think>\\n\\n prefix in --chat / --interactive / --serve\n"
         "  --interactive, -i      Start multi-turn interactive REPL (preserves KV + DeltaNet state)\n"
         "  --serve                Start OpenAI-compatible HTTP server (/v1/chat/completions)\n"
         "  --host <addr>          HTTP bind address for --serve (default: 127.0.0.1)\n"
@@ -807,7 +1063,7 @@ int main(int argc, char** argv) {
     uint64_t seed       = 0;
     int32_t vram_margin_mb = -1;
     bool use_chat      = false;
-    bool no_think      = true;
+    bool no_think      = false;
     bool interactive   = false;
     bool serve_mode    = false;
     std::string serve_host = "127.0.0.1";
@@ -853,6 +1109,8 @@ int main(int argc, char** argv) {
             vram_margin_mb = std::atoi(args[++i].c_str());
         } else if (a == "--chat") {
             use_chat = true;
+        } else if (a == "--think") {
+            no_think = false;
         } else if (a == "--no-think") {
             no_think = true;
         } else if (a == "--interactive" || a == "-i") {
