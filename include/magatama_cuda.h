@@ -52,6 +52,17 @@ typedef struct MgtmModelInfo {
     uint64_t free_vram_after_load;
 } MgtmModelInfo;
 
+typedef struct MgtmSamplingParams {
+    float    temperature; /* <= 0.0f => greedy argmax fast path (zero overhead) */
+    float    top_p;       /* (0.0f, 1.0f]; <= 0 or >= 1 disables nucleus truncation */
+    int32_t  top_k;       /* > 0 limits candidates to top-K (capped at 64); <= 0 disables */
+    uint64_t seed;        /* PRNG seed (0 => default deterministic seed) */
+} MgtmSamplingParams;
+
+/* Proactive VRAM budget guard (default: 256 MiB on Windows WDDM, 128 MiB on Linux) */
+MGTM_API int32_t magatama_set_vram_margin_mb(int32_t margin_mb);
+MGTM_API int32_t magatama_get_vram_margin_mb(void);
+
 MGTM_API int32_t magatama_get_device_info(int32_t device_id, MgtmDeviceInfo* out_info);
 
 MGTM_API int32_t magatama_gemm_dp4a_v4(
@@ -90,6 +101,11 @@ MGTM_API int32_t magatama_model_load(
 MGTM_API void magatama_model_free(void* handle);
 
 MGTM_API int32_t magatama_model_reset(void* handle);
+
+MGTM_API int32_t magatama_model_set_sampling(
+    void* handle,
+    const MgtmSamplingParams* params
+);
 
 MGTM_API int32_t magatama_model_step(
     void* handle,

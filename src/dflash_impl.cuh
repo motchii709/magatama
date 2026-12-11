@@ -398,18 +398,22 @@ MGTM_API int32_t magatama_dflash_load(
         cudaMemGetInfo(&free_b, &total_b);
         uint64_t total_layers_bytes = 0;
         for (int l = 0; l < DFlashDrafter::NUM_LAYERS; ++l) total_layers_bytes += group_bytes[l];
-        if (free_b >= total_layers_bytes + (64ULL << 20)) {
+        const int32_t margin_mb = magatama_get_vram_margin_mb();
+        const uint64_t margin_b = (uint64_t)(margin_mb > 0 ? margin_mb : 64) << 20;
+        if (free_b >= total_layers_bytes + margin_b) {
             forced_swap_k = 0;
-        } else if (total_b <= (6ULL << 30)) {
+        } else {
+            // Proactive WDDM VRAM budget guard (Issue #28): keep at least margin_b free by swapping overflow layers
             int fit_layers = 0;
-            uint64_t acc = 32ULL << 20;
+            uint64_t acc = margin_b;
             for (int l = DFlashDrafter::NUM_LAYERS - 1; l >= 0; --l) {
                 if (acc + group_bytes[l] <= free_b) { acc += group_bytes[l]; fit_layers++; }
                 else break;
             }
             forced_swap_k = DFlashDrafter::NUM_LAYERS - fit_layers;
-        } else {
-            forced_swap_k = 0;
+            std::fprintf(stderr,
+                "[VRAM-GUARD][DFLASH] free=%.1f MiB, margin=%d MiB -> auto swap_k=%d/%d layers\n",
+                (double)free_b / (1024.0 * 1024.0), margin_mb, forced_swap_k, DFlashDrafter::NUM_LAYERS);
         }
     }
     uint8_t* layer_gpu_base[DFlashDrafter::NUM_LAYERS] = {};

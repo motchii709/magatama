@@ -4,10 +4,13 @@
 #include "magatama_cuda.h"
 #include "magatama_spec_sched.hpp"
 #include "mgtm_format.h"
+#include "mgtm_mmap.hpp"
+#include "mgtm_http.hpp"
 
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <type_traits>
 
 int main() {
     // 1. Verify .mgtm binary format constants & helpers
@@ -41,14 +44,26 @@ int main() {
     assert(!cb.valid());
     assert(!cb.supports_speculation());
 
-    // 4. Verify CUDA Graph warmup & DeltaNet Ping-Pong C99 ABI signatures
-    using WarmupFn = int32_t (*)(void*, int32_t, int32_t, int32_t);
-    using PingPongFn = int32_t (*)(void*);
-    static_assert(sizeof(WarmupFn) == sizeof(void*), "WarmupFn pointer size");
-    static_assert(sizeof(PingPongFn) == sizeof(void*), "PingPongFn pointer size");
-    (void)static_cast<WarmupFn>(&magatama_model_warmup_graphs);
-    (void)static_cast<PingPongFn>(&magatama_model_is_deltanet_pingpong);
+    // 4. Verify CUDA Graph warmup, DeltaNet Ping-Pong, Sampling, and VRAM Guard C99 ABI signatures
+    using WarmupFn    = int32_t (*)(void*, int32_t, int32_t, int32_t);
+    using PingPongFn  = int32_t (*)(void*);
+    using SamplingFn  = int32_t (*)(void*, const MgtmSamplingParams*);
+    using SetMarginFn = int32_t (*)(int32_t);
+    using GetMarginFn = int32_t (*)(void);
+    static_assert(std::is_same_v<decltype(&magatama_model_warmup_graphs), WarmupFn>, "WarmupFn ABI");
+    static_assert(std::is_same_v<decltype(&magatama_model_is_deltanet_pingpong), PingPongFn>, "PingPongFn ABI");
+    static_assert(std::is_same_v<decltype(&magatama_model_set_sampling), SamplingFn>, "SamplingFn ABI");
+    static_assert(std::is_same_v<decltype(&magatama_set_vram_margin_mb), SetMarginFn>, "SetMarginFn ABI");
+    static_assert(std::is_same_v<decltype(&magatama_get_vram_margin_mb), GetMarginFn>, "GetMarginFn ABI");
 
-    std::printf("[PASS] test_mgtm_cpp: ABI, format, and scheduler checks succeeded.\n");
+    MgtmSamplingParams sp{};
+    assert(sp.temperature == 0.0f && sp.top_p == 0.0f && sp.top_k == 0 && sp.seed == 0);
+
+    // 5. Verify MappedFile & HTTP headers compile cleanly in C++17
+    magatama::MappedFile mf;
+    assert(!mf.is_open() && mf.data() == nullptr && mf.size() == 0);
+    assert(magatama::http::json_escape("a\"b\nc") == "a\\\"b\\nc");
+
+    std::printf("[PASS] test_mgtm_cpp: ABI, format, scheduler, mmap, and HTTP checks succeeded.\n");
     return 0;
 }

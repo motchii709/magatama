@@ -31,6 +31,21 @@ jobs:
       - name: Build and run C++17 header/ABI test
         run: g++ -std=c++17 -O2 -Wall -Wextra -Werror -Iinclude tests/test_mgtm_cpp.cpp -o /tmp/t && /tmp/t
 
+  toy-model-e2e-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Generate synthetic toy .mgtm model
+        run: python3 tools/make_toy_mgtm.py /tmp/toy_model.mgtm
+      - name: Verify toy .mgtm with Rust 3-level SHA-256 verifier
+        working-directory: rust
+        run: cargo run -- verify /tmp/toy_model.mgtm
+      - name: Run C++17 end-to-end mmap / speculative-verify / HTTP smoke test
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -Iinclude tests/test_toy_e2e.cpp -o /tmp/test_toy_e2e
+          /tmp/test_toy_e2e /tmp/toy_model.mgtm
+
   cuda-ptxas-spill-gate:
     runs-on: ubuntu-latest
     container:

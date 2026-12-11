@@ -1,15 +1,8 @@
 #include "magatama_cuda.h"
+#include "mgtm_mmap.hpp"
 #include "gemm_dp4a_v4.cuh"
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
+#ifndef _WIN32
 #define _fseeki64 fseeko
 #endif
 
@@ -137,13 +130,9 @@ struct Qwen35Model {
 
     uint8_t* d_vram_slab = nullptr;
     uint64_t vram_slab_bytes = 0;
-    uint8_t* h_host_slab = nullptr;
+    const uint8_t* h_host_slab = nullptr;
     uint64_t host_slab_bytes = 0;
-#ifdef _WIN32
-    void*    host_file_handle = nullptr;
-    void*    host_map_handle  = nullptr;
-    uint8_t* host_map_base    = nullptr;
-#endif
+    MappedFile host_mmap;
 
     const int8_t* h_embed_q = nullptr;
     const uint16_t* h_embed_s = nullptr;
@@ -201,9 +190,19 @@ struct Qwen35Model {
     float* d_logits = nullptr;       // [248320]
     int4*  d_x_q8 = nullptr;         // [12288 / 16]
     float* d_x_s = nullptr;          // [12288 / 64]
-    float* d_arg_v = nullptr;        // [32]
-    int32_t* d_arg_i = nullptr;      // [32]
-    int32_t* d_next_tok = nullptr;   // [1]
+    float* d_arg_v = nullptr;        // [16 * 112]
+    int32_t* d_arg_i = nullptr;      // [16 * 112]
+    int32_t* d_next_tok = nullptr;   // [16]
+
+    // GPU Temperature / Top-k / Top-p sampling state (Issue #27)
+    static constexpr int SAMPLE_TOPK_BLOCKS = 32;
+    static constexpr int SAMPLE_TOPK_CAP    = 64;
+    MgtmSamplingParams sampling{0.0f, 1.0f, 0, 0x9E3779B97F4A7C15ULL};
+    uint64_t  sample_step = 0;
+    float*    d_sample_v = nullptr;          // [SAMPLE_TOPK_BLOCKS * SAMPLE_TOPK_CAP]
+    int32_t*  d_sample_i = nullptr;          // [SAMPLE_TOPK_BLOCKS * SAMPLE_TOPK_CAP]
+    uint64_t* d_sample_step = nullptr;       // [1]
+    uint64_t* h_sample_step_pin = nullptr;   // [1]
 
     // Persistent timing events & CUDA Graphs
     cudaEvent_t ev0 = nullptr;
@@ -774,12 +773,12 @@ __global__ void full_attn_qknorm_rope_cache_kernel(
     }
 }
 
-// Full Attention online-softmax decode (GQA 16:4) + sigmoid(gate)
-// Grid: 16 blocks (qh = 0..15), Block: 256 threads (d = 0..255)
+// Vectorized 128-bit (float4/uint4 = 8 halfs/lane) Full Attention online-softmax decode (GQA 16:4) + sigmoid(gate)
+// Grid: 16 blocks (qh = 0..15), Block: 32 threads (1 warp -> 0 __syncthreads() in KV loop)
 __global__ void full_attn_decode_kernel(
     const float* __restrict__ q_and_gate, // [16, 2, 256]
-    const half* __restrict__ k_cache,     // [max_ctx, 4, 256]
-    const half* __restrict__ v_cache,     // [max_ctx, 4, 256]
+    const half* __restrict__ k_cache,     // [max_ctx, 4, 256] (512B aligned per head)
+    const half* __restrict__ v_cache,     // [max_ctx, 4, 256] (512B aligned per head)
     int8_t* __restrict__ x_q8,            // [4096]
     float* __restrict__ x_s,              // [4096 / group_size]
     int group_size,                       // 64 or 128
@@ -787,65 +786,96 @@ __global__ void full_attn_decode_kernel(
 ) {
     const int seq_len = (*d_pos) + 1;
     const int qh = blockIdx.x;
-    const int d = threadIdx.x; // 0..255
-    const int kh = qh >> 2;    // GQA 16:4
+    const int lane = threadIdx.x; // 0..31 -> 8 contiguous dims per lane
+    const int kh = qh >> 2;       // GQA 16:4
 
-    __shared__ float ssum[8];
-    const float q_d = q_and_gate[qh * 512 + d];
-    const float gate_d = q_and_gate[qh * 512 + 256 + d];
+    const float4* qg4 = reinterpret_cast<const float4*>(q_and_gate + qh * 512);
+    const float4 qv0 = __ldg(qg4 + lane * 2);
+    const float4 qv1 = __ldg(qg4 + lane * 2 + 1);
     const float scale = 0.0625f; // 1 / sqrt(256)
 
     float m_max = -1e30f;
     float l_sum = 0.0f;
-    float acc = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
 
     for (int t = 0; t < seq_len; ++t) {
-        size_t off = ((size_t)t * 4 + kh) * 256 + d;
-        float k_d = __half2float(__ldg(k_cache + off));
-        float dot = warp_reduce_sum(q_d * k_d);
-        if ((d & 31) == 0) ssum[d >> 5] = dot;
-        __syncthreads();
-        if (d < 32) {
-            float s = (d < 8) ? ssum[d] : 0.0f;
-            s = warp_reduce_sum(s);
-            if (d == 0) ssum[0] = s * scale;
-        }
-        __syncthreads();
+        const size_t base = ((size_t)t * 4 + kh) * 256;
+        const uint4 ku = __ldg(reinterpret_cast<const uint4*>(k_cache + base) + lane);
+        const float2 k0 = mgtm_unpack_half2_u32(ku.x);
+        const float2 k1 = mgtm_unpack_half2_u32(ku.y);
+        const float2 k2 = mgtm_unpack_half2_u32(ku.z);
+        const float2 k3 = mgtm_unpack_half2_u32(ku.w);
 
-        float score = ssum[0];
+        float dot = qv0.x * k0.x + qv0.y * k0.y + qv0.z * k1.x + qv0.w * k1.y
+                  + qv1.x * k2.x + qv1.y * k2.y + qv1.z * k3.x + qv1.w * k3.y;
+        dot = warp_reduce_sum(dot);
+        float score = __shfl_sync(0xffffffffu, dot, 0) * scale;
+
         float m_new = fmaxf(m_max, score);
         float exp_old = expf(m_max - m_new);
         float exp_new = expf(score - m_new);
-        float v_d = __half2float(__ldg(v_cache + off));
 
-        acc = acc * exp_old + exp_new * v_d;
+        const uint4 vu = __ldg(reinterpret_cast<const uint4*>(v_cache + base) + lane);
+        const float2 v0 = mgtm_unpack_half2_u32(vu.x);
+        const float2 v1 = mgtm_unpack_half2_u32(vu.y);
+        const float2 v2 = mgtm_unpack_half2_u32(vu.z);
+        const float2 v3 = mgtm_unpack_half2_u32(vu.w);
+
+        a0 = a0 * exp_old + exp_new * v0.x;
+        a1 = a1 * exp_old + exp_new * v0.y;
+        a2 = a2 * exp_old + exp_new * v1.x;
+        a3 = a3 * exp_old + exp_new * v1.y;
+        a4 = a4 * exp_old + exp_new * v2.x;
+        a5 = a5 * exp_old + exp_new * v2.y;
+        a6 = a6 * exp_old + exp_new * v3.x;
+        a7 = a7 * exp_old + exp_new * v3.y;
         l_sum = l_sum * exp_old + exp_new;
         m_max = m_new;
-        __syncthreads();
     }
 
-    float out_val = (acc / l_sum) * (1.0f / (1.0f + expf(-gate_d)));
+    const float inv_l = 1.0f / l_sum;
+    const float4 gv0 = __ldg(qg4 + 64 + lane * 2);
+    const float4 gv1 = __ldg(qg4 + 64 + lane * 2 + 1);
+    float o0 = (a0 * inv_l) / (1.0f + expf(-gv0.x));
+    float o1 = (a1 * inv_l) / (1.0f + expf(-gv0.y));
+    float o2 = (a2 * inv_l) / (1.0f + expf(-gv0.z));
+    float o3 = (a3 * inv_l) / (1.0f + expf(-gv0.w));
+    float o4 = (a4 * inv_l) / (1.0f + expf(-gv1.x));
+    float o5 = (a5 * inv_l) / (1.0f + expf(-gv1.y));
+    float o6 = (a6 * inv_l) / (1.0f + expf(-gv1.z));
+    float o7 = (a7 * inv_l) / (1.0f + expf(-gv1.w));
 
-    // Fused Q8 quantization (group_size = 128 or 64)
-    float amax = warp_reduce_max(fabsf(out_val));
-    if ((d & 31) == 0) ssum[d >> 5] = amax;
-    __syncthreads();
-    float sc;
+    // Fused Q8 quantization (group_size = 128 or 64) via warp shuffles
+    float amax = fmaxf(
+        fmaxf(fmaxf(fabsf(o0), fabsf(o1)), fmaxf(fabsf(o2), fabsf(o3))),
+        fmaxf(fmaxf(fabsf(o4), fabsf(o5)), fmaxf(fabsf(o6), fabsf(o7)))
+    );
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
     if (group_size == 128) {
-        int sub = d >> 7;
-        float m = fmaxf(fmaxf(ssum[sub * 4 + 0], ssum[sub * 4 + 1]),
-                        fmaxf(ssum[sub * 4 + 2], ssum[sub * 4 + 3]));
-        sc = fmaxf(m / 127.0f, 1e-8f);
-        if ((d & 127) == 0) x_s[qh * 2 + sub] = sc;
-    } else {
-        int sub = d >> 6;
-        float m = fmaxf(ssum[sub * 2 + 0], ssum[sub * 2 + 1]);
-        sc = fmaxf(m / 127.0f, 1e-8f);
-        if ((d & 63) == 0) x_s[qh * 4 + sub] = sc;
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
     }
-    int q = __float2int_rn(out_val / sc);
-    q = max(-127, min(127, q));
-    x_q8[qh * 256 + d] = (int8_t)q;
+    const float sc = fmaxf(amax / 127.0f, 1e-8f);
+    if (group_size == 128) {
+        if ((lane & 15) == 0) x_s[qh * 2 + (lane >> 4)] = sc;
+    } else {
+        if ((lane & 7) == 0) x_s[qh * 4 + (lane >> 3)] = sc;
+    }
+
+    const float inv_sc = 1.0f / sc;
+    char4 c0 = make_char4(
+        mgtm_quant_q8_elem(o0, inv_sc), mgtm_quant_q8_elem(o1, inv_sc),
+        mgtm_quant_q8_elem(o2, inv_sc), mgtm_quant_q8_elem(o3, inv_sc)
+    );
+    char4 c1 = make_char4(
+        mgtm_quant_q8_elem(o4, inv_sc), mgtm_quant_q8_elem(o5, inv_sc),
+        mgtm_quant_q8_elem(o6, inv_sc), mgtm_quant_q8_elem(o7, inv_sc)
+    );
+    char4* out4 = reinterpret_cast<char4*>(x_q8 + qh * 256);
+    out4[lane * 2] = c0;
+    out4[lane * 2 + 1] = c1;
 }
 
 __global__ void residual_add_kernel(float* __restrict__ x, const float* __restrict__ y, int n) {
@@ -902,6 +932,228 @@ __global__ void argmax_stage2_kernel(
         if (ov > v) { v = ov; idx = oi; }
     }
     if (lane == 0) *out_idx = idx;
+}
+
+// Stateless SplitMix64 -> uniform float in (1e-7f, 1.0f - 1e-7f)
+__device__ __forceinline__ float mgtm_splitmix64_u01(uint64_t z) {
+    z += 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    uint32_t u24 = static_cast<uint32_t>(z >> 40); // 24-bit mantissa
+    float u = (static_cast<float>(u24) + 0.5f) * (1.0f / 16777216.0f);
+    return fminf(fmaxf(u, 1e-7f), 1.0f - 1e-7f);
+}
+
+// Stage 1 Gumbel-Max sampling for pure temperature (top_k == 0, top_p >= 1.0f)
+// Grid: 28 blocks x 256 threads -> feeds directly into argmax_stage2_kernel
+__global__ void sample_gumbel_stage1_kernel(
+    const float* __restrict__ logits,
+    int n,
+    float inv_temp,
+    uint64_t seed,
+    const uint64_t* __restrict__ d_step,
+    uint64_t row_offset,
+    float* __restrict__ block_vals,
+    int32_t* __restrict__ block_idxs
+) {
+    __shared__ float sval[256];
+    __shared__ int32_t sidx[256];
+    const int tid = threadIdx.x;
+    const int stride_g = gridDim.x * blockDim.x;
+    const uint64_t step_mix = (seed ^ ((*d_step + row_offset) * 0x9E3779B97F4A7C15ULL));
+
+    float best_v = -1e30f;
+    int32_t best_i = 0;
+    for (int i = blockIdx.x * blockDim.x + tid; i < n; i += stride_g) {
+        float u = mgtm_splitmix64_u01(step_mix ^ (static_cast<uint64_t>(i) * 0xD1B54A32D192ED03ULL));
+        float gumbel = -logf(-logf(u));
+        float v = __ldg(logits + i) * inv_temp + gumbel;
+        if (v > best_v) { best_v = v; best_i = i; }
+    }
+    sval[tid] = best_v;
+    sidx[tid] = best_i;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s && sval[tid + s] > sval[tid]) {
+            sval[tid] = sval[tid + s];
+            sidx[tid] = sidx[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        block_vals[blockIdx.x] = sval[0];
+        block_idxs[blockIdx.x] = sidx[0];
+    }
+}
+
+// Stage 1 Exact Per-Block Top-K extraction (K <= 64) in shared memory (0 stack bytes)
+// Grid: 32 blocks x 256 threads
+__global__ void sample_block_topk_kernel(
+    const float* __restrict__ logits,
+    int n,
+    int K,
+    float* __restrict__ out_vals,
+    int32_t* __restrict__ out_idxs
+) {
+    __shared__ float s_top_v[64];
+    __shared__ int32_t s_top_i[64];
+    __shared__ float s_rv[256];
+    __shared__ int32_t s_ri[256];
+
+    const int tid = threadIdx.x;
+    const int stride_g = gridDim.x * blockDim.x;
+    if (tid < K) {
+        s_top_v[tid] = -1e30f;
+        s_top_i[tid] = 0;
+    }
+    __syncthreads();
+
+    for (int base = blockIdx.x * blockDim.x; base < n; base += stride_g) {
+        int idx = base + tid;
+        float val = (idx < n) ? __ldg(logits + idx) : -1e30f;
+        // Repeatedly peel any element in this 256-wide chunk exceeding current K-th threshold
+        for (;;) {
+            float thresh = s_top_v[K - 1];
+            float cand_v = (val > thresh) ? val : -1e30f;
+            s_rv[tid] = cand_v;
+            s_ri[tid] = tid;
+            __syncthreads();
+            for (int s = 128; s > 0; s >>= 1) {
+                if (tid < s && s_rv[tid + s] > s_rv[tid]) {
+                    s_rv[tid] = s_rv[tid + s];
+                    s_ri[tid] = s_ri[tid + s];
+                }
+                __syncthreads();
+            }
+            float best_v = s_rv[0];
+            if (best_v <= thresh) break;
+            int win_tid = s_ri[0];
+            if (tid == win_tid) val = -1e30f;
+            if (tid == 0) {
+                int win_idx = base + win_tid;
+                int pos = K - 1;
+                while (pos > 0 && best_v > s_top_v[pos - 1]) {
+                    s_top_v[pos] = s_top_v[pos - 1];
+                    s_top_i[pos] = s_top_i[pos - 1];
+                    --pos;
+                }
+                s_top_v[pos] = best_v;
+                s_top_i[pos] = win_idx;
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid < K) {
+        out_vals[blockIdx.x * K + tid] = s_top_v[tid];
+        out_idxs[blockIdx.x * K + tid] = s_top_i[tid];
+    }
+}
+
+// Stage 2 Merge 32*K candidates -> exact global Top-K (<=64) + Temperature Softmax + Top-p Nucleus sample
+// Grid: 1 block x 256 threads
+__global__ void sample_merge_topkp_kernel(
+    const float* __restrict__ in_vals,
+    const int32_t* __restrict__ in_idxs,
+    int total_cands,
+    int K,
+    float inv_temp,
+    float top_p,
+    uint64_t seed,
+    const uint64_t* __restrict__ d_step,
+    uint64_t row_offset,
+    int32_t* __restrict__ out_tok
+) {
+    __shared__ float s_top_v[64];
+    __shared__ int32_t s_top_i[64];
+    __shared__ float s_rv[256];
+    __shared__ int32_t s_ri[256];
+
+    const int tid = threadIdx.x;
+    if (tid < K) {
+        s_top_v[tid] = -1e30f;
+        s_top_i[tid] = 0;
+    }
+    __syncthreads();
+
+    for (int base = 0; base < total_cands; base += 256) {
+        int idx = base + tid;
+        float val = (idx < total_cands) ? in_vals[idx] : -1e30f;
+        int32_t tok = (idx < total_cands) ? in_idxs[idx] : 0;
+        for (;;) {
+            float thresh = s_top_v[K - 1];
+            s_rv[tid] = (val > thresh) ? val : -1e30f;
+            s_ri[tid] = tid;
+            __syncthreads();
+            for (int s = 128; s > 0; s >>= 1) {
+                if (tid < s && s_rv[tid + s] > s_rv[tid]) {
+                    s_rv[tid] = s_rv[tid + s];
+                    s_ri[tid] = s_ri[tid + s];
+                }
+                __syncthreads();
+            }
+            float best_v = s_rv[0];
+            if (best_v <= thresh) break;
+            int win_tid = s_ri[0];
+            if (tid == win_tid) {
+                val = -1e30f;
+                s_ri[0] = tok; // pass winning vocab id to tid 0
+            }
+            __syncthreads();
+            if (tid == 0) {
+                int32_t win_tok = s_ri[0];
+                int pos = K - 1;
+                while (pos > 0 && best_v > s_top_v[pos - 1]) {
+                    s_top_v[pos] = s_top_v[pos - 1];
+                    s_top_i[pos] = s_top_i[pos - 1];
+                    --pos;
+                }
+                s_top_v[pos] = best_v;
+                s_top_i[pos] = win_tok;
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0) {
+        float max_v = s_top_v[0];
+        float sum_p = 0.0f;
+        for (int i = 0; i < K; ++i) {
+            float p = (s_top_v[i] > -1e29f) ? expf((s_top_v[i] - max_v) * inv_temp) : 0.0f;
+            s_top_v[i] = p;
+            sum_p += p;
+        }
+        if (sum_p <= 0.0f) {
+            *out_tok = s_top_i[0];
+            return;
+        }
+        float inv_sum = 1.0f / sum_p;
+        int eff_k = K;
+        float nuc_sum = 0.0f;
+        if (top_p > 0.0f && top_p < 1.0f) {
+            for (int i = 0; i < K; ++i) {
+                nuc_sum += s_top_v[i] * inv_sum;
+                if (nuc_sum >= top_p) {
+                    eff_k = i + 1;
+                    break;
+                }
+            }
+        } else {
+            nuc_sum = 1.0f;
+        }
+        float u = mgtm_splitmix64_u01(seed ^ ((*d_step + row_offset) * 0x9E3779B97F4A7C15ULL)) * nuc_sum;
+        float cdf = 0.0f;
+        int32_t chosen = s_top_i[0];
+        for (int i = 0; i < eff_k; ++i) {
+            cdf += s_top_v[i] * inv_sum;
+            if (u <= cdf) {
+                chosen = s_top_i[i];
+                break;
+            }
+        }
+        *out_tok = chosen;
+    }
 }
 
 
@@ -994,7 +1246,35 @@ static inline void launch_linear_prequant_m(
 
 } // namespace magatama
 
+static std::atomic<int32_t> g_vram_margin_mb{-1};
+
+static inline int32_t resolve_vram_margin_mb() {
+    int32_t v = g_vram_margin_mb.load(std::memory_order_relaxed);
+    if (v >= 0) return v;
+    if (const char* env_m = std::getenv("MAGATAMA_VRAM_MARGIN_MB")) {
+        int parsed = std::atoi(env_m);
+        if (parsed < 0) parsed = 0;
+        if (parsed > 4096) parsed = 4096;
+        return static_cast<int32_t>(parsed);
+    }
+#ifdef _WIN32
+    return 256; // Reserve 256 MiB for Windows WDDM/DWM to prevent PCIe paging thrashing
+#else
+    return 128;
+#endif
+}
+
 extern "C" {
+
+MGTM_API int32_t magatama_set_vram_margin_mb(int32_t margin_mb) {
+    if (margin_mb < 0 || margin_mb > 4096) return -1;
+    g_vram_margin_mb.store(margin_mb, std::memory_order_relaxed);
+    return 0;
+}
+
+MGTM_API int32_t magatama_get_vram_margin_mb(void) {
+    return resolve_vram_margin_mb();
+}
 
 MGTM_API int32_t magatama_model_load(
     const char* mgtm_path,
@@ -1014,13 +1294,13 @@ MGTM_API int32_t magatama_model_load(
     if (std::memcmp(hdr.magic, "MGTM\0\0\0\0", 8) != 0 || hdr.version != 1) { std::fclose(fp); return -4; }
 
     std::vector<MgtmTensorDescRaw> descs(hdr.tensor_count);
-    _fseeki64(fp, (long long)hdr.dir_offset, SEEK_SET);
+    mgtm_fseek64(fp, (int64_t)hdr.dir_offset, SEEK_SET);
     if (std::fread(descs.data(), sizeof(MgtmTensorDescRaw), hdr.tensor_count, fp) != hdr.tensor_count) {
         std::fclose(fp); return -5;
     }
 
     std::vector<char> strtab(hdr.strtab_size);
-    _fseeki64(fp, (long long)hdr.strtab_offset, SEEK_SET);
+    mgtm_fseek64(fp, (int64_t)hdr.strtab_offset, SEEK_SET);
     if (std::fread(strtab.data(), 1, hdr.strtab_size, fp) != hdr.strtab_size) {
         std::fclose(fp); return -6;
     }
@@ -1034,88 +1314,66 @@ MGTM_API int32_t magatama_model_load(
         delete m; std::fclose(fp); return -7;
     }
 
+    // Proactive VRAM budget guard (Issue #28): check free GDDR6 before allocating weights + state/KV
+    {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            const uint64_t ssm_b  = 24ULL * 32 * 128 * 128 * sizeof(float);
+            const uint64_t conv_b = 24ULL * 8192 * 4 * sizeof(float);
+            const uint64_t kv_b   = 8ULL * 2 * (uint64_t)max_ctx * 4 * 256 * sizeof(half);
+            const uint64_t scratch_est = 32ULL << 20;
+            const uint64_t req_b = hdr.vram_size + ssm_b + conv_b + kv_b + scratch_est;
+            const int32_t margin_mb = resolve_vram_margin_mb();
+            const uint64_t margin_b = (uint64_t)margin_mb << 20;
+            if (free_b < req_b + margin_b) {
+                std::fprintf(stderr,
+                    "[VRAM-GUARD] Headroom warning: required=%.1f MiB + margin=%d MiB exceeds free=%.1f MiB (total=%.1f MiB)\n",
+                    (double)req_b / (1024.0 * 1024.0), margin_mb,
+                    (double)free_b / (1024.0 * 1024.0), (double)total_b / (1024.0 * 1024.0));
+                const char* strict_env = std::getenv("MAGATAMA_VRAM_GUARD_STRICT");
+                const bool strict = (strict_env && strict_env[0] == '1') || (free_b < hdr.vram_size + margin_b && g_vram_margin_mb.load(std::memory_order_relaxed) > 0);
+                if (strict) {
+                    cudaStreamDestroy(m->stream);
+                    delete m; std::fclose(fp); return -15;
+                }
+            }
+        }
+    }
+
     // Allocate single contiguous VRAM slab for all 441 GPU tensors (~2.66 GiB)
     if (cudaMalloc(&m->d_vram_slab, (size_t)hdr.vram_size) != cudaSuccess) {
-        delete m; std::fclose(fp); return -8;
+        cudaStreamDestroy(m->stream); delete m; std::fclose(fp); return -8;
     }
 
     // Stream VRAM slab from disk via 32 MiB pinned staging buffer
     const size_t chunk_sz = 32 * 1024 * 1024;
     uint8_t* stage = nullptr;
     if (cudaMallocHost(&stage, chunk_sz) != cudaSuccess) {
-        cudaFree(m->d_vram_slab); delete m; std::fclose(fp); return -9;
+        cudaFree(m->d_vram_slab); cudaStreamDestroy(m->stream); delete m; std::fclose(fp); return -9;
     }
-    _fseeki64(fp, (long long)hdr.vram_offset, SEEK_SET);
+    mgtm_fseek64(fp, (int64_t)hdr.vram_offset, SEEK_SET);
     uint64_t copied = 0;
     while (copied < hdr.vram_size) {
         size_t to_read = (size_t)std::min<uint64_t>(chunk_sz, hdr.vram_size - copied);
         if (std::fread(stage, 1, to_read, fp) != to_read) {
-            cudaFreeHost(stage); cudaFree(m->d_vram_slab); delete m; std::fclose(fp); return -10;
+            cudaFreeHost(stage); cudaFree(m->d_vram_slab); cudaStreamDestroy(m->stream); delete m; std::fclose(fp); return -10;
         }
         if (cudaMemcpy(m->d_vram_slab + copied, stage, to_read, cudaMemcpyHostToDevice) != cudaSuccess) {
-            cudaFreeHost(stage); cudaFree(m->d_vram_slab); delete m; std::fclose(fp); return -11;
+            cudaFreeHost(stage); cudaFree(m->d_vram_slab); cudaStreamDestroy(m->stream); delete m; std::fclose(fp); return -11;
         }
         copied += to_read;
     }
     cudaFreeHost(stage);
 
-    // Map HOST_PINNED slab (embed_tokens Q8_0 ~1.006 GiB) read-only via OS file mapping
-    // (0 bytes pagefile commit on Windows + instant load).
+    // Map HOST_PINNED slab (embed_tokens Q8_0 ~1.006 GiB) read-only via unified OS mmap (Issue #31)
     std::fclose(fp);
     fp = nullptr;
-#ifdef _WIN32
-    {
-        HANDLE hFile = CreateFileA(
-            mgtm_path, GENERIC_READ, FILE_SHARE_READ, nullptr,
-            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr
-        );
-        if (hFile == INVALID_HANDLE_VALUE) {
-            cudaFree(m->d_vram_slab); delete m; return -12;
+    if (hdr.host_size > 0) {
+        if (!m->host_mmap.open_slice(mgtm_path, hdr.host_offset, hdr.host_size, true)) {
+            cudaFree(m->d_vram_slab); cudaStreamDestroy(m->stream); delete m; return -12;
         }
-        HANDLE hMap = CreateFileMappingA(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
-        if (!hMap) {
-            CloseHandle(hFile); cudaFree(m->d_vram_slab); delete m; return -12;
-        }
-        const uint64_t map_off   = hdr.host_offset & ~65535ULL;
-        const uint64_t map_delta = hdr.host_offset - map_off;
-        const SIZE_T   map_len   = (SIZE_T)(map_delta + hdr.host_size);
-        void* base = MapViewOfFile(
-            hMap, FILE_MAP_READ,
-            (DWORD)(map_off >> 32), (DWORD)(map_off & 0xFFFFFFFFULL),
-            map_len
-        );
-        if (!base) {
-            CloseHandle(hMap); CloseHandle(hFile); cudaFree(m->d_vram_slab); delete m; return -12;
-        }
-        m->host_file_handle = hFile;
-        m->host_map_handle  = hMap;
-        m->host_map_base    = static_cast<uint8_t*>(base);
-        m->h_host_slab      = m->host_map_base + map_delta;
-
-        // Hint Windows Memory Manager to sequentially prefetch embed_tokens into OS page cache
-        // (async, 0 bytes pagefile commit) so decode-time random token lookups avoid HDD page faults.
-        struct Win32MemRange { void* VirtualAddress; SIZE_T NumberOfBytes; };
-        using PFN_PrefetchVirtualMemory = BOOL (WINAPI*)(HANDLE, ULONG_PTR, Win32MemRange*, ULONG);
-        if (auto pfn = reinterpret_cast<PFN_PrefetchVirtualMemory>(
-                GetProcAddress(GetModuleHandleA("kernel32.dll"), "PrefetchVirtualMemory"))) {
-            Win32MemRange rng{ m->h_host_slab, (SIZE_T)hdr.host_size };
-            pfn(GetCurrentProcess(), 1, &rng, 0);
-        }
+        m->h_host_slab = m->host_mmap.data();
     }
-#else
-    fp = std::fopen(mgtm_path, "rb");
-    m->h_host_slab = (uint8_t*)std::malloc((size_t)hdr.host_size);
-    if (!fp || !m->h_host_slab) {
-        if (fp) std::fclose(fp);
-        if (m->h_host_slab) std::free(m->h_host_slab);
-        cudaFree(m->d_vram_slab); delete m; return -12;
-    }
-    fseeko(fp, (off_t)hdr.host_offset, SEEK_SET);
-    if (std::fread(m->h_host_slab, 1, (size_t)hdr.host_size, fp) != (size_t)hdr.host_size) {
-        std::free(m->h_host_slab); cudaFree(m->d_vram_slab); delete m; std::fclose(fp); return -13;
-    }
-    std::fclose(fp);
-#endif
 
     // Resolve all tensor pointers & record per-layer VRAM spans
     for (int l = 0; l < Qwen35Model::NUM_LAYERS; ++l) {
@@ -1255,6 +1513,12 @@ MGTM_API int32_t magatama_model_load(
     cudaMalloc(&m->d_arg_v, MB * 112 * sizeof(float));
     cudaMalloc(&m->d_arg_i, MB * 112 * sizeof(int32_t));
     cudaMalloc(&m->d_next_tok, MB * sizeof(int32_t));
+    cudaMalloc(&m->d_sample_v, (size_t)Qwen35Model::SAMPLE_TOPK_BLOCKS * Qwen35Model::SAMPLE_TOPK_CAP * sizeof(float));
+    cudaMalloc(&m->d_sample_i, (size_t)Qwen35Model::SAMPLE_TOPK_BLOCKS * Qwen35Model::SAMPLE_TOPK_CAP * sizeof(int32_t));
+    cudaMalloc(&m->d_sample_step, sizeof(uint64_t));
+    cudaMallocHost(&m->h_sample_step_pin, sizeof(uint64_t));
+    *(m->h_sample_step_pin) = 0;
+    cudaMemsetAsync(m->d_sample_step, 0, sizeof(uint64_t), m->stream);
     cudaEventCreate(&m->ev0);
     cudaEventCreate(&m->ev1);
     cudaStreamCreateWithFlags(&m->copy_stream, cudaStreamNonBlocking);
@@ -1335,8 +1599,46 @@ MGTM_API int32_t magatama_model_reset(void* handle) {
     m->dn_snapshot_bank = 0;
     m->dn_spec_armed = false;
     m->dn_has_shadow = false;
+    m->sample_step = 0;
     sync_dn_ptrs_async(m, 0, 0);
     cudaStreamSynchronize(m->stream);
+    return 0;
+}
+
+MGTM_API int32_t magatama_model_set_sampling(
+    void* handle,
+    const MgtmSamplingParams* params
+) {
+    using namespace magatama;
+    if (!handle) return -1;
+    auto* m = static_cast<Qwen35Model*>(handle);
+    MgtmSamplingParams next{};
+    if (params) {
+        next.temperature = (params->temperature > 0.0f) ? params->temperature : 0.0f;
+        next.top_p = (params->top_p > 0.0f && params->top_p < 1.0f) ? params->top_p : 1.0f;
+        next.top_k = (params->top_k > 0) ? params->top_k : 0;
+        next.seed  = (params->seed != 0) ? params->seed : 0x9E3779B97F4A7C15ULL;
+    } else {
+        next.temperature = 0.0f;
+        next.top_p = 1.0f;
+        next.top_k = 0;
+        next.seed  = 0x9E3779B97F4A7C15ULL;
+    }
+    const bool changed =
+        (next.temperature != m->sampling.temperature) ||
+        (next.top_p != m->sampling.top_p) ||
+        (next.top_k != m->sampling.top_k) ||
+        (next.seed != m->sampling.seed);
+    m->sampling = next;
+    m->sample_step = 0;
+    if (changed) {
+        // Invalidate logits CUDA Graphs so the next call captures greedy vs sampling cleanly
+        if (m->graph_logits_exec) {
+            cudaGraphExecDestroy(m->graph_logits_exec);
+            m->graph_logits_exec = nullptr;
+        }
+        swap_destroy_batch_graphs(m);
+    }
     return 0;
 }
 
@@ -1369,13 +1671,8 @@ MGTM_API void magatama_model_free(void* handle) {
     if (m->ev0) cudaEventDestroy(m->ev0);
     if (m->ev1) cudaEventDestroy(m->ev1);
     if (m->d_vram_slab) cudaFree(m->d_vram_slab);
-#ifdef _WIN32
-    if (m->host_map_base) UnmapViewOfFile(m->host_map_base);
-    if (m->host_map_handle) CloseHandle(m->host_map_handle);
-    if (m->host_file_handle) CloseHandle(m->host_file_handle);
-#else
-    if (m->h_host_slab) std::free(m->h_host_slab);
-#endif
+    m->host_mmap.close();
+    m->h_host_slab = nullptr;
     if (m->d_ssm_slab) cudaFree(m->d_ssm_slab);
     if (m->d_conv_slab) cudaFree(m->d_conv_slab);
     if (m->d_kv_slab) cudaFree(m->d_kv_slab);
@@ -1418,6 +1715,10 @@ MGTM_API void magatama_model_free(void* handle) {
     if (m->d_arg_v) cudaFree(m->d_arg_v);
     if (m->d_arg_i) cudaFree(m->d_arg_i);
     if (m->d_next_tok) cudaFree(m->d_next_tok);
+    if (m->d_sample_v) cudaFree(m->d_sample_v);
+    if (m->d_sample_i) cudaFree(m->d_sample_i);
+    if (m->d_sample_step) cudaFree(m->d_sample_step);
+    if (m->h_sample_step_pin) cudaFreeHost(m->h_sample_step_pin);
     if (m->stream) cudaStreamDestroy(m->stream);
     delete m;
 }
@@ -1451,6 +1752,66 @@ static inline void launch_linear_prequant_m_argmax(
     int32_t* out_tok,
     int M
 );
+
+static inline void launch_lm_head_select_tokens(
+    magatama::Qwen35Model* m,
+    const int4* x_q8,
+    const float* x_s,
+    int32_t* out_tok,
+    int M
+) {
+    using namespace magatama;
+    if (m->sampling.temperature <= 0.0f) {
+        // Greedy fast path: fused lm_head + argmax (0 d_logits writes, zero overhead)
+        launch_linear_prequant_m_argmax(m, m->lm_head, x_q8, x_s, out_tok, M);
+        return;
+    }
+    const float inv_temp = 1.0f / m->sampling.temperature;
+    const bool use_topkp = (m->sampling.top_k > 0) || (m->sampling.top_p > 0.0f && m->sampling.top_p < 1.0f);
+    int K_eff = (m->sampling.top_k > 0) ? m->sampling.top_k : Qwen35Model::SAMPLE_TOPK_CAP;
+    if (K_eff > Qwen35Model::SAMPLE_TOPK_CAP) K_eff = Qwen35Model::SAMPLE_TOPK_CAP;
+    if (K_eff < 1) K_eff = 1;
+
+    const int g_lm = (m->lm_head.dtype == 10) ? 64 : 128;
+    const size_t xq_stride = (size_t)(m->lm_head.K / 16);
+    const size_t xs_stride = (size_t)(m->lm_head.K / g_lm);
+
+    for (int off = 0; off < M; off += Qwen35Model::LM_CHUNK) {
+        const int cur_m = (M - off < Qwen35Model::LM_CHUNK) ? (M - off) : Qwen35Model::LM_CHUNK;
+        launch_linear_prequant_m(
+            m, m->lm_head,
+            x_q8 + (size_t)off * xq_stride,
+            x_s + (size_t)off * xs_stride,
+            m->d_logits, cur_m
+        );
+        for (int r = 0; r < cur_m; ++r) {
+            const float* row_logits = m->d_logits + (size_t)r * Qwen35Model::VOCAB;
+            const uint64_t row_off = static_cast<uint64_t>(off + r);
+            if (!use_topkp) {
+                sample_gumbel_stage1_kernel<<<28, 256, 0, m->stream>>>(
+                    row_logits, Qwen35Model::VOCAB, inv_temp,
+                    m->sampling.seed, m->d_sample_step, row_off,
+                    m->d_arg_v, m->d_arg_i
+                );
+                argmax_stage2_kernel<<<1, 32, 0, m->stream>>>(
+                    m->d_arg_v, m->d_arg_i, 28, out_tok + off + r
+                );
+            } else {
+                sample_block_topk_kernel<<<Qwen35Model::SAMPLE_TOPK_BLOCKS, 256, 0, m->stream>>>(
+                    row_logits, Qwen35Model::VOCAB, K_eff,
+                    m->d_sample_v, m->d_sample_i
+                );
+                sample_merge_topkp_kernel<<<1, 256, 0, m->stream>>>(
+                    m->d_sample_v, m->d_sample_i,
+                    Qwen35Model::SAMPLE_TOPK_BLOCKS * K_eff, K_eff,
+                    inv_temp, m->sampling.top_p,
+                    m->sampling.seed, m->d_sample_step, row_off,
+                    out_tok + off + r
+                );
+            }
+        }
+    }
+}
 
 static void record_forward_kernels(magatama::Qwen35Model* m, bool compute_logits) {
     using namespace magatama;
@@ -1492,7 +1853,7 @@ static void record_forward_kernels(magatama::Qwen35Model* m, bool compute_logits
                 m->d_qkv, m->d_k, m->d_v, L.q_norm, L.k_norm, L.k_cache, L.v_cache, m->d_pos
             );
             int g_o = (L.o_proj.dtype == 10) ? 64 : 128;
-            full_attn_decode_kernel<<<16, 256, 0, m->stream>>>(
+            full_attn_decode_kernel<<<16, 32, 0, m->stream>>>(
                 m->d_qkv, L.k_cache, L.v_cache,
                 reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_o, m->d_pos
             );
@@ -1515,7 +1876,7 @@ static void record_forward_kernels(magatama::Qwen35Model* m, bool compute_logits
     if (compute_logits) {
         int g_lm = (m->lm_head.dtype == 10) ? 64 : 128;
         launch_rmsnorm_quant(m, m->d_proj, m->d_final_norm, nullptr, g_lm);
-        launch_linear_prequant_m_argmax(m, m->lm_head, m->d_x_q8, m->d_x_s, m->d_next_tok, 1);
+        launch_lm_head_select_tokens(m, m->d_x_q8, m->d_x_s, m->d_next_tok, 1);
         cudaMemcpyAsync(m->h_tok_pinned, m->d_next_tok, sizeof(int32_t), cudaMemcpyDeviceToHost, m->stream);
     }
 }
@@ -1571,6 +1932,10 @@ MGTM_API int32_t magatama_model_step(
 
     cudaEventRecord(m->ev0, m->stream);
     sync_dn_ptrs_async(m, in_bank, out_bank);
+    if (want_logits && m->sampling.temperature > 0.0f) {
+        *(m->h_sample_step_pin) = m->sample_step++;
+        cudaMemcpyAsync(m->d_sample_step, m->h_sample_step_pin, sizeof(uint64_t), cudaMemcpyHostToDevice, m->stream);
+    }
     cudaMemcpyAsync(m->d_x, m->h_embed_pinned, Qwen35Model::HIDDEN * sizeof(float), cudaMemcpyHostToDevice, m->stream);
     cudaMemcpyAsync(m->d_pos, m->h_pos_pinned, sizeof(int32_t), cudaMemcpyHostToDevice, m->stream);
 
@@ -1967,7 +2332,7 @@ static void record_forward_batch_range(
                 m->d_qkv, m->d_k, m->d_v, L.q_norm, L.k_norm, L.k_cache, L.v_cache, m->d_pos
             );
             int g_o = (L.o_proj.dtype == 10) ? 64 : 128;
-            full_attn_decode_batch_kernel<<<dim3(16, M), 256, 0, m->stream>>>(
+            full_attn_decode_batch_kernel<<<dim3(16, M), 32, 0, m->stream>>>(
                 m->d_qkv, L.k_cache, L.v_cache,
                 reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_o, m->d_pos
             );
@@ -1998,8 +2363,7 @@ static void record_forward_batch_range(
     if (want_logits) {
         int g_lm = (m->lm_head.dtype == 10) ? 64 : 128;
         launch_rmsnorm_quant_batch(m, has_pending_proj ? m->d_proj : nullptr, m->d_final_norm, nullptr, M, g_lm);
-        // Single-pass fused lm_head + argmax (1x weight read for any M, 0 d_logits writes!)
-        launch_linear_prequant_m_argmax(m, m->lm_head, m->d_x_q8, m->d_x_s, m->d_next_tok, M);
+        launch_lm_head_select_tokens(m, m->d_x_q8, m->d_x_s, m->d_next_tok, M);
         cudaMemcpyAsync(m->h_tok_pinned, m->d_next_tok, (size_t)M * sizeof(int32_t), cudaMemcpyDeviceToHost, m->stream);
     }
 }
@@ -2175,6 +2539,12 @@ MGTM_API int32_t magatama_model_step_batch(
     if (m->dn_pingpong_active && m->dn_spec_armed) {
         in_bank = m->dn_snapshot_bank;
         out_bank = 1 - in_bank;
+    }
+
+    if (want_logits && m->sampling.temperature > 0.0f) {
+        *(m->h_sample_step_pin) = m->sample_step;
+        m->sample_step += static_cast<uint64_t>(M);
+        cudaMemcpyAsync(m->d_sample_step, m->h_sample_step_pin, sizeof(uint64_t), cudaMemcpyHostToDevice, m->stream);
     }
 
     if (m->swap_k <= 0) {

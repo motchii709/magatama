@@ -4,6 +4,7 @@
 
 #include "magatama_cuda.h"
 #include "magatama_spec_sched.hpp"
+#include "mgtm_http.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -11,13 +12,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
+#include <iostream>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #include <shellapi.h>
 #include <winnls.h>
@@ -739,14 +744,24 @@ static void print_usage(const char* prog) {
         "  --tokenizer <path>     Path to HuggingFace tokenizer.json\n"
         "  --prompt <text>        Input prompt text (UTF-8)\n"
         "  --prompt-file <path>   Read UTF-8 prompt from file\n"
+        "  --system <text>        Optional system prompt for --chat / --interactive\n"
         "  --max-tokens <N>       Max generated tokens (default: 128)\n"
         "  --max-ctx <C>          Max context length (default: 4096)\n"
+        "  --temp <float>         Sampling temperature (0.0 = greedy fast path, default: 0.0)\n"
+        "  --top-p <float>        Nucleus sampling threshold in (0, 1] (default: 1.0)\n"
+        "  --top-k <K>            Top-K sampling cutoff (0 = disabled, default: 0)\n"
+        "  --seed <N>             PRNG seed for stochastic sampling (0 = auto)\n"
+        "  --vram-margin-mb <MB>  VRAM safety margin for WDDM paging guard (default: 256 Win / 128 Linux)\n"
         "  --mode <mode>          Decode mode: baseline|mtp|dflash|dspark|dfly (default: baseline)\n"
         "  --mtp <path>           Path to native MTP drafter .mgtm file\n"
         "  --dflash <path>        Path to native DFlash drafter .mgtm file\n"
         "  --verify-m <2|4|8|16>  Override fixed verify width M for mtp/dflash\n"
         "  --chat                 Wrap prompt in Qwen3.5 chat template (empty <think>\\n\\n</think>\\n\\n)\n"
         "  --no-think             Explicitly force empty <think>\\n\\n</think>\\n\\n with --chat\n"
+        "  --interactive, -i      Start multi-turn interactive REPL (preserves KV + DeltaNet state)\n"
+        "  --serve                Start OpenAI-compatible HTTP server (/v1/chat/completions)\n"
+        "  --host <addr>          HTTP bind address for --serve (default: 127.0.0.1)\n"
+        "  --port <port>          HTTP listen port for --serve (default: 8080)\n"
         "  --bench                Print detailed prefill/decode benchmark breakdown\n"
         "  --print-ids            Print generated token IDs after output\n"
         "  --tokenize-only        Print encoded token IDs and round-trip decode, then exit\n",
@@ -779,14 +794,24 @@ int main(int argc, char** argv) {
     std::string tok_path    = getenv_str("MAGATAMA_TOKENIZER");
     std::string prompt      = "Hello! Introduce yourself briefly.";
     std::string prompt_file;
+    std::string system_prompt;
     std::string mode_str    = "baseline";
     std::string mtp_path    = getenv_str("MAGATAMA_MTP");
     std::string dflash_path = getenv_str("MAGATAMA_DFLASH");
     int32_t verify_m   = 0;
     int32_t max_tokens = 128;
     int32_t max_ctx    = 4096;
+    float   temperature = 0.0f;
+    float   top_p       = 1.0f;
+    int32_t top_k       = 0;
+    uint64_t seed       = 0;
+    int32_t vram_margin_mb = -1;
     bool use_chat      = false;
     bool no_think      = true;
+    bool interactive   = false;
+    bool serve_mode    = false;
+    std::string serve_host = "127.0.0.1";
+    int32_t serve_port = 8080;
     bool bench_mode    = false;
     bool print_ids     = false;
     bool tokenize_only = false;
@@ -802,6 +827,8 @@ int main(int argc, char** argv) {
             prompt = args[++i];
         } else if (a == "--prompt-file" && i + 1 < args.size()) {
             prompt_file = args[++i];
+        } else if (a == "--system" && i + 1 < args.size()) {
+            system_prompt = args[++i];
         } else if (a == "--mode" && i + 1 < args.size()) {
             mode_str = args[++i];
         } else if (a == "--mtp" && i + 1 < args.size()) {
@@ -814,10 +841,28 @@ int main(int argc, char** argv) {
             max_tokens = std::atoi(args[++i].c_str());
         } else if ((a == "--max-ctx" || a == "-c") && i + 1 < args.size()) {
             max_ctx = std::atoi(args[++i].c_str());
+        } else if ((a == "--temp" || a == "--temperature") && i + 1 < args.size()) {
+            temperature = (float)std::atof(args[++i].c_str());
+        } else if (a == "--top-p" && i + 1 < args.size()) {
+            top_p = (float)std::atof(args[++i].c_str());
+        } else if (a == "--top-k" && i + 1 < args.size()) {
+            top_k = std::atoi(args[++i].c_str());
+        } else if (a == "--seed" && i + 1 < args.size()) {
+            seed = (uint64_t)std::strtoull(args[++i].c_str(), nullptr, 10);
+        } else if (a == "--vram-margin-mb" && i + 1 < args.size()) {
+            vram_margin_mb = std::atoi(args[++i].c_str());
         } else if (a == "--chat") {
             use_chat = true;
         } else if (a == "--no-think") {
             no_think = true;
+        } else if (a == "--interactive" || a == "-i") {
+            interactive = true;
+        } else if (a == "--serve") {
+            serve_mode = true;
+        } else if (a == "--host" && i + 1 < args.size()) {
+            serve_host = args[++i];
+        } else if (a == "--port" && i + 1 < args.size()) {
+            serve_port = std::atoi(args[++i].c_str());
         } else if (a == "--bench") {
             bench_mode = true;
         } else if (a == "--print-ids") {
@@ -901,6 +946,11 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // Configure VRAM safety margin before model load (Issue #28)
+    if (vram_margin_mb >= 0) {
+        magatama_set_vram_margin_mb(vram_margin_mb);
+    }
+
     // Load model via magatama_cuda.lib
     void* handle = nullptr;
     MgtmModelInfo info{};
@@ -912,13 +962,24 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // Apply GPU sampling configuration (Issue #27)
+    {
+        MgtmSamplingParams sp{};
+        sp.temperature = temperature;
+        sp.top_p       = top_p;
+        sp.top_k       = top_k;
+        sp.seed        = (seed != 0) ? seed : (uint64_t)std::time(nullptr);
+        magatama_model_set_sampling(handle, &sp);
+    }
+
     std::printf("[LOADED] model=%.2fs | tokenizer=%.1fms | layers=%d hidden=%d vocab=%d max_ctx=%d\n"
-                "  VRAM weights=%.1f MiB | state+KV=%.1f MiB | host_embed=%.1f MiB | free_VRAM=%.1f MiB\n",
+                "  VRAM weights=%.1f MiB | state+KV=%.1f MiB | host_embed=%.1f MiB | free_VRAM=%.1f MiB | guard_margin=%d MiB\n",
                 load_s, tok_load_ms, info.num_layers, info.hidden_size, info.vocab_size, info.max_ctx,
                 (double)info.vram_weights_bytes / 1048576.0,
                 (double)info.vram_state_kv_bytes / 1048576.0,
                 (double)info.host_embed_bytes / 1048576.0,
-                (double)info.free_vram_after_load / 1048576.0);
+                (double)info.free_vram_after_load / 1048576.0,
+                magatama_get_vram_margin_mb());
     std::fflush(stdout);
 
     const int32_t n_prompt = (int32_t)prompt_ids.size();
@@ -1016,6 +1077,251 @@ int main(int argc, char** argv) {
     }
     std::fflush(stdout);
 
+    // Resolve EOS token IDs (shared by REPL, HTTP server, and single-shot CLI)
+    int32_t eos_endoftext = 248044;
+    int32_t eos_im_end    = 248046;
+    for (const auto& at : tok.added_tokens) {
+        if (at.content == "<|endoftext|>") eos_endoftext = at.id;
+        else if (at.content == "<|im_end|>") eos_im_end = at.id;
+    }
+
+    // Shared batched prefill helper: advances `pos` across `ids` and outputs first predicted token
+    auto run_prefill_ids = [&](const std::vector<int32_t>& ids, int32_t& pos_io, int32_t& out_first_tok, double* out_gpu_ms) -> int32_t {
+        static const int32_t kC[5] = {16, 8, 4, 2, 1};
+        int32_t n = (int32_t)ids.size();
+        if (n <= 0 || pos_io + n >= max_ctx) return -1;
+        int32_t dummy[16];
+        int32_t idx = 0;
+        double gpu_ms = 0.0;
+        while (idx < n - 1) {
+            int32_t rem = (n - 1) - idx;
+            int32_t chunk = 1;
+            for (int c = 0; c < 5; ++c) { if (kC[c] <= rem) { chunk = kC[c]; break; } }
+            float ms = 0.0f;
+            int32_t err = magatama_model_step_batch(handle, &ids[(size_t)idx], chunk, pos_io, 0, dummy, &ms);
+            if (err != 0) return err;
+            if (dflash_handle) {
+                err = magatama_dflash_ingest_ctx(handle, dflash_handle, chunk, pos_io);
+                if (err != 0) return err;
+            }
+            gpu_ms += (double)ms;
+            idx += chunk;
+            pos_io += chunk;
+        }
+        {
+            float ms = 0.0f;
+            int32_t err = magatama_model_step_batch(handle, &ids[(size_t)(n - 1)], 1, pos_io, 1, &out_first_tok, &ms);
+            if (err != 0) return err;
+            if (dflash_handle) {
+                err = magatama_dflash_ingest_ctx(handle, dflash_handle, 1, pos_io);
+                if (err != 0) return err;
+            }
+            gpu_ms += (double)ms;
+            pos_io += 1;
+        }
+        if (out_gpu_ms) *out_gpu_ms = gpu_ms;
+        return 0;
+    };
+
+    // Issue #29 Mode A: Interactive multi-turn REPL preserving KV + DeltaNet state
+    if (interactive) {
+        std::printf("\n[REPL] Interactive mode ready (commands: /reset, /exit). State is preserved across turns.\n");
+        std::fflush(stdout);
+        int32_t repl_pos = 0;
+        bool first_turn = true;
+        std::string line;
+        for (;;) {
+            std::printf("\n>>> ");
+            std::fflush(stdout);
+            if (!std::getline(std::cin, line)) break;
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            if (line.empty()) continue;
+            if (line == "/exit" || line == "/quit") break;
+            if (line == "/reset") {
+                magatama_model_reset(handle);
+                if (dflash_handle) magatama_dflash_crop_kv(dflash_handle, 0);
+                repl_pos = 0;
+                first_turn = true;
+                std::printf("[REPL] KV cache & DeltaNet state reset.\n");
+                continue;
+            }
+
+            std::string delta_text;
+            if (first_turn) {
+                if (!system_prompt.empty()) {
+                    delta_text += "<|im_start|>system\n" + system_prompt + "<|im_end|>\n";
+                }
+                delta_text += "<|im_start|>user\n" + line + "<|im_end|>\n<|im_start|>assistant\n";
+                if (no_think) delta_text += "<think>\n\n</think>\n\n";
+                first_turn = false;
+            } else {
+                // Append delta turn directly onto existing KV + DeltaNet state without re-prefilling history
+                delta_text = "<|im_end|>\n<|im_start|>user\n" + line + "<|im_end|>\n<|im_start|>assistant\n";
+                if (no_think) delta_text += "<think>\n\n</think>\n\n";
+            }
+
+            std::vector<int32_t> turn_ids = tok.encode(delta_text);
+            if (repl_pos + (int32_t)turn_ids.size() + 2 >= max_ctx) {
+                std::printf("[REPL] Context limit (%d) reached. Use /reset to start a new conversation.\n", max_ctx);
+                continue;
+            }
+            int32_t next_tok = -1;
+            double pf_ms = 0.0;
+            rc = run_prefill_ids(turn_ids, repl_pos, next_tok, &pf_ms);
+            if (rc != 0) {
+                std::fprintf(stderr, "[REPL ERROR] prefill failed (rc=%d)\n", rc);
+                continue;
+            }
+
+            std::string pending;
+            int32_t gen_n = 0;
+            auto t0 = Clock::now();
+            while (gen_n < max_tokens && repl_pos < max_ctx) {
+                if (next_tok == eos_endoftext || next_tok == eos_im_end) break;
+                std::string s = tok.decode_streaming(next_tok, pending, true);
+                if (!s.empty()) { std::fwrite(s.data(), 1, s.size(), stdout); std::fflush(stdout); }
+                gen_n++;
+                if (gen_n >= max_tokens || repl_pos >= max_ctx) break;
+                int32_t step_tok = -1;
+                float ms = 0.0f;
+                rc = magatama_model_step(handle, next_tok, repl_pos, 1, &step_tok, &ms);
+                if (rc != 0) { std::fprintf(stderr, "\n[REPL ERROR] decode failed (rc=%d)\n", rc); break; }
+                repl_pos++;
+                next_tok = step_tok;
+            }
+            if (!pending.empty()) { std::fwrite(pending.data(), 1, pending.size(), stdout); }
+            double wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            double tps = (wall_ms > 0.0 && gen_n > 0) ? ((double)gen_n * 1000.0 / wall_ms) : 0.0;
+            std::printf("\n[%d tok | %.1f tok/s | ctx=%d/%d]\n", gen_n, tps, repl_pos, max_ctx);
+            std::fflush(stdout);
+        }
+        cleanup_all();
+        return 0;
+    }
+
+    // Issue #29 Mode B: Lightweight OpenAI-compatible HTTP server (--serve)
+    if (serve_mode) {
+        std::string model_name = model_path;
+        size_t slash = model_name.find_last_of("/\\");
+        if (slash != std::string::npos) model_name = model_name.substr(slash + 1);
+        uint64_t req_counter = 0;
+
+        int srv_rc = magatama::http::HttpServer::serve(serve_host, serve_port,
+            [&](const magatama::http::HttpRequest& req, const magatama::http::SocketWriter& writer) {
+                if (req.method == "GET" && req.path == "/health") {
+                    std::string body = "{\"status\":\"ok\",\"engine\":\"magatama\",\"model\":\"" +
+                        magatama::http::json_escape(model_name) + "\",\"max_ctx\":" +
+                        std::to_string(max_ctx) + "}";
+                    writer.send_json(200, "OK", body);
+                    return;
+                }
+                if (req.method == "GET" && req.path == "/v1/models") {
+                    std::string body = "{\"object\":\"list\",\"data\":[{\"id\":\"" +
+                        magatama::http::json_escape(model_name) +
+                        "\",\"object\":\"model\",\"owned_by\":\"magatama\"}]}";
+                    writer.send_json(200, "OK", body);
+                    return;
+                }
+                if (req.method != "POST" || req.path != "/v1/chat/completions") {
+                    writer.send_json(404, "Not Found", "{\"error\":{\"message\":\"Not found\"}}");
+                    return;
+                }
+
+                magatama::http::ChatCompletionRequest creq;
+                creq.model = model_name;
+                creq.max_tokens = max_tokens;
+                creq.temperature = temperature;
+                creq.top_p = top_p;
+                creq.top_k = top_k;
+                creq.seed = seed;
+                if (!magatama::http::parse_chat_completion_request(req.body, creq) || creq.messages.empty()) {
+                    writer.send_json(400, "Bad Request", "{\"error\":{\"message\":\"Invalid chat completion JSON or empty messages\"}}");
+                    return;
+                }
+
+                // Reset state and configure per-request sampling
+                magatama_model_reset(handle);
+                if (dflash_handle) magatama_dflash_crop_kv(dflash_handle, 0);
+                MgtmSamplingParams sp{};
+                sp.temperature = creq.temperature;
+                sp.top_p       = creq.top_p;
+                sp.top_k       = creq.top_k;
+                sp.seed        = (creq.seed != 0) ? creq.seed : (uint64_t)std::time(nullptr) + req_counter;
+                magatama_model_set_sampling(handle, &sp);
+
+                std::string chat_str = magatama::http::format_qwen_chat_prompt(creq.messages, no_think);
+                std::vector<int32_t> ids = tok.encode(chat_str);
+                int32_t req_max_tok = (creq.max_tokens > 0) ? creq.max_tokens : max_tokens;
+                if (ids.empty() || (int32_t)ids.size() + 1 >= max_ctx) {
+                    writer.send_json(400, "Bad Request", "{\"error\":{\"message\":\"Prompt exceeds max_ctx\"}}");
+                    return;
+                }
+
+                int32_t cur_pos = 0;
+                int32_t next_tok = -1;
+                int32_t err = run_prefill_ids(ids, cur_pos, next_tok, nullptr);
+                if (err != 0) {
+                    writer.send_json(500, "Internal Server Error", "{\"error\":{\"message\":\"Prefill failed\"}}");
+                    return;
+                }
+
+                std::string comp_id = "chatcmpl-mgtm-" + std::to_string(++req_counter);
+                int64_t created = (int64_t)std::time(nullptr);
+                std::string pending;
+                std::string full_text;
+                std::string finish_reason = "length";
+                int32_t comp_tokens = 0;
+
+                if (creq.stream) {
+                    if (!writer.begin_sse()) return;
+                    writer.send_str(magatama::http::build_sse_chunk(comp_id, creq.model, created, "", "", true));
+                }
+
+                while (comp_tokens < req_max_tok && cur_pos < max_ctx) {
+                    if (next_tok == eos_endoftext || next_tok == eos_im_end) {
+                        finish_reason = "stop";
+                        break;
+                    }
+                    std::string piece = tok.decode_streaming(next_tok, pending, true);
+                    if (!piece.empty()) {
+                        if (creq.stream) {
+                            if (!writer.send_str(magatama::http::build_sse_chunk(comp_id, creq.model, created, piece, ""))) {
+                                break;
+                            }
+                        } else {
+                            full_text += piece;
+                        }
+                    }
+                    comp_tokens++;
+                    if (comp_tokens >= req_max_tok || cur_pos >= max_ctx) break;
+                    int32_t step_tok = -1;
+                    float ms = 0.0f;
+                    err = magatama_model_step(handle, next_tok, cur_pos, 1, &step_tok, &ms);
+                    if (err != 0) break;
+                    cur_pos++;
+                    next_tok = step_tok;
+                }
+                if (!pending.empty()) {
+                    if (creq.stream) {
+                        writer.send_str(magatama::http::build_sse_chunk(comp_id, creq.model, created, pending, ""));
+                    } else {
+                        full_text += pending;
+                    }
+                }
+
+                if (creq.stream) {
+                    writer.send_str(magatama::http::build_sse_chunk(comp_id, creq.model, created, "", finish_reason));
+                    writer.send_str("data: [DONE]\n\n");
+                } else {
+                    std::string resp = magatama::http::build_chat_completion_json(
+                        comp_id, creq.model, created, full_text, (int32_t)ids.size(), comp_tokens, finish_reason);
+                    writer.send_json(200, "OK", resp);
+                }
+            });
+        cleanup_all();
+        return (srv_rc == 0) ? 0 : 1;
+    }
+
     // Batched Prefill: greedy chunking over {16, 8, 4, 2, 1}
     // compute_logits=0 for [0 .. n_prompt-2], compute_logits=1 for final token [n_prompt-1]
     static const int32_t kChunks[5] = {16, 8, 4, 2, 1};
@@ -1072,14 +1378,6 @@ int main(int argc, char** argv) {
         prefill_calls++;
     }
     double ttft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_pf0).count();
-
-    // Resolve EOS token IDs
-    int32_t eos_endoftext = 248044;
-    int32_t eos_im_end    = 248046;
-    for (const auto& at : tok.added_tokens) {
-        if (at.content == "<|endoftext|>") eos_endoftext = at.id;
-        else if (at.content == "<|im_end|>") eos_im_end = at.id;
-    }
 
     // Baseline M=1 Decode loop using magatama_model_step
     std::vector<int32_t> generated;

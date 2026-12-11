@@ -1,0 +1,592 @@
+#pragma once
+// include/mgtm_http.hpp - Zero-dependency cross-platform HTTP/1.1 + OpenAI-compatible
+// JSON/SSE helpers for Magatama's `--serve` API server (Issue #29).
+
+#include <cctype>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#pragma comment(lib, "ws2_32.lib")
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+namespace magatama {
+namespace http {
+
+inline std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 16);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b";  break;
+            case '\f': out += "\\f";  break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+            case '\t': out += "\\t";  break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", (unsigned int)c);
+                    out += buf;
+                } else {
+                    out.push_back((char)c);
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+struct ChatMessage {
+    std::string role;
+    std::string content;
+};
+
+struct ChatCompletionRequest {
+    std::string model = "magatama";
+    std::vector<ChatMessage> messages;
+    int32_t max_tokens = 256;
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    int32_t top_k = 0;
+    uint64_t seed = 0;
+    bool stream = false;
+    bool has_temperature = false;
+    bool has_top_p = false;
+    bool has_top_k = false;
+    bool has_seed = false;
+};
+
+namespace detail {
+
+inline void append_utf8_cp(std::string& out, uint32_t cp) {
+    if (cp <= 0x7F) {
+        out.push_back((char)cp);
+    } else if (cp <= 0x7FF) {
+        out.push_back((char)(0xC0 | (cp >> 6)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back((char)(0xE0 | (cp >> 12)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back((char)(0xF0 | (cp >> 18)));
+        out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    }
+}
+
+struct MiniJson {
+    const char* p;
+    const char* end;
+
+    void skip_ws() {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
+    }
+
+    bool consume(char c) {
+        skip_ws();
+        if (p < end && *p == c) { ++p; return true; }
+        return false;
+    }
+
+    static int hex_val(char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    }
+
+    bool parse_u16(uint32_t& out) {
+        if (p + 4 > end) return false;
+        uint32_t v = 0;
+        for (int i = 0; i < 4; ++i) {
+            int h = hex_val(p[i]);
+            if (h < 0) return false;
+            v = (v << 4) | (uint32_t)h;
+        }
+        p += 4;
+        out = v;
+        return true;
+    }
+
+    bool parse_string(std::string& out) {
+        skip_ws();
+        if (p >= end || *p != '"') return false;
+        ++p;
+        out.clear();
+        while (p < end) {
+            char c = *p++;
+            if (c == '"') return true;
+            if (c != '\\') { out.push_back(c); continue; }
+            if (p >= end) return false;
+            char e = *p++;
+            switch (e) {
+                case '"':  out.push_back('"');  break;
+                case '\\': out.push_back('\\'); break;
+                case '/':  out.push_back('/');  break;
+                case 'b':  out.push_back('\b'); break;
+                case 'f':  out.push_back('\f'); break;
+                case 'n':  out.push_back('\n'); break;
+                case 'r':  out.push_back('\r'); break;
+                case 't':  out.push_back('\t'); break;
+                case 'u': {
+                    uint32_t cp = 0;
+                    if (!parse_u16(cp)) return false;
+                    if (cp >= 0xD800 && cp <= 0xDBFF && p + 6 <= end && p[0] == '\\' && p[1] == 'u') {
+                        p += 2;
+                        uint32_t lo = 0;
+                        if (!parse_u16(lo)) return false;
+                        cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                    }
+                    append_utf8_cp(out, cp);
+                    break;
+                }
+                default: out.push_back(e); break;
+            }
+        }
+        return false;
+    }
+
+    bool parse_number(double& out) {
+        skip_ws();
+        if (p >= end) return false;
+        const char* start = p;
+        if (*p == '-') ++p;
+        if (p >= end || (*p < '0' || *p > '9')) return false;
+        while (p < end && *p >= '0' && *p <= '9') ++p;
+        if (p < end && *p == '.') {
+            ++p;
+            while (p < end && *p >= '0' && *p <= '9') ++p;
+        }
+        if (p < end && (*p == 'e' || *p == 'E')) {
+            ++p;
+            if (p < end && (*p == '+' || *p == '-')) ++p;
+            while (p < end && *p >= '0' && *p <= '9') ++p;
+        }
+        std::string tmp(start, (size_t)(p - start));
+        out = std::strtod(tmp.c_str(), nullptr);
+        return true;
+    }
+
+    bool parse_bool(bool& out) {
+        skip_ws();
+        if (p + 4 <= end && std::memcmp(p, "true", 4) == 0)  { p += 4; out = true;  return true; }
+        if (p + 5 <= end && std::memcmp(p, "false", 5) == 0) { p += 5; out = false; return true; }
+        return false;
+    }
+
+    bool skip_value() {
+        skip_ws();
+        if (p >= end) return false;
+        char c = *p;
+        if (c == '"') { std::string tmp; return parse_string(tmp); }
+        if (c == '{') {
+            ++p;
+            if (consume('}')) return true;
+            std::string k;
+            while (p < end) {
+                if (!parse_string(k) || !consume(':') || !skip_value()) return false;
+                if (consume('}')) return true;
+                if (!consume(',')) return false;
+            }
+            return false;
+        }
+        if (c == '[') {
+            ++p;
+            if (consume(']')) return true;
+            while (p < end) {
+                if (!skip_value()) return false;
+                if (consume(']')) return true;
+                if (!consume(',')) return false;
+            }
+            return false;
+        }
+        while (p < end && *p != ',' && *p != '}' && *p != ']' &&
+               *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') ++p;
+        return true;
+    }
+};
+
+} // namespace detail
+
+inline bool parse_chat_completion_request(const std::string& body, ChatCompletionRequest& out) {
+    detail::MiniJson cur{body.data(), body.data() + body.size()};
+    if (!cur.consume('{')) return false;
+    if (cur.consume('}')) return true;
+    std::string k;
+    while (cur.p < cur.end) {
+        if (!cur.parse_string(k) || !cur.consume(':')) return false;
+        if (k == "model") {
+            if (!cur.parse_string(out.model)) return false;
+        } else if (k == "max_tokens" || k == "max_completion_tokens") {
+            double v = 0.0;
+            if (!cur.parse_number(v)) return false;
+            out.max_tokens = (int32_t)v;
+        } else if (k == "temperature") {
+            double v = 0.0;
+            if (!cur.parse_number(v)) return false;
+            out.temperature = (float)v;
+            out.has_temperature = true;
+        } else if (k == "top_p") {
+            double v = 1.0;
+            if (!cur.parse_number(v)) return false;
+            out.top_p = (float)v;
+            out.has_top_p = true;
+        } else if (k == "top_k") {
+            double v = 0.0;
+            if (!cur.parse_number(v)) return false;
+            out.top_k = (int32_t)v;
+            out.has_top_k = true;
+        } else if (k == "seed") {
+            double v = 0.0;
+            if (!cur.parse_number(v)) return false;
+            out.seed = (uint64_t)(v >= 0.0 ? v : 0.0);
+            out.has_seed = true;
+        } else if (k == "stream") {
+            if (!cur.parse_bool(out.stream)) return false;
+        } else if (k == "messages") {
+            if (!cur.consume('[')) return false;
+            if (!cur.consume(']')) {
+                while (cur.p < cur.end) {
+                    if (!cur.consume('{')) return false;
+                    ChatMessage msg;
+                    if (!cur.consume('}')) {
+                        std::string mk;
+                        while (cur.p < cur.end) {
+                            if (!cur.parse_string(mk) || !cur.consume(':')) return false;
+                            if (mk == "role") {
+                                if (!cur.parse_string(msg.role)) return false;
+                            } else if (mk == "content") {
+                                cur.skip_ws();
+                                if (cur.p < cur.end && *cur.p == '"') {
+                                    if (!cur.parse_string(msg.content)) return false;
+                                } else {
+                                    if (!cur.skip_value()) return false;
+                                }
+                            } else {
+                                if (!cur.skip_value()) return false;
+                            }
+                            if (cur.consume('}')) break;
+                            if (!cur.consume(',')) return false;
+                        }
+                    }
+                    out.messages.push_back(std::move(msg));
+                    if (cur.consume(']')) break;
+                    if (!cur.consume(',')) return false;
+                }
+            }
+        } else {
+            if (!cur.skip_value()) return false;
+        }
+        if (cur.consume('}')) return true;
+        if (!cur.consume(',')) return false;
+    }
+    return false;
+}
+
+inline std::string format_qwen_chat_prompt(const std::vector<ChatMessage>& messages, bool no_think = true) {
+    std::string out;
+    for (const auto& m : messages) {
+        std::string role = m.role.empty() ? "user" : m.role;
+        out += "<|im_start|>" + role + "\n" + m.content + "<|im_end|>\n";
+    }
+    out += "<|im_start|>assistant\n";
+    if (no_think) out += "<think>\n\n</think>\n\n";
+    return out;
+}
+
+inline std::string build_chat_completion_json(
+    const std::string& id,
+    const std::string& model,
+    int64_t created,
+    const std::string& content,
+    int32_t prompt_tokens,
+    int32_t completion_tokens,
+    const std::string& finish_reason)
+{
+    return std::string("{\"id\":\"") + json_escape(id) +
+        "\",\"object\":\"chat.completion\",\"created\":" + std::to_string(created) +
+        ",\"model\":\"" + json_escape(model) +
+        "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" +
+        json_escape(content) + "\"},\"finish_reason\":\"" + json_escape(finish_reason) +
+        "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
+        ",\"completion_tokens\":" + std::to_string(completion_tokens) +
+        ",\"total_tokens\":" + std::to_string(prompt_tokens + completion_tokens) + "}}";
+}
+
+inline std::string build_sse_chunk(
+    const std::string& id,
+    const std::string& model,
+    int64_t created,
+    const std::string& delta_content,
+    const std::string& finish_reason,
+    bool include_role = false)
+{
+    std::string delta = "{";
+    bool need_comma = false;
+    if (include_role) {
+        delta += "\"role\":\"assistant\"";
+        need_comma = true;
+    }
+    if (!delta_content.empty()) {
+        if (need_comma) delta += ",";
+        delta += "\"content\":\"" + json_escape(delta_content) + "\"";
+    }
+    delta += "}";
+    std::string fr = finish_reason.empty() ? "null" : ("\"" + json_escape(finish_reason) + "\"");
+    return std::string("data: {\"id\":\"") + json_escape(id) +
+        "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
+        ",\"model\":\"" + json_escape(model) +
+        "\",\"choices\":[{\"index\":0,\"delta\":" + delta +
+        ",\"finish_reason\":" + fr + "}]}\n\n";
+}
+
+struct HttpRequest {
+    std::string method;
+    std::string path;
+    std::string body;
+};
+
+class SocketWriter {
+public:
+#ifdef _WIN32
+    using SocketHandle = SOCKET;
+#else
+    using SocketHandle = int;
+#endif
+    explicit SocketWriter(SocketHandle fd) : fd_(fd) {}
+
+    bool send_all(const char* data, size_t len) const {
+        size_t sent = 0;
+        while (sent < len) {
+#ifdef _WIN32
+            int n = ::send(fd_, data + sent, (int)(len - sent), 0);
+#else
+            ssize_t n = ::send(fd_, data + sent, len - sent, 0);
+#endif
+            if (n <= 0) return false;
+            sent += (size_t)n;
+        }
+        return true;
+    }
+
+    bool send_str(const std::string& s) const {
+        return send_all(s.data(), s.size());
+    }
+
+    bool send_json(int status, const char* status_text, const std::string& json) const {
+        std::string hdr =
+            "HTTP/1.1 " + std::to_string(status) + " " + status_text + "\r\n"
+            "Content-Type: application/json; charset=utf-8\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+            "Content-Length: " + std::to_string(json.size()) + "\r\n"
+            "Connection: close\r\n\r\n";
+        return send_str(hdr) && send_str(json);
+    }
+
+    bool send_cors_preflight() const {
+        const std::string hdr =
+            "HTTP/1.1 204 No Content\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+            "Content-Length: 0\r\n"
+            "Connection: close\r\n\r\n";
+        return send_str(hdr);
+    }
+
+    bool begin_sse() const {
+        const std::string hdr =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream; charset=utf-8\r\n"
+            "Cache-Control: no-cache\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+            "Connection: close\r\n\r\n";
+        return send_str(hdr);
+    }
+
+private:
+    SocketHandle fd_;
+};
+
+inline bool parse_http_request(const std::string& raw, HttpRequest& out, size_t& header_end, size_t& content_length) {
+    size_t sep = raw.find("\r\n\r\n");
+    if (sep == std::string::npos) return false;
+    header_end = sep + 4;
+    size_t line_end = raw.find("\r\n");
+    if (line_end == std::string::npos) return false;
+    std::string req_line = raw.substr(0, line_end);
+    size_t sp1 = req_line.find(' ');
+    if (sp1 == std::string::npos) return false;
+    size_t sp2 = req_line.find(' ', sp1 + 1);
+    if (sp2 == std::string::npos) return false;
+    out.method = req_line.substr(0, sp1);
+    out.path   = req_line.substr(sp1 + 1, sp2 - sp1 - 1);
+    size_t qpos = out.path.find('?');
+    if (qpos != std::string::npos) out.path.resize(qpos);
+
+    content_length = 0;
+    size_t pos = line_end + 2;
+    while (pos < sep) {
+        size_t nl = raw.find("\r\n", pos);
+        if (nl == std::string::npos || nl > sep) break;
+        std::string line = raw.substr(pos, nl - pos);
+        size_t colon = line.find(':');
+        if (colon != std::string::npos) {
+            std::string key = line.substr(0, colon);
+            for (char& ch : key) ch = (char)std::tolower((unsigned char)ch);
+            if (key == "content-length") {
+                content_length = (size_t)std::strtoull(line.c_str() + colon + 1, nullptr, 10);
+            }
+        }
+        pos = nl + 2;
+    }
+    return true;
+}
+
+class HttpServer {
+public:
+    using Handler = std::function<void(const HttpRequest&, const SocketWriter&)>;
+
+    static int serve(const std::string& host, int port, const Handler& handler) {
+#ifdef _WIN32
+        WSADATA wsa{};
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+            std::fprintf(stderr, "[HTTP] WSAStartup failed\n");
+            return -1;
+        }
+        SOCKET listen_fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listen_fd == INVALID_SOCKET) {
+            std::fprintf(stderr, "[HTTP] socket() failed\n");
+            WSACleanup();
+            return -1;
+        }
+        BOOL opt = TRUE;
+        ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
+#else
+        int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (listen_fd < 0) {
+            std::fprintf(stderr, "[HTTP] socket() failed\n");
+            return -1;
+        }
+        int opt = 1;
+        ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+#endif
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons((uint16_t)port);
+        if (host.empty() || host == "0.0.0.0") {
+            addr.sin_addr.s_addr = INADDR_ANY;
+        } else {
+            if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
+                addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            }
+        }
+        if (::bind(listen_fd, (sockaddr*)&addr, sizeof(addr)) != 0) {
+            std::fprintf(stderr, "[HTTP] bind(%s:%d) failed\n", host.c_str(), port);
+#ifdef _WIN32
+            ::closesocket(listen_fd);
+            WSACleanup();
+#else
+            ::close(listen_fd);
+#endif
+            return -2;
+        }
+        if (::listen(listen_fd, 16) != 0) {
+            std::fprintf(stderr, "[HTTP] listen() failed\n");
+#ifdef _WIN32
+            ::closesocket(listen_fd);
+            WSACleanup();
+#else
+            ::close(listen_fd);
+#endif
+            return -3;
+        }
+
+        std::printf("[HTTP] Magatama OpenAI-compatible server listening on http://%s:%d\n"
+                    "  Endpoints: GET /health | GET /v1/models | POST /v1/chat/completions (stream & non-stream)\n",
+                    host.c_str(), port);
+        std::fflush(stdout);
+
+        for (;;) {
+            sockaddr_in cli{};
+#ifdef _WIN32
+            int cli_len = sizeof(cli);
+            SOCKET cfd = ::accept(listen_fd, (sockaddr*)&cli, &cli_len);
+            if (cfd == INVALID_SOCKET) continue;
+#else
+            socklen_t cli_len = sizeof(cli);
+            int cfd = ::accept(listen_fd, (sockaddr*)&cli, &cli_len);
+            if (cfd < 0) continue;
+#endif
+            std::string raw;
+            raw.reserve(4096);
+            char buf[4096];
+            HttpRequest req;
+            size_t header_end = 0;
+            size_t content_len = 0;
+            bool headers_ready = false;
+            constexpr size_t kMaxReqBytes = 4u * 1024u * 1024u;
+
+            while (raw.size() < kMaxReqBytes) {
+#ifdef _WIN32
+                int n = ::recv(cfd, buf, sizeof(buf), 0);
+#else
+                ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+#endif
+                if (n <= 0) break;
+                raw.append(buf, (size_t)n);
+                if (!headers_ready) {
+                    headers_ready = parse_http_request(raw, req, header_end, content_len);
+                }
+                if (headers_ready && raw.size() >= header_end + content_len) break;
+            }
+
+            SocketWriter writer(cfd);
+            if (headers_ready) {
+                if (content_len > 0 && raw.size() >= header_end) {
+                    size_t avail = raw.size() - header_end;
+                    req.body = raw.substr(header_end, (avail < content_len) ? avail : content_len);
+                }
+                if (req.method == "OPTIONS") {
+                    writer.send_cors_preflight();
+                } else {
+                    handler(req, writer);
+                }
+            } else {
+                writer.send_json(400, "Bad Request", "{\"error\":{\"message\":\"Malformed HTTP request\"}}");
+            }
+#ifdef _WIN32
+            ::closesocket(cfd);
+#else
+            ::close(cfd);
+#endif
+        }
+        return 0;
+    }
+};
+
+} // namespace http
+} // namespace magatama

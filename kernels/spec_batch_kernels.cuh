@@ -546,10 +546,26 @@ __global__ void full_attn_qknorm_rope_cache_batch_kernel(
     }
 }
 
+__device__ __forceinline__ float2 mgtm_unpack_half2_u32(uint32_t bits) {
+    half2 h2 = __halves2half2(
+        __ushort_as_half(static_cast<unsigned short>(bits & 0xFFFFu)),
+        __ushort_as_half(static_cast<unsigned short>(bits >> 16))
+    );
+    return __half22float2(h2);
+}
+
+__device__ __forceinline__ int8_t mgtm_quant_q8_elem(float v, float inv_sc) {
+    int q = __float2int_rn(v * inv_sc);
+    q = max(-127, min(127, q));
+    return static_cast<int8_t>(q);
+}
+
+// Vectorized 128-bit (float4/uint4 = 8 halfs/lane) Full Attention batched decode
+// Grid: dim3(16, M), Block: 32 threads (1 warp -> 0 __syncthreads() in KV loop)
 __global__ void full_attn_decode_batch_kernel(
     const float* __restrict__ q_and_gate, // [M, 16, 2, 256]
-    const half* __restrict__ k_cache,
-    const half* __restrict__ v_cache,
+    const half* __restrict__ k_cache,     // [max_ctx, 4, 256] (512B aligned per head)
+    const half* __restrict__ v_cache,     // [max_ctx, 4, 256] (512B aligned per head)
     int8_t* __restrict__ x_q8,            // [M, 4096]
     float* __restrict__ x_s,              // [M, 4096 / group_size]
     int group_size,
@@ -558,60 +574,94 @@ __global__ void full_attn_decode_batch_kernel(
     const int qh = blockIdx.x;
     const int m = blockIdx.y;
     const int seq_len = (*d_pos) + m + 1;
-    const int d = threadIdx.x; // 0..255
+    const int lane = threadIdx.x; // 0..31 -> 8 contiguous dims per lane
     const int kh = qh >> 2;
     const int ng = 4096 / group_size;
 
-    __shared__ float ssum[2][8];
-    __shared__ float smax[8];
-    const float* qg = q_and_gate + (size_t)m * 8192 + qh * 512;
-    const float q_d = qg[d];
-    const float gate_d = qg[256 + d];
+    const float4* qg4 = reinterpret_cast<const float4*>(q_and_gate + (size_t)m * 8192 + qh * 512);
+    const float4 qv0 = __ldg(qg4 + lane * 2);
+    const float4 qv1 = __ldg(qg4 + lane * 2 + 1);
     const float scale = 0.0625f;
 
     float m_max = -1e30f;
     float l_sum = 0.0f;
-    float acc = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
 
     for (int t = 0; t < seq_len; ++t) {
-        const int buf = t & 1;
-        size_t off = ((size_t)t * 4 + kh) * 256 + d;
-        float k_d = __half2float(__ldg(k_cache + off));
-        float dot = warp_reduce_sum(q_d * k_d);
-        if ((d & 31) == 0) ssum[buf][d >> 5] = dot;
-        __syncthreads();
+        const size_t base = ((size_t)t * 4 + kh) * 256;
+        const uint4 ku = __ldg(reinterpret_cast<const uint4*>(k_cache + base) + lane);
+        const float2 k0 = mgtm_unpack_half2_u32(ku.x);
+        const float2 k1 = mgtm_unpack_half2_u32(ku.y);
+        const float2 k2 = mgtm_unpack_half2_u32(ku.z);
+        const float2 k3 = mgtm_unpack_half2_u32(ku.w);
 
-        float s = ((ssum[buf][0] + ssum[buf][1]) + (ssum[buf][2] + ssum[buf][3]))
-                + ((ssum[buf][4] + ssum[buf][5]) + (ssum[buf][6] + ssum[buf][7]));
-        float score = s * scale;
+        float dot = qv0.x * k0.x + qv0.y * k0.y + qv0.z * k1.x + qv0.w * k1.y
+                  + qv1.x * k2.x + qv1.y * k2.y + qv1.z * k3.x + qv1.w * k3.y;
+        dot = warp_reduce_sum(dot);
+        float score = __shfl_sync(0xffffffffu, dot, 0) * scale;
+
         float m_new = fmaxf(m_max, score);
         float exp_old = expf(m_max - m_new);
         float exp_new = expf(score - m_new);
-        float v_d = __half2float(__ldg(v_cache + off));
 
-        acc = acc * exp_old + exp_new * v_d;
+        const uint4 vu = __ldg(reinterpret_cast<const uint4*>(v_cache + base) + lane);
+        const float2 v0 = mgtm_unpack_half2_u32(vu.x);
+        const float2 v1 = mgtm_unpack_half2_u32(vu.y);
+        const float2 v2 = mgtm_unpack_half2_u32(vu.z);
+        const float2 v3 = mgtm_unpack_half2_u32(vu.w);
+
+        a0 = a0 * exp_old + exp_new * v0.x;
+        a1 = a1 * exp_old + exp_new * v0.y;
+        a2 = a2 * exp_old + exp_new * v1.x;
+        a3 = a3 * exp_old + exp_new * v1.y;
+        a4 = a4 * exp_old + exp_new * v2.x;
+        a5 = a5 * exp_old + exp_new * v2.y;
+        a6 = a6 * exp_old + exp_new * v3.x;
+        a7 = a7 * exp_old + exp_new * v3.y;
         l_sum = l_sum * exp_old + exp_new;
         m_max = m_new;
     }
 
-    float out_val = (acc / l_sum) * (1.0f / (1.0f + expf(-gate_d)));
-    float amax = warp_reduce_max(fabsf(out_val));
-    if ((d & 31) == 0) smax[d >> 5] = amax;
-    __syncthreads();
-    float sc;
+    const float inv_l = 1.0f / l_sum;
+    const float4 gv0 = __ldg(qg4 + 64 + lane * 2);
+    const float4 gv1 = __ldg(qg4 + 64 + lane * 2 + 1);
+    float o0 = (a0 * inv_l) / (1.0f + expf(-gv0.x));
+    float o1 = (a1 * inv_l) / (1.0f + expf(-gv0.y));
+    float o2 = (a2 * inv_l) / (1.0f + expf(-gv0.z));
+    float o3 = (a3 * inv_l) / (1.0f + expf(-gv0.w));
+    float o4 = (a4 * inv_l) / (1.0f + expf(-gv1.x));
+    float o5 = (a5 * inv_l) / (1.0f + expf(-gv1.y));
+    float o6 = (a6 * inv_l) / (1.0f + expf(-gv1.z));
+    float o7 = (a7 * inv_l) / (1.0f + expf(-gv1.w));
+
+    float amax = fmaxf(
+        fmaxf(fmaxf(fabsf(o0), fabsf(o1)), fmaxf(fabsf(o2), fabsf(o3))),
+        fmaxf(fmaxf(fabsf(o4), fabsf(o5)), fmaxf(fabsf(o6), fabsf(o7)))
+    );
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
     if (group_size == 128) {
-        int sub = d >> 7;
-        float mx = fmaxf(fmaxf(smax[sub * 4 + 0], smax[sub * 4 + 1]),
-                         fmaxf(smax[sub * 4 + 2], smax[sub * 4 + 3]));
-        sc = fmaxf(mx / 127.0f, 1e-8f);
-        if ((d & 127) == 0) x_s[m * ng + qh * 2 + sub] = sc;
-    } else {
-        int sub = d >> 6;
-        float mx = fmaxf(smax[sub * 2 + 0], smax[sub * 2 + 1]);
-        sc = fmaxf(mx / 127.0f, 1e-8f);
-        if ((d & 63) == 0) x_s[m * ng + qh * 4 + sub] = sc;
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
     }
-    int q = __float2int_rn(out_val / sc);
-    q = max(-127, min(127, q));
-    x_q8[m * 4096 + qh * 256 + d] = (int8_t)q;
+    const float sc = fmaxf(amax / 127.0f, 1e-8f);
+    if (group_size == 128) {
+        if ((lane & 15) == 0) x_s[m * ng + qh * 2 + (lane >> 4)] = sc;
+    } else {
+        if ((lane & 7) == 0) x_s[m * ng + qh * 4 + (lane >> 3)] = sc;
+    }
+
+    const float inv_sc = 1.0f / sc;
+    char4 c0 = make_char4(
+        mgtm_quant_q8_elem(o0, inv_sc), mgtm_quant_q8_elem(o1, inv_sc),
+        mgtm_quant_q8_elem(o2, inv_sc), mgtm_quant_q8_elem(o3, inv_sc)
+    );
+    char4 c1 = make_char4(
+        mgtm_quant_q8_elem(o4, inv_sc), mgtm_quant_q8_elem(o5, inv_sc),
+        mgtm_quant_q8_elem(o6, inv_sc), mgtm_quant_q8_elem(o7, inv_sc)
+    );
+    char4* out4 = reinterpret_cast<char4*>(x_q8 + m * 4096 + qh * 256);
+    out4[lane * 2] = c0;
+    out4[lane * 2 + 1] = c1;
 }
