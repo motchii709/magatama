@@ -84,7 +84,8 @@ def main():
         sha = hashlib.sha256(raw).digest()
         descs.append(TENSOR_DESC_STRUCT.pack(
             noff, nlen, int(dt), len(shape), int(MgtmLocation.DEVICE_VRAM),
-            int(MgtmTensorRole.BODY), dtype_group_size(dt), 0, -1,
+            int(MgtmTensorRole.BODY), dtype_group_size(dt),
+            int(MgtmTensorFlags.ROW_MAJOR | MgtmTensorFlags.HAS_SHA256), -1,
             s4[0], s4[1], s4[2], s4[3], off, len(raw), pad, sha, b"\x00" * 16
         ))
 
@@ -92,35 +93,50 @@ def main():
     host_off = vram_off + vram_size
     file_size = host_off
 
+    hdr_flags = int(MgtmHeaderFlags.HAS_MTP | MgtmHeaderFlags.HAS_TENSOR_SHA256)
+    dir_bytes = b"".join(descs)
+
     hdr_zero = HEADER_STRUCT.pack(
-        MGTM_MAGIC, MGTM_FORMAT_VERSION, MGTM_HEADER_SIZE, 1,
+        MGTM_MAGIC, MGTM_FORMAT_VERSION, MGTM_HEADER_SIZE, hdr_flags,
         len(tensors), file_size, meta_off, len(meta), dir_off, dir_size,
         str_off, len(strtab), vram_off, vram_size, host_off, 0,
         b"\x00" * 32, b"\x00" * 32, b"\x00" * 80
     )
+    # Issue #49: Stage 1 header_meta_sha256 = SHA256(header[0:112] || meta || dir || strtab)
+    hsha = hashlib.sha256(hdr_zero[0:112] + meta + dir_bytes + bytes(strtab)).digest()
+    hdr_stage2 = HEADER_STRUCT.pack(
+        MGTM_MAGIC, MGTM_FORMAT_VERSION, MGTM_HEADER_SIZE, hdr_flags,
+        len(tensors), file_size, meta_off, len(meta), dir_off, dir_size,
+        str_off, len(strtab), vram_off, vram_size, host_off, 0,
+        hsha, b"\x00" * 32, b"\x00" * 80
+    )
+
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     buf = bytearray(file_size)
-    buf[0:MGTM_HEADER_SIZE] = hdr_zero
+    buf[0:MGTM_HEADER_SIZE] = hdr_stage2
     buf[meta_off:meta_off + len(meta)] = meta
-    pos = dir_off
-    for d in descs:
-        buf[pos:pos + MGTM_TENSOR_DESC_SIZE] = d
-        pos += MGTM_TENSOR_DESC_SIZE
+    buf[dir_off:dir_off + len(dir_bytes)] = dir_bytes
     buf[str_off:str_off + len(strtab)] = strtab
     buf[vram_off:vram_off + vram_size] = vram_buf
 
-    hsha = hashlib.sha256(buf[0:MGTM_HEADER_SIZE]).digest()
-    fsha = hashlib.sha256(buf[MGTM_HEADER_SIZE:]).digest()
+    # Stage 3 file_sha256 = SHA256(entire file with header[144:176] zeroed)
+    fsha = hashlib.sha256(buf).digest()
     hdr_final = HEADER_STRUCT.pack(
-        MGTM_MAGIC, MGTM_FORMAT_VERSION, MGTM_HEADER_SIZE, 1,
+        MGTM_MAGIC, MGTM_FORMAT_VERSION, MGTM_HEADER_SIZE, hdr_flags,
         len(tensors), file_size, meta_off, len(meta), dir_off, dir_size,
         str_off, len(strtab), vram_off, vram_size, host_off, 0,
         hsha, fsha, b"\x00" * 80
     )
     buf[0:MGTM_HEADER_SIZE] = hdr_final
     out_path.write_bytes(buf)
-    print(f"Wrote {out_path} ({file_size/1048576:.2f} MiB, {len(tensors)} tensors) in {time.perf_counter()-t0:.2f}s")
+
+    # Round-trip self-check
+    chk_h = hashlib.sha256(bytes(buf[0:112]) + bytes(buf[meta_off:meta_off+len(meta)]) + bytes(buf[dir_off:dir_off+dir_size]) + bytes(buf[str_off:str_off+len(strtab)])).digest()
+    chk_f = hashlib.sha256(bytes(buf[0:144]) + b"\x00" * 32 + bytes(buf[176:])).digest()
+    if chk_h != hsha or chk_f != fsha:
+        raise RuntimeError("MGTM SHA-256 self-check failed")
+    print(f"Wrote {out_path} ({file_size/1048576:.2f} MiB, {len(tensors)} tensors, SHA256 verified) in {time.perf_counter()-t0:.2f}s")
 
 if __name__ == "__main__":
     main()

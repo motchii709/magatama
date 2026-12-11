@@ -234,6 +234,20 @@ fn main() {
                     );
                     println!("  file_sha256: {}", hex_encode(&rep.header.file_sha256));
                     if !is_verify {
+                        let mut flag_names = Vec::new();
+                        let fl = rep.header.flags;
+                        if fl & (1 << 0) != 0 { flag_names.push("HAS_HOST_EMBED"); }
+                        if fl & (1 << 1) != 0 { flag_names.push("VISION_EXCLUDED"); }
+                        if fl & (1 << 2) != 0 { flag_names.push("HAS_TENSOR_SHA256"); }
+                        if fl & (1 << 3) != 0 { flag_names.push("HAS_MTP_HEAD"); }
+                        if fl & (1 << 4) != 0 { flag_names.push("GSQ_RCO_CALIBRATED"); }
+                        let rco_count = rep.tensors.iter().filter(|t| (t.tensor_flags & (1 << 2)) != 0).count();
+                        println!(
+                            "  flags: 0x{:08x} [{}] (rco_applied_tensors={})",
+                            fl,
+                            if flag_names.is_empty() { "NONE".to_string() } else { flag_names.join("|") },
+                            rco_count
+                        );
                         println!("  metadata: {}", rep.metadata_json);
                         for t in &rep.tensors {
                             let nd = (t.ndim as usize).min(4);

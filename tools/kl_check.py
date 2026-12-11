@@ -8,8 +8,10 @@ Row-chunked streaming (<= 16,384 rows / ~256 MiB peak) so 1B-param vocab tensors
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import struct
 import sys
 import time
 from collections import defaultdict
@@ -18,6 +20,7 @@ from typing import Dict, List, Tuple
 
 import numpy as np
 
+from mgtm_convert_common import compute_file_sha256_streaming, format_header_flags
 from mgtm_format import (
     HEADER_STRUCT,
     MGTM_HEADER_SIZE,
@@ -25,42 +28,117 @@ from mgtm_format import (
     MGTM_TENSOR_DESC_SIZE,
     TENSOR_DESC_STRUCT,
     MgtmDtype,
+    MgtmHeaderFlags,
+    MgtmTensorFlags,
+    calc_tensor_bytes,
     dtype_bytes_per_group,
     dtype_group_size,
 )
 
+# Per-dtype minimum acceptance thresholds for Gate 4:
+#   (min_cos_w, min_out_cos, max_rel_l2)
+DTYPE_THRESHOLDS: Dict[str, Tuple[float, float, float]] = {
+    "FP32":    (0.9999, 0.9999, 0.01),
+    "FP16":    (0.9990, 0.9990, 0.02),
+    "BF16":    (0.9990, 0.9990, 0.03),
+    "Q8_0":    (0.9990, 0.9990, 0.03),
+    "Q4_DP4A": (0.9850, 0.9850, 0.20),
+    "Q3_DP4A": (0.9500, 0.9500, 0.35),
+    "Q2_DP4A": (0.8500, 0.8500, 0.58),
+}
 
-def parse_mgtm_index(mgtm_path: Path) -> Tuple[dict, List[dict]]:
+
+def parse_mgtm_index(mgtm_path: Path, verify_file_sha: bool = True) -> Tuple[dict, List[dict], int]:
+    """Parse and cryptographically verify a `.mgtm` v1 file (Stages 1-3 + bounds)."""
+    actual_size = mgtm_path.stat().st_size
+    if actual_size < MGTM_HEADER_SIZE:
+        raise ValueError(f"Truncated .mgtm file: {actual_size} < {MGTM_HEADER_SIZE}")
     with open(mgtm_path, "rb") as f:
-        hdr = HEADER_STRUCT.unpack(f.read(MGTM_HEADER_SIZE))
+        hdr_raw = f.read(MGTM_HEADER_SIZE)
+        hdr = HEADER_STRUCT.unpack(hdr_raw)
         magic, ver, hsize, flags, tcount, fsize = hdr[0:6]
         meta_off, meta_sz, dir_off, dir_sz, str_off, str_sz = hdr[6:12]
+        vram_off, vram_sz, host_off, host_sz = hdr[12:16]
+        header_meta_sha, file_sha = hdr[16], hdr[17]
         if magic != MGTM_MAGIC or ver != 1 or hsize != MGTM_HEADER_SIZE:
-            raise ValueError(f"Invalid .mgtm header: magic={magic!r} ver={ver}")
+            raise ValueError(f"Invalid .mgtm header: magic={magic!r} ver={ver} hsize={hsize}")
+        if fsize != actual_size:
+            raise ValueError(f"File size mismatch: header={fsize} actual={actual_size}")
+        if dir_sz != tcount * MGTM_TENSOR_DESC_SIZE:
+            raise ValueError(f"Directory size mismatch: dir_sz={dir_sz} expected={tcount * MGTM_TENSOR_DESC_SIZE}")
+        for label, off, sz in [
+            ("metadata", meta_off, meta_sz),
+            ("directory", dir_off, dir_sz),
+            ("strtab", str_off, str_sz),
+            ("vram", vram_off, vram_sz),
+            ("host", host_off, host_sz),
+        ]:
+            if off > fsize or sz > fsize or off + sz > fsize:
+                raise ValueError(f"Section {label} out of bounds: off={off} sz={sz} fsize={fsize}")
+
         f.seek(meta_off)
-        meta = json.loads(f.read(meta_sz).decode("utf-8"))
+        meta_bytes = f.read(meta_sz)
         f.seek(str_off)
         strtab = f.read(str_sz)
         f.seek(dir_off)
         dir_raw = f.read(dir_sz)
 
+        # Stage 1: header_meta_sha256
+        hdr_prefix = struct.pack(
+            "<8sIIIIQQQQQQQQQQQ",
+            magic, ver, hsize, flags, tcount, fsize,
+            meta_off, meta_sz, dir_off, dir_sz, str_off, str_sz,
+            vram_off, vram_sz, host_off, host_sz,
+        )
+        h_meta = hashlib.sha256()
+        h_meta.update(hdr_prefix)
+        h_meta.update(meta_bytes)
+        h_meta.update(dir_raw)
+        h_meta.update(strtab)
+        if h_meta.digest() != header_meta_sha:
+            raise ValueError(
+                f"Stage 1 header_meta_sha256 mismatch: expected={header_meta_sha.hex()[:16]} got={h_meta.digest().hex()[:16]}"
+            )
+
+        # Stage 3: full-file SHA-256 (with file_sha256 field zeroed)
+        if verify_file_sha:
+            calc_file_sha = compute_file_sha256_streaming(f, fsize)
+            if calc_file_sha != file_sha:
+                raise ValueError(
+                    f"Stage 3 file_sha256 mismatch: expected={file_sha.hex()[:16]} got={calc_file_sha.hex()[:16]}"
+                )
+
+    meta = json.loads(meta_bytes.decode("utf-8"))
     tensors = []
     for i in range(tcount):
         rec = TENSOR_DESC_STRUCT.unpack_from(dir_raw, i * MGTM_TENSOR_DESC_SIZE)
         noff, nlen, dtype_id, ndim, loc, role, gsz, tflags, layer_idx = rec[0:9]
+        if ndim < 1 or ndim > 4:
+            raise ValueError(f"Tensor #{i} invalid ndim={ndim}")
+        if noff + nlen > len(strtab):
+            raise ValueError(f"Tensor #{i} name out of strtab bounds")
         shape = tuple(int(d) for d in rec[9:13][:ndim])
         doff, dbytes, padded = rec[13:16]
+        tsha = rec[16]
+        dt = MgtmDtype(dtype_id)
+        if doff > fsize or dbytes > fsize or doff + dbytes > fsize or padded < dbytes or doff + padded > fsize:
+            raise ValueError(f"Tensor #{i} data out of bounds: off={doff} bytes={dbytes} padded={padded} fsize={fsize}")
+        expected_bytes = calc_tensor_bytes(dt, shape)
+        if dbytes != expected_bytes:
+            raise ValueError(f"Tensor #{i} byte size mismatch: desc={dbytes} expected={expected_bytes} ({dt.name} {shape})")
         tensors.append({
             "name": strtab[noff : noff + nlen].decode("utf-8"),
-            "dtype": MgtmDtype(dtype_id),
+            "dtype": dt,
             "shape": shape,
             "location": loc,
             "role": role,
+            "flags": tflags,
             "layer_index": layer_idx,
             "data_offset": doff,
             "data_bytes": dbytes,
+            "sha256": tsha,
         })
-    return meta, tensors
+    return meta, tensors, flags
 
 
 def unpack_mgtm_tensor(raw: bytes, dtype: MgtmDtype, shape: Tuple[int, ...]) -> np.ndarray:
@@ -136,6 +214,32 @@ def unpack_mgtm_row_slice(fm, t: dict, r0: int, r1: int) -> np.ndarray:
             for lane in range(4):
                 q8[:, sub, lane] = ((words >> (lane * 8 + sub * 4)) & 0xF).astype(np.float32)
         return ((2.0 * q8.reshape(rcount * g_row, 128) - 15.0) * s).reshape(rcount, cols)
+    if dt == MgtmDtype.Q3_DP4A:
+        w_row, g_row = cols // 16, cols // 128
+        fm.seek(base + r0 * w_row * 4)
+        ql = np.frombuffer(fm.read(rcount * w_row * 4), dtype=np.uint32)
+        fm.seek(base + rows * w_row * 4 + r0 * w_row * 2)
+        qh = np.frombuffer(fm.read(rcount * w_row * 2), dtype=np.uint16)
+        fm.seek(base + rows * w_row * 6 + r0 * g_row * 2)
+        s = np.frombuffer(fm.read(rcount * g_row * 2), dtype=np.float16).astype(np.float32)[:, None]
+        q16 = np.empty((rcount * w_row, 4, 4), dtype=np.float32)
+        for sub in range(4):
+            for lane in range(4):
+                lo = (ql >> (lane * 8 + sub * 2)) & 0x3
+                hi = (qh >> (sub * 4 + lane)) & 0x1
+                q16[:, sub, lane] = (lo | (hi << 2)).astype(np.float32)
+        return ((2.0 * q16.reshape(rcount * g_row, 128) - 7.0) * s).reshape(rcount, cols)
+    if dt == MgtmDtype.Q2_DP4A:
+        w_row, g_row = cols // 16, cols // 64
+        fm.seek(base + r0 * w_row * 4)
+        words = np.frombuffer(fm.read(rcount * w_row * 4), dtype=np.uint32)
+        fm.seek(base + rows * w_row * 4 + r0 * g_row * 2)
+        s = np.frombuffer(fm.read(rcount * g_row * 2), dtype=np.float16).astype(np.float32)[:, None]
+        q16 = np.empty((rcount * w_row, 4, 4), dtype=np.float32)
+        for sub in range(4):
+            for lane in range(4):
+                q16[:, sub, lane] = ((words >> (lane * 8 + sub * 2)) & 0x3).astype(np.float32)
+        return ((2.0 * q16.reshape(rcount * g_row, 64) - 3.0) * s).reshape(rcount, cols)
     raise ValueError(f"Row-slice unpack not implemented for {dt.name}")
 
 
@@ -172,7 +276,32 @@ def run_self_test() -> int:
     return 0
 
 
-def run_real_check(bf16_dir: Path, mgtm_path: Path, device_str: str, max_per_dtype: int) -> int:
+def _verify_tensor_sha256(fm, t: dict) -> None:
+    if not (t["flags"] & int(MgtmTensorFlags.HAS_SHA256)):
+        return
+    fm.seek(t["data_offset"])
+    h = hashlib.sha256()
+    rem = t["data_bytes"]
+    while rem > 0:
+        buf = fm.read(min(4 * 1024 * 1024, rem))
+        if not buf:
+            raise ValueError(f"Unexpected EOF while hashing tensor {t['name']}")
+        h.update(buf)
+        rem -= len(buf)
+    if h.digest() != t["sha256"]:
+        raise ValueError(
+            f"Stage 2 tensor SHA-256 mismatch for {t['name']}: "
+            f"expected={t['sha256'].hex()[:16]} got={h.digest().hex()[:16]}"
+        )
+
+
+def run_real_check(
+    bf16_dir: Path,
+    mgtm_path: Path,
+    device_str: str,
+    max_per_dtype: int,
+    verify_file_sha: bool = True,
+) -> int:
     import torch
     from safetensors import safe_open
 
@@ -181,8 +310,17 @@ def run_real_check(bf16_dir: Path, mgtm_path: Path, device_str: str, max_per_dty
     with open(bf16_dir / "model.safetensors.index.json", "r", encoding="utf-8") as f:
         weight_map: Dict[str, str] = json.load(f)["weight_map"]
 
-    meta, tensors = parse_mgtm_index(mgtm_path)
-    print(f"Device: {device} | Model: {meta.get('model_name', 'unknown')} | Tensors: {len(tensors)}", flush=True)
+    try:
+        meta, tensors, hdr_flags = parse_mgtm_index(mgtm_path, verify_file_sha=verify_file_sha)
+    except ValueError as exc:
+        print(f"[GATE 4 FAIL] Integrity check failed: {exc}", file=sys.stderr, flush=True)
+        return 1
+
+    print(
+        f"Device: {device} | Model: {meta.get('model_name', 'unknown')} | "
+        f"Tensors: {len(tensors)} | Flags: {format_header_flags(hdr_flags)}",
+        flush=True,
+    )
 
     by_dtype: Dict[MgtmDtype, List[dict]] = defaultdict(list)
     for t in tensors:
@@ -200,6 +338,7 @@ def run_real_check(bf16_dir: Path, mgtm_path: Path, device_str: str, max_per_dty
 
     shard_handles = {}
     stats_by_dtype: Dict[str, List[dict]] = defaultdict(list)
+    violations: List[str] = []
     lm_head_report = None
     gen = torch.Generator(device=device).manual_seed(2026)
 
@@ -208,13 +347,23 @@ def run_real_check(bf16_dir: Path, mgtm_path: Path, device_str: str, max_per_dty
             name = t["name"]
             if name not in weight_map:
                 continue
+            try:
+                _verify_tensor_sha256(fm, t)
+            except ValueError as exc:
+                violations.append(str(exc))
+                continue
             shard_name = weight_map[name]
             if shard_name not in shard_handles:
                 shard_handles[shard_name] = safe_open(str(bf16_dir / shard_name), framework="pt", device="cpu")
             sh = shard_handles[shard_name]
 
             # Row-chunked path for huge vocab matrices (embed_tokens / lm_head)
-            if len(t["shape"]) == 2 and t["shape"][0] > 32768 and t["dtype"] in (MgtmDtype.Q8_0, MgtmDtype.Q4_DP4A):
+            if len(t["shape"]) == 2 and t["shape"][0] > 32768 and t["dtype"] in (
+                MgtmDtype.Q8_0,
+                MgtmDtype.Q4_DP4A,
+                MgtmDtype.Q3_DP4A,
+                MgtmDtype.Q2_DP4A,
+            ):
                 rows, cols = t["shape"]
                 chunk = 16384
                 sl = sh.get_slice(name)
@@ -272,6 +421,16 @@ def run_real_check(bf16_dir: Path, mgtm_path: Path, device_str: str, max_per_dty
             stats_by_dtype[t["dtype"].name].append({
                 "name": name, "cos_w": cos_w, "out_cos": out_cos, "rel_l2": rel_l2, "snr_db": snr_db
             })
+            thresh = DTYPE_THRESHOLDS.get(t["dtype"].name)
+            if thresh is not None:
+                min_cw, min_oc, max_l2 = thresh
+                if not (math.isfinite(cos_w) and math.isfinite(out_cos) and math.isfinite(rel_l2)):
+                    violations.append(f"{name} ({t['dtype'].name}): non-finite metric")
+                elif cos_w < min_cw or out_cos < min_oc or rel_l2 > max_l2:
+                    violations.append(
+                        f"{name} ({t['dtype'].name}): cos_w={cos_w:.4f} (min {min_cw}), "
+                        f"out_cos={out_cos:.4f} (min {min_oc}), rel_l2={rel_l2:.4f} (max {max_l2})"
+                    )
 
     elapsed = time.perf_counter() - t0
     print(f"\n=== Gate 4 Fidelity Summary ({elapsed:.2f}s, {sum(len(v) for v in stats_by_dtype.values())} tensors checked) ===", flush=True)
@@ -290,7 +449,18 @@ def run_real_check(bf16_dir: Path, mgtm_path: Path, device_str: str, max_per_dty
             f"KL={lm_head_report['kl']:.6f} | Top-1={lm_head_report['top1']*100:.2f}% | Top-5={lm_head_report['top5']*100:.2f}%",
             flush=True,
         )
-    print("[GATE 4 PASS] Real-model .mgtm v1 fidelity verified on hardware.", flush=True)
+        if not math.isfinite(lm_head_report["kl"]) or lm_head_report["kl"] > 2.5:
+            violations.append(f"LM_HEAD KL={lm_head_report['kl']:.4f} exceeds limit 2.5")
+
+    if violations:
+        print(f"\n[GATE 4 FAIL] {len(violations)} violation(s) detected:", file=sys.stderr, flush=True)
+        for v in violations[:20]:
+            print(f"  - {v}", file=sys.stderr, flush=True)
+        return 1
+    if not stats_by_dtype:
+        print("[GATE 4 FAIL] No matching tensors were verified.", file=sys.stderr, flush=True)
+        return 1
+    print("[GATE 4 PASS] Real-model .mgtm v1 integrity & fidelity verified on hardware.", flush=True)
     return 0
 
 
@@ -301,12 +471,13 @@ def main() -> int:
     ap.add_argument("--mgtm", type=Path)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--max-per-dtype", type=int, default=16, help="Max tensors per dtype (0=all)")
+    ap.add_argument("--skip-file-sha", action="store_true", help="Skip Stage 3 full-file SHA-256 (still checks Stage 1 & Stage 2)")
     args = ap.parse_args()
     if args.self_test:
         return run_self_test()
     if not args.bf16_dir or not args.mgtm:
         ap.error("--bf16-dir and --mgtm are required unless --self-test is set")
-    return run_real_check(args.bf16_dir, args.mgtm, args.device, args.max_per_dtype)
+    return run_real_check(args.bf16_dir, args.mgtm, args.device, args.max_per_dtype, verify_file_sha=not args.skip_file_sha)
 
 
 if __name__ == "__main__":

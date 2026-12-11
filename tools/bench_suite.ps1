@@ -117,22 +117,34 @@ function Parse-BenchMetrics {
     $genTokens  = $null
     $acceptStr  = "-"
 
-    if ($RawOutput -match '(?i)decode(?:\s+gpu|\s+wall)?[^0-9\r\n]*?(\d+(?:\.\d+)?)\s*tok/s') {
-        $decodeTps = [double]$Matches[1]
-    } elseif ($RawOutput -match '(?i)(\d+(?:\.\d+)?)\s*tok/s') {
-        $decodeTps = [double]$Matches[1]
-    }
-    if ($RawOutput -match '(?i)prefill[^0-9\r\n]*?(\d+(?:\.\d+)?)\s*tok/s') {
-        $prefillTps = [double]$Matches[1]
-    }
-    if ($RawOutput -match '(?i)ttft[^0-9\r\n]*?(\d+(?:\.\d+)?)\s*ms') {
-        $ttftMs = [double]$Matches[1]
-    }
-    if ($RawOutput -match '(?i)(?:generated|decode)[^0-9\r\n]*?(\d+)\s*tok(?:en)?s?') {
-        $genTokens = [int]$Matches[1]
-    }
-    if ($RawOutput -match '(?i)(?:accept(?:ance)?(?:\s*rate)?|avg[_\s]?acc|tok/step)\s*[:=]\s*([0-9.]+%?)') {
-        $acceptStr = $Matches[1]
+    # Issue #48: Parse [TIMING] lines explicitly line-by-line (never misattribute Prefill as Decode)
+    foreach ($line in ($RawOutput -split "`r?`n")) {
+        if ($line -match '^\s*Prefill\s*:') {
+            if ($line -match '\((\d+(?:\.\d+)?)\s*tok/s\)') {
+                $prefillTps = [double]$Matches[1]
+            }
+            if ($null -eq $ttftMs -and $line -match 'in\s+(\d+(?:\.\d+)?)\s*ms') {
+                $ttftMs = [double]$Matches[1]
+            }
+        } elseif ($line -match '^\s*Decode\s*:') {
+            if ($line -match 'GPU\s*=\s*[0-9.]+\s*ms/tok\s*\((\d+(?:\.\d+)?)\s*tok/s\)') {
+                $decodeTps = [double]$Matches[1]
+            } elseif ($line -match 'Wall\s*=\s*[0-9.]+\s*ms/tok\s*\((\d+(?:\.\d+)?)\s*tok/s\)') {
+                $decodeTps = [double]$Matches[1]
+            } elseif ($line -match '\((\d+(?:\.\d+)?)\s*tok/s\)') {
+                $decodeTps = [double]$Matches[1]
+            }
+            if ($line -match '\((\d+)\s*tok(?:en)?s?\)') {
+                $genTokens = [int]$Matches[1]
+            } elseif ($line -match '(\d+)\s*steps') {
+                $genTokens = [int]$Matches[1]
+            }
+        } elseif ($line -match '(?i)^\s*TTFT\s*[:=]\s*(\d+(?:\.\d+)?)\s*ms') {
+            $ttftMs = [double]$Matches[1]
+        }
+        if ($acceptStr -eq "-" -and $line -match '(?i)(?:accept(?:ance)?(?:\s*rate)?|avg[_\s]?acc|tok/step)\s*[:=]\s*([0-9.]+%?)') {
+            $acceptStr = $Matches[1]
+        }
     }
 
     # Strip obvious diagnostic/benchmark lines before running repetition check

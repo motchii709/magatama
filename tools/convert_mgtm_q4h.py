@@ -14,6 +14,13 @@ from typing import Dict, Tuple
 import numpy as np
 import torch
 
+from mgtm_convert_common import (
+    pack_q3_dp4a_gpu,
+    pack_q4_dp4a_gpu,
+    pack_q8_0_gpu,
+    raw_to_f32_np,
+    read_st_header,
+)
 from mgtm_format import (
     HEADER_STRUCT,
     MGTM_FORMAT_VERSION,
@@ -30,98 +37,6 @@ from mgtm_format import (
     calc_tensor_bytes,
     dtype_group_size,
 )
-
-
-def read_st_header(path: Path) -> Tuple[dict, int]:
-    with open(path, "rb") as f:
-        hlen = struct.unpack("<Q", f.read(8))[0]
-        hdr = json.loads(f.read(hlen).decode("utf-8"))
-    return hdr, 8 + hlen
-
-
-def raw_to_f32_np(raw: bytes, st_dtype: str, shape: Tuple[int, ...]) -> np.ndarray:
-    if st_dtype == "BF16":
-        u32 = np.frombuffer(raw, dtype=np.uint16).astype(np.uint32) << 16
-        return u32.view(np.float32).reshape(shape)
-    if st_dtype == "F16":
-        return np.frombuffer(raw, dtype=np.float16).astype(np.float32).reshape(shape)
-    if st_dtype == "F32":
-        return np.frombuffer(raw, dtype=np.float32).reshape(shape).copy()
-    raise ValueError(f"Unsupported safetensors dtype: {st_dtype}")
-
-
-@torch.no_grad()
-def pack_q4_dp4a_gpu(fin, data_off: int, st_dtype: str, shape: Tuple[int, ...], device: torch.device) -> bytes:
-    rows, cols = shape
-    elem_b = 2 if st_dtype in ("BF16", "F16") else 4
-    chunk = 16384
-    w_parts, sc_parts = [], []
-    fin.seek(data_off)
-    for r0 in range(0, rows, chunk):
-        rc = min(chunk, rows - r0)
-        raw = fin.read(rc * cols * elem_b)
-        arr = raw_to_f32_np(raw, st_dtype, (rc, cols))
-        g = torch.from_numpy(arr).to(device=device, dtype=torch.float32).reshape(-1, 128)
-        amax = g.abs().amax(dim=1, keepdim=True)
-        s = torch.clamp(amax / 15.0, min=1e-8)
-        for _ in range(3):
-            u = torch.clamp(torch.round((g / s + 15.0) * 0.5), 0.0, 15.0)
-            c = 2.0 * u - 15.0
-            denom = (c * c).sum(dim=1, keepdim=True)
-            numer = (g * c).sum(dim=1, keepdim=True)
-            s = torch.where(denom > 1e-12, torch.clamp(numer / denom, min=1e-8), s)
-        scales_f16 = s.to(torch.float16).reshape(-1)
-        scales_eff = scales_f16.to(torch.float32)[:, None]
-        q = torch.clamp(torch.round((g / torch.clamp(scales_eff, min=1e-12) + 15.0) * 0.5), 0.0, 15.0).to(torch.int32)
-        q16 = q.reshape(-1, 4, 4)  # [nw, sub=4, lane=4]
-        px = torch.zeros(q16.shape[0], dtype=torch.int32, device=device)
-        py = torch.zeros(q16.shape[0], dtype=torch.int32, device=device)
-        for lane in range(4):
-            px |= (q16[:, 0, lane] & 0xF) << (lane * 8)
-            px |= (q16[:, 1, lane] & 0xF) << (lane * 8 + 4)
-            py |= (q16[:, 2, lane] & 0xF) << (lane * 8)
-            py |= (q16[:, 3, lane] & 0xF) << (lane * 8 + 4)
-        packed = torch.stack([px, py], dim=1).cpu().numpy().view(np.uint32)
-        w_parts.append(packed)
-        sc_parts.append(scales_f16.cpu().numpy())
-    return np.concatenate(w_parts, axis=0).tobytes() + np.concatenate(sc_parts).tobytes()
-
-
-@torch.no_grad()
-def pack_q3_dp4a_gpu(fin, data_off: int, st_dtype: str, shape: Tuple[int, ...], device: torch.device) -> bytes:
-    rows, cols = shape
-    elem_b = 2 if st_dtype in ("BF16", "F16") else 4
-    chunk = 16384
-    ql_parts, qh_parts, sc_parts = [], [], []
-    fin.seek(data_off)
-    for r0 in range(0, rows, chunk):
-        rc = min(chunk, rows - r0)
-        raw = fin.read(rc * cols * elem_b)
-        arr = raw_to_f32_np(raw, st_dtype, (rc, cols))
-        g = torch.from_numpy(arr).to(device=device, dtype=torch.float32).reshape(-1, 128)
-        amax = g.abs().amax(dim=1, keepdim=True)
-        s = torch.clamp(amax / 7.0, min=1e-8)
-        for _ in range(3):
-            u = torch.clamp(torch.round((g / s + 7.0) * 0.5), 0.0, 7.0)
-            c = 2.0 * u - 7.0
-            denom = (c * c).sum(dim=1, keepdim=True)
-            numer = (g * c).sum(dim=1, keepdim=True)
-            s = torch.where(denom > 1e-12, torch.clamp(numer / denom, min=1e-8), s)
-        scales_f16 = s.to(torch.float16).reshape(-1)
-        scales_eff = scales_f16.to(torch.float32)[:, None]
-        q = torch.clamp(torch.round((g / torch.clamp(scales_eff, min=1e-12) + 7.0) * 0.5), 0.0, 7.0).to(torch.int32)
-        q16 = q.reshape(-1, 4, 4)
-        ql = torch.zeros(q16.shape[0], dtype=torch.int32, device=device)
-        qh = torch.zeros(q16.shape[0], dtype=torch.int32, device=device)
-        for sub in range(4):
-            for lane in range(4):
-                v = q16[:, sub, lane]
-                ql |= (v & 0x3) << (lane * 8 + sub * 2)
-                qh |= ((v >> 2) & 0x1) << (sub * 4 + lane)
-        ql_parts.append(ql.cpu().numpy().view(np.uint32))
-        qh_parts.append(qh.to(torch.int16).cpu().numpy().view(np.uint16))
-        sc_parts.append(scales_f16.cpu().numpy())
-    return np.concatenate(ql_parts).tobytes() + np.concatenate(qh_parts).tobytes() + np.concatenate(sc_parts).tobytes()
 
 
 @torch.no_grad()

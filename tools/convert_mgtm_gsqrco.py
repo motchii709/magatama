@@ -25,6 +25,15 @@ import torch
 import torch.nn.functional as F
 from tokenizers import Tokenizer
 
+from mgtm_convert_common import (
+    classify_tensor_profile,
+    compute_file_sha256_streaming,
+    load_tensor_f32,
+    pack_q8_0_gpu,
+    parse_model_config,
+    raw_to_f32_np,
+    read_st_header,
+)
 from mgtm_format import (
     HEADER_STRUCT,
     MGTM_FORMAT_VERSION,
@@ -41,29 +50,6 @@ from mgtm_format import (
     calc_tensor_bytes,
     dtype_group_size,
 )
-
-
-def read_st_header(path: Path) -> Tuple[dict, int]:
-    with open(path, "rb") as f:
-        hlen = struct.unpack("<Q", f.read(8))[0]
-        hdr = json.loads(f.read(hlen).decode("utf-8"))
-    return hdr, 8 + hlen
-
-
-def load_tensor_f32(model_dir: Path, entry: dict) -> np.ndarray:
-    with open(model_dir / entry["shard"], "rb") as f:
-        f.seek(entry["src_off"])
-        raw = f.read(entry["src_len"])
-    dt = entry["st_dtype"]
-    shape = entry["shape"]
-    if dt == "BF16":
-        u32 = np.frombuffer(raw, dtype=np.uint16).astype(np.uint32) << 16
-        return u32.view(np.float32).reshape(shape)
-    if dt == "F16":
-        return np.frombuffer(raw, dtype=np.float16).astype(np.float32).reshape(shape)
-    if dt == "F32":
-        return np.frombuffer(raw, dtype=np.float32).reshape(shape).copy()
-    raise ValueError(f"Unsupported dtype: {dt}")
 
 
 @torch.no_grad()
@@ -98,8 +84,22 @@ def pack_q3_from_qs(q: torch.Tensor, scales_f16: torch.Tensor) -> bytes:
 
 
 @torch.no_grad()
-def build_hessian_inv(X_2d: torch.Tensor, damp_ratio: float = 0.01) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Compute H = (X^T X)/T + damp*I and its Cholesky inverse H_inv_upper on GPU."""
+def pack_q2_from_qs(q: torch.Tensor, scales_f16: torch.Tensor) -> bytes:
+    q16 = q.to(torch.int32).reshape(-1, 4, 4)
+    ql = torch.zeros(q16.shape[0], dtype=torch.int32, device=q.device)
+    for sub in range(4):
+        for lane in range(4):
+            v = q16[:, sub, lane]
+            ql |= (v & 0x3) << (lane * 8 + sub * 2)
+    return (
+        ql.cpu().numpy().view(np.uint32).tobytes()
+        + scales_f16.reshape(-1).cpu().numpy().tobytes()
+    )
+
+
+@torch.no_grad()
+def build_hessian_inv(X_2d: torch.Tensor, damp_ratio: float = 0.01) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute H = (X^T X)/T + damp*I, its Cholesky L, and upper Cholesky inverse H_inv_upper on GPU."""
     T, K = X_2d.shape
     H = (X_2d.T @ X_2d) / float(max(1, T))
     h_diag = torch.diagonal(H).clamp(min=1e-8).clone()
@@ -117,11 +117,33 @@ def build_hessian_inv(X_2d: torch.Tensor, damp_ratio: float = 0.01) -> Tuple[tor
             L = torch.linalg.cholesky(H)
             Hinv = torch.cholesky_inverse(L)
             Hinv_u = torch.linalg.cholesky(Hinv, upper=True)
-            return h_diag, Hinv_u
+            del Hinv
+            return h_diag, Hinv_u, L
         except RuntimeError:
             H[idx, idx] += damp * scale
-    Hinv_u = torch.eye(K, device=X_2d.device, dtype=torch.float32)
-    return h_diag, Hinv_u
+    I = torch.eye(K, device=X_2d.device, dtype=torch.float32)
+    return h_diag, I, I
+
+
+@torch.no_grad()
+def apply_qep_correction(
+    W: torch.Tensor,
+    Xq_2d: torch.Tensor,
+    Xfp_2d: torch.Tensor,
+    L_chol: torch.Tensor,
+    alpha: float,
+) -> torch.Tensor:
+    """Fujitsu OneCompression QEP (NeurIPS 2025): W_adj = W + alpha * ((W @ dX^T) @ Xq / T) @ H^{-1}."""
+    if alpha <= 0.0:
+        return W
+    dX = Xfp_2d - Xq_2d
+    if float(dX.abs().max().item()) < 1e-7:
+        return W
+    T = float(max(1, Xq_2d.shape[0]))
+    # [N, T] @ [T, K] -> [N, K], solved via Cholesky L without materializing KxK Hinv
+    rhs = ((W @ dX.T) @ Xq_2d) * (alpha / T)
+    delta_W = torch.cholesky_solve(rhs.T, L_chol).T
+    return W + delta_W
 
 
 @torch.no_grad()
@@ -200,6 +222,8 @@ def gsq_rco_quantize_matrix(
         payload = pack_q4_from_qs(Q_all, S_all)
     elif bits == 3:
         payload = pack_q3_from_qs(Q_all, S_all)
+    elif bits == 2:
+        payload = pack_q2_from_qs(Q_all, S_all)
     else:
         raise ValueError(f"Unsupported bits={bits}")
     return payload, W_hat
@@ -306,46 +330,12 @@ def full_attn_core(
 
 @torch.no_grad()
 def pack_q8_0_embed(model_dir: Path, entry: dict, device: torch.device) -> bytes:
-    rows, cols = entry["shape"]
-    elem_b = 2 if entry["st_dtype"] in ("BF16", "F16") else 4
-    chunk = 16384
-    q_parts, sc_parts = [], []
     with open(model_dir / entry["shard"], "rb") as fin:
-        fin.seek(entry["src_off"])
-        for r0 in range(0, rows, chunk):
-            rc = min(chunk, rows - r0)
-            raw = fin.read(rc * cols * elem_b)
-            if entry["st_dtype"] == "BF16":
-                arr = (np.frombuffer(raw, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32).reshape(rc, cols)
-            else:
-                arr = np.frombuffer(raw, dtype=np.float16).astype(np.float32).reshape(rc, cols)
-            g = torch.from_numpy(arr).to(device=device, dtype=torch.float32).reshape(-1, 32)
-            amax = g.abs().amax(dim=1, keepdim=True)
-            s_f16 = torch.where(amax > 0, amax / 127.0, torch.zeros_like(amax)).to(torch.float16).reshape(-1)
-            s_eff = s_f16.to(torch.float32)[:, None]
-            q = torch.where(s_eff > 0, torch.clamp(torch.round(g / torch.clamp(s_eff, min=1e-12)), -127, 127), torch.zeros_like(g)).to(torch.int8)
-            q_parts.append(q.cpu().numpy())
-            sc_parts.append(s_f16.cpu().numpy())
-    return np.concatenate(q_parts).tobytes() + np.concatenate(sc_parts).tobytes()
+        return pack_q8_0_gpu(fin, entry["src_off"], entry["st_dtype"], entry["shape"], device)
 
 
 def classify_tensor(name: str, shape: Tuple[int, ...], profile: str) -> Tuple[MgtmDtype, MgtmLocation, MgtmTensorRole, int] | None:
-    if name.startswith("model.visual.") or name.startswith("mtp."):
-        return None
-    layer_idx = -1
-    if name.startswith("model.language_model.layers."):
-        layer_idx = int(name.split(".")[3])
-    if name == "model.language_model.embed_tokens.weight":
-        return (MgtmDtype.Q8_0, MgtmLocation.HOST_PINNED, MgtmTensorRole.EMBED_TOKENS, -1)
-    if name == "lm_head.weight":
-        return (MgtmDtype.Q3_DP4A, MgtmLocation.DEVICE_VRAM, MgtmTensorRole.LM_HEAD, -1)
-    if len(shape) == 2 and shape[0] >= 1024 and (shape[1] % 128 == 0):
-        if profile == "q4m-rco" and ".self_attn." in name:
-            return (MgtmDtype.Q4_DP4A, MgtmLocation.DEVICE_VRAM, MgtmTensorRole.BODY, layer_idx)
-        return (MgtmDtype.Q3_DP4A, MgtmLocation.DEVICE_VRAM, MgtmTensorRole.BODY, layer_idx)
-    if name.endswith(("A_log", "dt_bias", "linear_attn.norm.weight")):
-        return (MgtmDtype.FP32, MgtmLocation.DEVICE_VRAM, MgtmTensorRole.SSM_PARAM, layer_idx)
-    return (MgtmDtype.FP16, MgtmLocation.DEVICE_VRAM, MgtmTensorRole.NORM_OR_BIAS, layer_idx)
+    return classify_tensor_profile(name, shape, profile)
 
 
 def build_calib_tokens(model_dir: Path, seq_len: int = 48) -> np.ndarray:
@@ -442,12 +432,20 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-dir", type=Path, default=Path(r"E:\LLM\models\qwen3.5-9b"))
     ap.add_argument("--output", type=Path, default=Path(r"E:\LLM\models\qwen3.5-9b-magatama-q3-rco.mgtm"))
-    ap.add_argument("--profile", choices=["q3-rco", "q4m-rco"], default="q3-rco")
+    ap.add_argument("--profile", choices=["q3-rco", "q4m-rco", "qep-q2m"], default="q3-rco")
     ap.add_argument("--seq-len", type=int, default=48)
+    ap.add_argument("--qep-alpha", type=float, default=-1.0, help="QEP error-propagation alpha (default: 0.5 for qep-q2m, 0.0 otherwise)")
+    ap.add_argument("--model-name", type=str, default=None, help="Override model_name written into metadata JSON")
     args = ap.parse_args()
+    qep_alpha = args.qep_alpha if args.qep_alpha >= 0.0 else (0.5 if args.profile == "qep-q2m" else 0.0)
 
     t0 = time.perf_counter()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model_cfg = parse_model_config(args.model_dir)
+    num_layers = model_cfg["num_hidden_layers"]
+    hidden_size = model_cfg["hidden_size"]
+    intermediate_size = model_cfg["intermediate_size"]
+    full_attn_layers = model_cfg["full_attention_layers"]
     with open(args.model_dir / "model.safetensors.index.json", "r", encoding="utf-8") as f:
         wm: Dict[str, str] = json.load(f)["weight_map"]
 
@@ -480,8 +478,12 @@ def main() -> int:
     ordered = vram_items + host_items
 
     meta = {
-        "model_name": "Qwen/Qwen3.5-9B",
-        "quant_profile": f"GSQ_RCO_{args.profile.upper()}",
+        "model_name": args.model_name or model_cfg["model_name"],
+        "quant_profile": f"AWM_RCO_{args.profile.upper()}",
+        "calibration_method": "AWM-RCO (Activation-Weighted Clipped Scale + Blocked Cholesky Compensation)",
+        "num_hidden_layers": num_layers,
+        "hidden_size": hidden_size,
+        "max_ctx_supported": model_cfg["max_ctx_supported"],
         "vision_excluded": True,
         "mtp_included": False,
     }
@@ -548,11 +550,9 @@ def main() -> int:
                     tid = int(calib_ids[si, ti])
                     fin.seek(emb_rec["src_off"] + tid * hidden_dim * elem_b)
                     raw = fin.read(hidden_dim * elem_b)
-                    if emb_rec["st_dtype"] == "BF16":
-                        x_np[si, ti] = (np.frombuffer(raw, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32)
-                    else:
-                        x_np[si, ti] = np.frombuffer(raw, dtype=np.float16).astype(np.float32)
+                    x_np[si, ti] = raw_to_f32_np(raw, emb_rec["st_dtype"], (hidden_dim,))
         X_hidden = torch.from_numpy(x_np).to(device=device, dtype=torch.float32)
+        X_hidden_fp = X_hidden.clone() if qep_alpha > 0.0 else None
 
         def load_t(name: str) -> torch.Tensor:
             return torch.from_numpy(load_tensor_f32(args.model_dir, plan_by_name[name])).to(device=device, dtype=torch.float32)
@@ -562,31 +562,50 @@ def main() -> int:
             arr = t.cpu().numpy().astype(np.float32 if rec["dtype"] == MgtmDtype.FP32 else np.float16)
             write_rec(fout, rec, arr.tobytes())
 
-        def quant_and_save(name: str, h_diag: torch.Tensor, Hinv_u: torch.Tensor, return_dequant: bool = True) -> torch.Tensor:
+        def quant_and_project(
+            name: str,
+            Xq: torch.Tensor,
+            Xfp: torch.Tensor | None,
+            h_diag: torch.Tensor,
+            Hinv_u: torch.Tensor,
+            L_chol: torch.Tensor,
+        ) -> Tuple[torch.Tensor, torch.Tensor | None]:
             rec = plan_by_name[name]
-            bits = 4 if rec["dtype"] == MgtmDtype.Q4_DP4A else 3
+            dt = rec["dtype"]
+            bits = 4 if dt == MgtmDtype.Q4_DP4A else (2 if dt == MgtmDtype.Q2_DP4A else 3)
+            gsz = dtype_group_size(dt)
             W = load_t(name)
-            payload, W_hat = gsq_rco_quantize_matrix(W, h_diag, Hinv_u, bits=bits, group_size=128, return_dequant=return_dequant)
+            Y_fp = F.linear(Xfp, W) if Xfp is not None else None
+            if Xfp is not None and qep_alpha > 0.0:
+                W_target = apply_qep_correction(W, Xq.reshape(-1, W.shape[1]), Xfp.reshape(-1, W.shape[1]), L_chol, qep_alpha)
+                del W
+            else:
+                W_target = W
+            payload, W_hat = gsq_rco_quantize_matrix(W_target, h_diag, Hinv_u, bits=bits, group_size=gsz, return_dequant=True)
             write_rec(fout, rec, payload)
-            del W
-            return W_hat
+            Y_q = F.linear(Xq, W_hat)
+            del W_target, W_hat
+            return Y_q, Y_fp
 
-        # 2. Stream layers 0..31 sequentially
-        for l in range(32):
+        # 2. Stream layers 0..num_layers-1 sequentially (derived from config.json)
+        for l in range(num_layers):
             tl = time.perf_counter()
             pfx = f"model.language_model.layers.{l}"
+            if f"{pfx}.input_layernorm.weight" not in plan_by_name:
+                raise KeyError(f"Expected layer {l} tensor {pfx}.input_layernorm.weight missing from safetensors index (config num_hidden_layers={num_layers})")
             in_ln = load_t(f"{pfx}.input_layernorm.weight")
             post_ln = load_t(f"{pfx}.post_attention_layernorm.weight")
             save_fp(f"{pfx}.input_layernorm.weight", in_ln)
             save_fp(f"{pfx}.post_attention_layernorm.weight", post_ln)
 
             X_n1 = gemma_rmsnorm(X_hidden, in_ln)
-            h_d1, Hinv1 = build_hessian_inv(X_n1.reshape(-1, 4096))
+            X_n1_fp = gemma_rmsnorm(X_hidden_fp, in_ln) if X_hidden_fp is not None else None
+            h_d1, Hinv1, L1 = build_hessian_inv(X_n1.reshape(-1, hidden_size))
 
-            is_full = ((l + 1) % 4 == 0)
+            is_full = (l in full_attn_layers)
             if not is_full:
-                W_qkv = quant_and_save(f"{pfx}.linear_attn.in_proj_qkv.weight", h_d1, Hinv1)
-                W_z = quant_and_save(f"{pfx}.linear_attn.in_proj_z.weight", h_d1, Hinv1)
+                qkv, qkv_fp = quant_and_project(f"{pfx}.linear_attn.in_proj_qkv.weight", X_n1, X_n1_fp, h_d1, Hinv1, L1)
+                z, z_fp = quant_and_project(f"{pfx}.linear_attn.in_proj_z.weight", X_n1, X_n1_fp, h_d1, Hinv1, L1)
                 W_a = load_t(f"{pfx}.linear_attn.in_proj_a.weight")
                 W_b = load_t(f"{pfx}.linear_attn.in_proj_b.weight")
                 conv_w = load_t(f"{pfx}.linear_attn.conv1d.weight")
@@ -602,63 +621,74 @@ def main() -> int:
                     (f"{pfx}.linear_attn.norm.weight", lin_norm),
                 ]:
                     save_fp(nm, tt)
-                qkv = F.linear(X_n1, W_qkv)
-                z = F.linear(X_n1, W_z)
                 a = F.linear(X_n1, W_a)
                 b = F.linear(X_n1, W_b)
-                del W_qkv, W_z, W_a, W_b, h_d1, Hinv1
                 attn_out = deltanet_core(qkv, z, a, b, conv_w, A_log, dt_bias, lin_norm)
-                del qkv, z, a, b, conv_w, A_log, dt_bias, lin_norm
-                h_do, Hinvo = build_hessian_inv(attn_out.reshape(-1, 4096))
-                W_out = quant_and_save(f"{pfx}.linear_attn.out_proj.weight", h_do, Hinvo)
-                proj = F.linear(attn_out, W_out)
-                del attn_out, W_out, h_do, Hinvo
+                del qkv, z, a, b, h_d1, Hinv1, L1
+                if X_n1_fp is not None:
+                    a_fp = F.linear(X_n1_fp, W_a)
+                    b_fp = F.linear(X_n1_fp, W_b)
+                    attn_out_fp = deltanet_core(qkv_fp, z_fp, a_fp, b_fp, conv_w, A_log, dt_bias, lin_norm)
+                    del qkv_fp, z_fp, a_fp, b_fp
+                else:
+                    attn_out_fp = None
+                del W_a, W_b, conv_w, A_log, dt_bias, lin_norm
+                h_do, Hinvo, Lo = build_hessian_inv(attn_out.reshape(-1, 4096))
+                proj, proj_fp = quant_and_project(f"{pfx}.linear_attn.out_proj.weight", attn_out, attn_out_fp, h_do, Hinvo, Lo)
+                del attn_out, attn_out_fp, h_do, Hinvo, Lo
             else:
-                W_q = quant_and_save(f"{pfx}.self_attn.q_proj.weight", h_d1, Hinv1)
-                W_k = quant_and_save(f"{pfx}.self_attn.k_proj.weight", h_d1, Hinv1)
-                W_v = quant_and_save(f"{pfx}.self_attn.v_proj.weight", h_d1, Hinv1)
+                qg, qg_fp = quant_and_project(f"{pfx}.self_attn.q_proj.weight", X_n1, X_n1_fp, h_d1, Hinv1, L1)
+                kv_k, kv_k_fp = quant_and_project(f"{pfx}.self_attn.k_proj.weight", X_n1, X_n1_fp, h_d1, Hinv1, L1)
+                kv_v, kv_v_fp = quant_and_project(f"{pfx}.self_attn.v_proj.weight", X_n1, X_n1_fp, h_d1, Hinv1, L1)
                 q_norm = load_t(f"{pfx}.self_attn.q_norm.weight")
                 k_norm = load_t(f"{pfx}.self_attn.k_norm.weight")
                 save_fp(f"{pfx}.self_attn.q_norm.weight", q_norm)
                 save_fp(f"{pfx}.self_attn.k_norm.weight", k_norm)
-                qg = F.linear(X_n1, W_q)
-                kv_k = F.linear(X_n1, W_k)
-                kv_v = F.linear(X_n1, W_v)
-                del W_q, W_k, W_v, h_d1, Hinv1
+                del h_d1, Hinv1, L1
                 attn_out = full_attn_core(qg, kv_k, kv_v, q_norm, k_norm)
-                del qg, kv_k, kv_v, q_norm, k_norm
-                h_do, Hinvo = build_hessian_inv(attn_out.reshape(-1, 4096))
-                W_o = quant_and_save(f"{pfx}.self_attn.o_proj.weight", h_do, Hinvo)
-                proj = F.linear(attn_out, W_o)
-                del attn_out, W_o, h_do, Hinvo
+                del qg, kv_k, kv_v
+                if X_n1_fp is not None:
+                    attn_out_fp = full_attn_core(qg_fp, kv_k_fp, kv_v_fp, q_norm, k_norm)
+                    del qg_fp, kv_k_fp, kv_v_fp
+                else:
+                    attn_out_fp = None
+                del q_norm, k_norm
+                h_do, Hinvo, Lo = build_hessian_inv(attn_out.reshape(-1, 4096))
+                proj, proj_fp = quant_and_project(f"{pfx}.self_attn.o_proj.weight", attn_out, attn_out_fp, h_do, Hinvo, Lo)
+                del attn_out, attn_out_fp, h_do, Hinvo, Lo
 
             X_mid = X_hidden + proj
-            del X_n1, proj
+            X_mid_fp = (X_hidden_fp + proj_fp) if X_hidden_fp is not None else None
+            del X_n1, X_n1_fp, proj, proj_fp
             X_n2 = gemma_rmsnorm(X_mid, post_ln)
-            h_d2, Hinv2 = build_hessian_inv(X_n2.reshape(-1, 4096))
-            W_gate = quant_and_save(f"{pfx}.mlp.gate_proj.weight", h_d2, Hinv2)
-            W_up = quant_and_save(f"{pfx}.mlp.up_proj.weight", h_d2, Hinv2)
-            X_swi = F.silu(F.linear(X_n2, W_gate)) * F.linear(X_n2, W_up)
-            del X_n2, W_gate, W_up, h_d2, Hinv2
+            X_n2_fp = gemma_rmsnorm(X_mid_fp, post_ln) if X_mid_fp is not None else None
+            h_d2, Hinv2, L2 = build_hessian_inv(X_n2.reshape(-1, 4096))
+            g_out, g_out_fp = quant_and_project(f"{pfx}.mlp.gate_proj.weight", X_n2, X_n2_fp, h_d2, Hinv2, L2)
+            u_out, u_out_fp = quant_and_project(f"{pfx}.mlp.up_proj.weight", X_n2, X_n2_fp, h_d2, Hinv2, L2)
+            X_swi = F.silu(g_out) * u_out
+            X_swi_fp = (F.silu(g_out_fp) * u_out_fp) if X_n2_fp is not None else None
+            del X_n2, X_n2_fp, g_out, g_out_fp, u_out, u_out_fp, h_d2, Hinv2, L2
             torch.cuda.empty_cache()
 
-            h_dn, Hinv_dn = build_hessian_inv(X_swi.reshape(-1, 12288))
-            W_dn = quant_and_save(f"{pfx}.mlp.down_proj.weight", h_dn, Hinv_dn)
-            X_hidden = X_mid + F.linear(X_swi, W_dn)
-            del X_mid, X_swi, W_dn, h_dn, Hinv_dn, in_ln, post_ln
+            h_dn, Hinv_dn, L_dn = build_hessian_inv(X_swi.reshape(-1, 12288))
+            dn_out, dn_out_fp = quant_and_project(f"{pfx}.mlp.down_proj.weight", X_swi, X_swi_fp, h_dn, Hinv_dn, L_dn)
+            X_hidden = X_mid + dn_out
+            X_hidden_fp = (X_mid_fp + dn_out_fp) if X_mid_fp is not None else None
+            del X_mid, X_mid_fp, X_swi, X_swi_fp, dn_out, dn_out_fp, h_dn, Hinv_dn, L_dn, in_ln, post_ln
             torch.cuda.empty_cache()
-            print(f"  [layer {l:02d}/31] GSQ-RCO done in {time.perf_counter()-tl:.1f}s (total {time.perf_counter()-t0:.1f}s)", flush=True)
+            qep_tag = f" QEP(a={qep_alpha})" if qep_alpha > 0.0 else ""
+            print(f"  [layer {l:02d}/{num_layers-1:02d}] AWM-RCO{qep_tag} done in {time.perf_counter()-tl:.1f}s (total {time.perf_counter()-t0:.1f}s)", flush=True)
 
-        # 3. Final norm + chunked lm_head GSQ-RCO
+        # 3. Final norm + chunked lm_head AWM-RCO
         final_norm = load_t("model.language_model.norm.weight")
         save_fp("model.language_model.norm.weight", final_norm)
         X_fin = gemma_rmsnorm(X_hidden, final_norm)
-        h_fin, Hinv_fin = build_hessian_inv(X_fin.reshape(-1, 4096))
+        h_fin, Hinv_fin, _ = build_hessian_inv(X_fin.reshape(-1, hidden_size))
         lm_rec = plan_by_name["lm_head.weight"]
-        print("  [lm_head] running chunked GSQ-RCO...", flush=True)
+        print("  [lm_head] running chunked AWM-RCO...", flush=True)
         lm_payload = quantize_lm_head_rco_chunked(args.model_dir, lm_rec, h_fin, Hinv_fin, bits=3, device=device)
         write_rec(fout, lm_rec, lm_payload)
-        del X_hidden, X_fin, final_norm, h_fin, Hinv_fin
+        del X_hidden, X_hidden_fp, X_fin, final_norm, h_fin, Hinv_fin
         torch.cuda.empty_cache()
 
         # Verify all planned tensors were written
@@ -669,14 +699,18 @@ def main() -> int:
             MgtmHeaderFlags.HAS_HOST_EMBED
             | MgtmHeaderFlags.VISION_EXCLUDED
             | MgtmHeaderFlags.HAS_TENSOR_SHA256
+            | MgtmHeaderFlags.GSQ_RCO_CALIBRATED
         )
         dir_bytes = bytearray()
         for p in ordered:
             shape4 = list(p["shape"]) + [0] * (4 - len(p["shape"]))
+            tflags = MgtmTensorFlags.ROW_MAJOR | MgtmTensorFlags.HAS_SHA256
+            if p["dtype"] in (MgtmDtype.Q2_DP4A, MgtmDtype.Q3_DP4A, MgtmDtype.Q4_DP4A):
+                tflags |= MgtmTensorFlags.GSQ_RCO_APPLIED
             dir_bytes.extend(TENSOR_DESC_STRUCT.pack(
                 p["name_offset"], p["name_len"], int(p["dtype"]), len(p["shape"]),
                 int(p["location"]), int(p["role"]), dtype_group_size(p["dtype"]),
-                int(MgtmTensorFlags.ROW_MAJOR | MgtmTensorFlags.HAS_SHA256),
+                int(tflags),
                 p["layer_index"],
                 shape4[0], shape4[1], shape4[2], shape4[3],
                 p["data_offset"], p["data_bytes"], p["padded_bytes"],
@@ -720,14 +754,8 @@ def main() -> int:
         fout.write(strtab)
 
     # Full-file SHA-256 (with file_sha256 field zeroed)
-    h_file = hashlib.sha256()
     with open(args.output, "rb") as f:
-        while True:
-            buf = f.read(16 * 1024 * 1024)
-            if not buf:
-                break
-            h_file.update(buf)
-    file_sha256 = h_file.digest()
+        file_sha256 = compute_file_sha256_streaming(f, file_size)
     hdr_final = HEADER_STRUCT.pack(
         MGTM_MAGIC, MGTM_FORMAT_VERSION, MGTM_HEADER_SIZE, int(flags),
         len(ordered), file_size,
