@@ -1000,6 +1000,20 @@ int main(int argc, char** argv) {
         const bool need_m = (spec_mode == magatama::SpecMode::DSPARK || spec_mode == magatama::SpecMode::DFLY);
         magatama_dflash_warmup(handle, dflash_handle, need_m ? 1 : 0);
     }
+    // Pre-capture CUDA Graph instances for batch verification M in {1, 2, 4, 8, 16}
+    // and pre-allocate DeltaNet ping-pong buffers before timed prefill/decode (Issues #23, #24).
+    {
+        auto t_w0 = Clock::now();
+        const bool is_spec = (spec_mode != magatama::SpecMode::BASELINE);
+        const int32_t m_mask = is_spec ? 0x1F : 0x01; // {1,2,4,8,16} for spec, {1} for baseline
+        rc = magatama_model_warmup_graphs(handle, m_mask, 0x1, is_spec ? 1 : 0);
+        double w_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_w0).count();
+        if (rc == 0 && bench_mode) {
+            int32_t pp = magatama_model_is_deltanet_pingpong(handle);
+            std::printf("[WARMUP] CUDA Graphs pre-captured (mask=0x%X, %.1f ms) | DeltaNet Ping-Pong=%s\n",
+                        m_mask, w_ms, (pp == 1) ? "VRAM (0ms rollback)" : "host-fallback");
+        }
+    }
     std::fflush(stdout);
 
     // Batched Prefill: greedy chunking over {16, 8, 4, 2, 1}

@@ -200,15 +200,18 @@ __global__ void fp16_matvec_ab_batch_kernel(
 __global__ void deltanet_conv_silu_batch_kernel(
     float* __restrict__ qkv,           // [M, 8192]
     const half* __restrict__ conv_w,   // [8192, 4]
-    float* __restrict__ conv_state,    // [8192, 4]
+    float* const* __restrict__ d_dn_ptrs, // [4]: ssm_in, ssm_out, conv_in, conv_out
+    int lin_idx,
     float* __restrict__ raw_qkv_save,  // optional [M, 8192] FP32 for bit-exact rollback
     int channels,
     int M
 ) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
-    float* st = conv_state + c * 4;
-    float s0 = st[0], s1 = st[1], s2 = st[2], s3 = st[3];
+    const size_t layer_off = (size_t)lin_idx * ((size_t)channels * 4);
+    const float* st_in  = d_dn_ptrs[2] + layer_off + (size_t)c * 4;
+    float*       st_out = d_dn_ptrs[3] + layer_off + (size_t)c * 4;
+    float s0 = st_in[0], s1 = st_in[1], s2 = st_in[2], s3 = st_in[3];
     const half* cw = conv_w + c * 4;
     const float w0 = __half2float(__ldg(cw + 0));
     const float w1 = __half2float(__ldg(cw + 1));
@@ -221,23 +224,26 @@ __global__ void deltanet_conv_silu_batch_kernel(
         float v = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
         qkv[t * channels + c] = v / (1.0f + expf(-v));
     }
-    st[0] = s0; st[1] = s1; st[2] = s2; st[3] = s3;
+    st_out[0] = s0; st_out[1] = s1; st_out[2] = s2; st_out[3] = s3;
 }
 
-// Fast DeltaNet-only rollback kernels (0.6 ms total for all 24 layers, bit-exact FP32)
+// Fast DeltaNet-only rollback kernels (bit-exact FP32; reads untouched ping-pong snapshot -> writes active bank)
 __global__ void deltanet_conv_silu_replay_kernel(
     const float*   __restrict__ raw_qkv,    // [accepted, 8192]
     float*         __restrict__ qkv_out,    // [accepted, 8192]
     const half*    __restrict__ conv_w,     // [8192, 4]
-    float*         __restrict__ conv_state, // [8192, 4]
+    float* const*  __restrict__ d_dn_ptrs,  // [4]: ssm_in, ssm_out, conv_in, conv_out
+    int lin_idx,
     int channels,
     const int32_t* __restrict__ d_accepted
 ) {
     const int accepted = *d_accepted;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
-    float* st = conv_state + c * 4;
-    float s0 = st[0], s1 = st[1], s2 = st[2], s3 = st[3];
+    const size_t layer_off = (size_t)lin_idx * ((size_t)channels * 4);
+    const float* st_in  = d_dn_ptrs[2] + layer_off + (size_t)c * 4;
+    float*       st_out = d_dn_ptrs[3] + layer_off + (size_t)c * 4;
+    float s0 = st_in[0], s1 = st_in[1], s2 = st_in[2], s3 = st_in[3];
     const half* cw = conv_w + c * 4;
     const float w0 = __half2float(__ldg(cw + 0));
     const float w1 = __half2float(__ldg(cw + 1));
@@ -249,7 +255,7 @@ __global__ void deltanet_conv_silu_replay_kernel(
         float v = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
         qkv_out[t * channels + c] = v / (1.0f + expf(-v));
     }
-    st[0] = s0; st[1] = s1; st[2] = s2; st[3] = s3;
+    st_out[0] = s0; st_out[1] = s1; st_out[2] = s2; st_out[3] = s3;
 }
 
 __global__ __launch_bounds__(512, 2)
@@ -259,7 +265,8 @@ void deltanet_ssm_replay_only_kernel(
     const float*   __restrict__ b,         // [accepted, 32]
     const float*   __restrict__ A_log,     // [32]
     const float*   __restrict__ dt_bias,   // [32]
-    float*         __restrict__ ssm_state, // [32 * 128 * 128]
+    float* const*  __restrict__ d_dn_ptrs, // [4]: ssm_in, ssm_out, conv_in, conv_out
+    int lin_idx,
     const int32_t* __restrict__ d_accepted
 ) {
     const int accepted = *d_accepted;
@@ -277,12 +284,13 @@ void deltanet_ssm_replay_only_kernel(
 
     const float exp_A = expf(A_log[h]);
     const float dtb   = dt_bias[h];
-    float* Sh = ssm_state + (size_t)h * 16384;
+    const size_t head_off = (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
+    const float* Sh_in = d_dn_ptrs[0] + head_off;
 
     float sr[32];
     #pragma unroll
     for (int r = 0; r < 32; ++r) {
-        sr[r] = Sh[(i_base + r) * 128 + j];
+        sr[r] = Sh_in[(i_base + r) * 128 + j];
     }
 
     for (int t = 0; t < accepted; ++t) {
@@ -324,9 +332,10 @@ void deltanet_ssm_replay_only_kernel(
         __syncthreads();
     }
 
+    float* Sh_out = d_dn_ptrs[1] + head_off;
     #pragma unroll
     for (int r = 0; r < 32; ++r) {
-        Sh[(i_base + r) * 128 + j] = sr[r];
+        Sh_out[(i_base + r) * 128 + j] = sr[r];
     }
 }
 
@@ -340,7 +349,8 @@ void deltanet_recurrence_gated_norm_batch_kernel(
     const float* __restrict__ A_log,     // [32]
     const float* __restrict__ dt_bias,   // [32]
     const float* __restrict__ lin_norm,  // [128]
-    float* __restrict__ ssm_state,       // [32 * 128 * 128]
+    float* const* __restrict__ d_dn_ptrs, // [4]: ssm_in, ssm_out, conv_in, conv_out
+    int lin_idx,
     int8_t* __restrict__ x_q8,           // [M, 4096]
     float* __restrict__ x_s,             // [M, 4096 / group_size]
     int group_size,                      // 64 or 128
@@ -363,14 +373,16 @@ void deltanet_recurrence_gated_norm_batch_kernel(
     const float exp_A = expf(A_log[h]);
     const float dtb   = dt_bias[h];
     const float ln_j  = (p == 0) ? lin_norm[j] : 0.0f;
-    float* Sh = ssm_state + (size_t)h * 16384;
     const int ng = 4096 / group_size;
 
     // Load 128x128 FP32 recurrent state ONCE into registers (32 regs/thread, 0 DRAM traffic inside M loop!)
     float sr[32];
-    #pragma unroll
-    for (int r = 0; r < 32; ++r) {
-        sr[r] = Sh[(i_base + r) * 128 + j];
+    {
+        const float* Sh_in = d_dn_ptrs[0] + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            sr[r] = Sh_in[(i_base + r) * 128 + j];
+        }
     }
 
     for (int t = 0; t < M; ++t) {
@@ -461,10 +473,13 @@ void deltanet_recurrence_gated_norm_batch_kernel(
         __syncthreads();
     }
 
-    // Store updated 128x128 FP32 recurrent state ONCE back to GDDR6
-    #pragma unroll
-    for (int r = 0; r < 32; ++r) {
-        Sh[(i_base + r) * 128 + j] = sr[r];
+    // Store updated 128x128 FP32 recurrent state ONCE back to GDDR6 (target ping-pong bank)
+    {
+        float* Sh_out = d_dn_ptrs[1] + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            Sh_out[(i_base + r) * 128 + j] = sr[r];
+        }
     }
 }
 

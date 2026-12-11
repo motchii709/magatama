@@ -115,6 +115,19 @@ MGTM_API int32_t magatama_model_step_batch(
 MGTM_API int32_t magatama_model_snapshot_state(void* handle);
 MGTM_API int32_t magatama_model_restore_state(void* handle);
 MGTM_API int32_t magatama_model_rollback_deltanet(void* handle, int32_t accepted_tokens);
+// Returns 1 if VRAM Ping-Pong double-buffering (0ms rollback) is active, 0 if host fallback, <0 on error
+MGTM_API int32_t magatama_model_is_deltanet_pingpong(void* handle);
+
+// Pre-capture & instantiate CUDA Graph instances for batch verification M in {1, 2, 4, 8, 16}.
+// m_mask bitmask: bit0=M1, bit1=M2, bit2=M4, bit3=M8, bit4=M16 (0 => default {2,4,8,16} = 0x1E).
+// logits_mask: bit0=want_logits(1), bit1=want_logits(0) (0 => default want_logits=1 only).
+// prepare_spec_buffers: non-zero pre-allocates DeltaNet ping-pong/rollback buffers & captures rollback graph.
+MGTM_API int32_t magatama_model_warmup_graphs(
+    void* handle,
+    int32_t m_mask,
+    int32_t logits_mask,
+    int32_t prepare_spec_buffers
+);
 
 // Hidden-state tap for MTP / DFlash / DSpark / DFly drafters
 MGTM_API int32_t magatama_model_set_tap_layers(

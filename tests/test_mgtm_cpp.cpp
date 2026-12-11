@@ -41,6 +41,14 @@ int main() {
     assert(!cb.valid());
     assert(!cb.supports_speculation());
 
+    // 4. Verify CUDA Graph warmup & DeltaNet Ping-Pong C99 ABI signatures
+    using WarmupFn = int32_t (*)(void*, int32_t, int32_t, int32_t);
+    using PingPongFn = int32_t (*)(void*);
+    static_assert(sizeof(WarmupFn) == sizeof(void*), "WarmupFn pointer size");
+    static_assert(sizeof(PingPongFn) == sizeof(void*), "PingPongFn pointer size");
+    (void)static_cast<WarmupFn>(&magatama_model_warmup_graphs);
+    (void)static_cast<PingPongFn>(&magatama_model_is_deltanet_pingpong);
+
     std::printf("[PASS] test_mgtm_cpp: ABI, format, and scheduler checks succeeded.\n");
     return 0;
 }
