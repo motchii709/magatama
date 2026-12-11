@@ -1,0 +1,46 @@
+// tests/test_mgtm_cpp.cpp
+// C++17 compile-and-run ABI / format / scheduler unit test for Magatama headers.
+
+#include "magatama_cuda.h"
+#include "magatama_spec_sched.hpp"
+#include "mgtm_format.h"
+
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+
+int main() {
+    // 1. Verify .mgtm binary format constants & helpers
+    static_assert(sizeof(mgtm::MgtmHeader) == mgtm::MGTM_HEADER_SIZE, "MgtmHeader size");
+    static_assert(sizeof(mgtm::MgtmTensorDesc) == mgtm::MGTM_TENSOR_DESC_SIZE, "MgtmTensorDesc size");
+    static_assert(mgtm::align_up(1, 128) == 128, "align_up(1, 128)");
+    static_assert(mgtm::align_up(128, 128) == 128, "align_up(128, 128)");
+    static_assert(mgtm::align_up(129, 128) == 256, "align_up(129, 128)");
+    static_assert(mgtm::dtype_group_size(mgtm::MgtmDtype::Q8_0) == 32u, "Q8_0 G=32");
+    static_assert(mgtm::dtype_group_size(mgtm::MgtmDtype::Q2_DP4A) == 64u, "Q2 G=64");
+    static_assert(mgtm::dtype_group_size(mgtm::MgtmDtype::Q3_DP4A) == 128u, "Q3 G=128");
+    static_assert(mgtm::dtype_group_size(mgtm::MgtmDtype::Q4_DP4A) == 128u, "Q4 G=128");
+
+    // 2. Verify C99 ABI structs zero-init cleanly in C++17
+    MgtmDeviceInfo dev{};
+    MgtmBenchResult bench{};
+    MgtmModelInfo model{};
+    assert(sizeof(dev.name) == 128);
+    assert(bench.ctx_len == 0);
+    assert(model.max_ctx == 0);
+
+    // 3. Verify SpecMode & DrafterKind helpers
+    assert(std::strcmp(magatama::spec_mode_name(magatama::SpecMode::BASELINE), "BASELINE") == 0);
+    assert(std::strcmp(magatama::spec_mode_name(magatama::SpecMode::MTP), "MTP") == 0);
+    assert(std::strcmp(magatama::spec_mode_name(magatama::SpecMode::DFLASH), "DFLASH") == 0);
+    assert(std::strcmp(magatama::spec_mode_name(magatama::SpecMode::DSPARK), "DSPARK") == 0);
+    assert(std::strcmp(magatama::spec_mode_name(magatama::SpecMode::DFLY), "DFLY") == 0);
+    assert(std::strcmp(magatama::drafter_kind_name(magatama::DrafterKind::DFLASH), "DFLASH") == 0);
+
+    magatama::TargetCallbacks cb{};
+    assert(!cb.valid());
+    assert(!cb.supports_speculation());
+
+    std::printf("[PASS] test_mgtm_cpp: ABI, format, and scheduler checks succeeded.\n");
+    return 0;
+}

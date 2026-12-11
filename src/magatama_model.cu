@@ -9,6 +9,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#define _fseeki64 fseeko
 #endif
 
 #include <cuda_fp16.h>
@@ -987,8 +989,7 @@ MGTM_API int32_t magatama_model_load(
 ) {
     using namespace magatama;
     if (!mgtm_path || !out_handle) return -1;
-    if (max_ctx < 64) max_ctx = 64;
-    if (max_ctx > 65536) max_ctx = 65536;
+    if (max_ctx < 64 || max_ctx > 262144) return -1;
 
     FILE* fp = std::fopen(mgtm_path, "rb");
     if (!fp) return -2;
@@ -1400,6 +1401,15 @@ static inline void launch_rmsnorm_quant(
     }
 }
 
+static inline void launch_linear_prequant_m_argmax(
+    magatama::Qwen35Model* m,
+    const magatama::QuantLinear& ql,
+    const int4* x_q8,
+    const float* x_s,
+    int32_t* out_tok,
+    int M
+);
+
 static void record_forward_kernels(magatama::Qwen35Model* m, bool compute_logits) {
     using namespace magatama;
     for (int l = 0; l < Qwen35Model::NUM_LAYERS; ++l) {
@@ -1459,9 +1469,7 @@ static void record_forward_kernels(magatama::Qwen35Model* m, bool compute_logits
     if (compute_logits) {
         int g_lm = (m->lm_head.dtype == 10) ? 64 : 128;
         launch_rmsnorm_quant(m, m->d_proj, m->d_final_norm, nullptr, g_lm);
-        launch_linear_prequant(m, m->lm_head, m->d_logits);
-        argmax_stage1_kernel<<<28, 256, 0, m->stream>>>(m->d_logits, Qwen35Model::VOCAB, m->d_arg_v, m->d_arg_i);
-        argmax_stage2_kernel<<<1, 32, 0, m->stream>>>(m->d_arg_v, m->d_arg_i, 28, m->d_next_tok);
+        launch_linear_prequant_m_argmax(m, m->lm_head, m->d_x_q8, m->d_x_s, m->d_next_tok, 1);
         cudaMemcpyAsync(m->h_tok_pinned, m->d_next_tok, sizeof(int32_t), cudaMemcpyDeviceToHost, m->stream);
     }
 }
@@ -1545,8 +1553,12 @@ static int32_t snapshot_kick_async(magatama::Qwen35Model* m) {
             m->backup_on_host = false;
         } else {
             if (m->d_ssm_backup) { cudaFree(m->d_ssm_backup); m->d_ssm_backup = nullptr; }
+            if (m->d_conv_backup) { cudaFree(m->d_conv_backup); m->d_conv_backup = nullptr; }
             if (cudaMallocHost(&m->d_ssm_backup, ssm_bytes) != cudaSuccess ||
                 cudaMallocHost(&m->d_conv_backup, conv_bytes) != cudaSuccess) {
+                if (m->d_ssm_backup) { cudaFreeHost(m->d_ssm_backup); m->d_ssm_backup = nullptr; }
+                if (m->d_conv_backup) { cudaFreeHost(m->d_conv_backup); m->d_conv_backup = nullptr; }
+                m->backup_on_host = false;
                 return -2;
             }
             m->backup_on_host = true;
@@ -1564,11 +1576,14 @@ static int32_t snapshot_kick_async(magatama::Qwen35Model* m) {
             m->dn_save_on_host = false;
         } else {
             if (m->d_dn_qkv_save) { cudaFree(m->d_dn_qkv_save); m->d_dn_qkv_save = nullptr; }
+            if (m->d_dn_ab_save) { cudaFree(m->d_dn_ab_save); m->d_dn_ab_save = nullptr; }
             if (cudaMallocHost(&m->d_dn_qkv_save, qkv_save_bytes) == cudaSuccess &&
                 cudaMallocHost(&m->d_dn_ab_save, ab_save_bytes) == cudaSuccess) {
                 m->dn_save_on_host = true;
             } else {
                 if (m->d_dn_qkv_save) { cudaFreeHost(m->d_dn_qkv_save); m->d_dn_qkv_save = nullptr; }
+                if (m->d_dn_ab_save) { cudaFreeHost(m->d_dn_ab_save); m->d_dn_ab_save = nullptr; }
+                m->dn_save_on_host = false;
             }
         }
     }

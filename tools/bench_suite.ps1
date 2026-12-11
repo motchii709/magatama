@@ -10,10 +10,10 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Model     = "E:\LLM\models\qwen3.5-9b-magatama-q3-rco.mgtm",
-    [string]$Tokenizer = "E:\LLM\models\qwen3.5-9b\tokenizer.json",
-    [string]$Mtp       = "E:\LLM\models\qwen3.5-9b-mtp-q3.mgtm",
-    [string]$Dflash    = "E:\LLM\models\qwen3.5-9b-dflash-q3.mgtm",
+    [string]$Model     = $env:MAGATAMA_MODEL,
+    [string]$Tokenizer = $env:MAGATAMA_TOKENIZER,
+    [string]$Mtp       = $env:MAGATAMA_MTP,
+    [string]$Dflash    = $env:MAGATAMA_DFLASH,
     [int]$MaxCtx       = 4096,
     [int]$MaxTokens    = 128,
     [string]$Exe       = "",
@@ -32,12 +32,12 @@ if ([string]::IsNullOrWhiteSpace($Exe)) {
 }
 
 foreach ($req in @(
-    @{ Name = "Executable"; Path = $Exe },
-    @{ Name = "Model";      Path = $Model },
-    @{ Name = "Tokenizer";  Path = $Tokenizer }
+    @{ Name = "Executable"; Path = $Exe; Hint = "Build with build.ps1 or pass -Exe" },
+    @{ Name = "Model";      Path = $Model; Hint = "Pass -Model <path> or set MAGATAMA_MODEL" },
+    @{ Name = "Tokenizer";  Path = $Tokenizer; Hint = "Pass -Tokenizer <path> or set MAGATAMA_TOKENIZER" }
 )) {
-    if (-not (Test-Path -LiteralPath $req.Path)) {
-        throw "[bench_suite] Required $($req.Name) not found: $($req.Path)"
+    if ([string]::IsNullOrWhiteSpace($req.Path) -or -not (Test-Path -LiteralPath $req.Path)) {
+        throw "[bench_suite] Required $($req.Name) not found: '$($req.Path)'. $($req.Hint)."
     }
 }
 

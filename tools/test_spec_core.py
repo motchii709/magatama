@@ -1,10 +1,27 @@
-import ctypes, time
+import argparse, ctypes, os, sys, time
+from pathlib import Path
 import numpy as np
 from tokenizers import Tokenizer
 
-DLL = r"G:\Playgrounds\magatama\build\magatama_cuda.dll"
-MODEL = r"E:\LLM\models\qwen3.5-9b-magatama-q3-rco.mgtm"
-TOK = r"E:\LLM\models\qwen3.5-9b\tokenizer.json"
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_DEFAULT_DLL = _REPO_ROOT / "build" / ("magatama_cuda.dll" if os.name == "nt" else "libmagatama_cuda.so")
+
+ap = argparse.ArgumentParser(description="Verify Magatama batched step, rollback, tap, and scaling.")
+ap.add_argument("--dll", type=Path, default=_DEFAULT_DLL, help="Path to magatama_cuda shared library")
+ap.add_argument("--model", type=Path, default=os.environ.get("MAGATAMA_MODEL", ""), help="Path to .mgtm model file")
+ap.add_argument("--tokenizer", type=Path, default=os.environ.get("MAGATAMA_TOKENIZER", ""), help="Path to tokenizer.json")
+args = ap.parse_args()
+
+if not str(args.model) or not args.model.is_file():
+    sys.exit("[ERROR] Provide --model <path> (or set MAGATAMA_MODEL)")
+if not str(args.tokenizer) or not args.tokenizer.is_file():
+    sys.exit("[ERROR] Provide --tokenizer <path> (or set MAGATAMA_TOKENIZER)")
+if not args.dll.is_file():
+    sys.exit(f"[ERROR] Library not found: {args.dll} (build first or pass --dll)")
+
+DLL = str(args.dll)
+MODEL = str(args.model)
+TOK = str(args.tokenizer)
 
 class MgtmModelInfo(ctypes.Structure):
     _fields_ = [

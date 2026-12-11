@@ -24,8 +24,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: gcc -std=c99 -Wall -Wextra -Werror -pedantic -fsyntax-only -Iinclude include/magatama_cuda.h
-      - run: g++ -std=c++17 -O2 -Wall -Wextra -Werror -Iinclude tests/test_mgtm_cpp.cpp -o /tmp/t && /tmp/t
+      - name: Verify C99 header ABI
+        run: |
+          printf '#include "magatama_cuda.h"\nint main(void) { MgtmModelInfo info = {0}; return sizeof(info) == 0; }\n' \
+            | gcc -std=c99 -Wall -Wextra -Werror -pedantic -fsyntax-only -Iinclude -x c -
+      - name: Build and run C++17 header/ABI test
+        run: g++ -std=c++17 -O2 -Wall -Wextra -Werror -Iinclude tests/test_mgtm_cpp.cpp -o /tmp/t && /tmp/t
 
   cuda-ptxas-spill-gate:
     runs-on: ubuntu-latest
@@ -33,4 +37,19 @@ jobs:
       image: nvidia/cuda:12.6.3-devel-ubuntu22.04
     steps:
       - uses: actions/checkout@v4
-      - run: make bench
+      - name: Compile CUDA library & benchmark and enforce ptxas 0-Spill Gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          GENCODE="-gencode=arch=compute_61,code=sm_61 -gencode=arch=compute_75,code=sm_75 -gencode=arch=compute_86,code=sm_86 -gencode=arch=compute_89,code=sm_89 -gencode=arch=compute_89,code=compute_89"
+          nvcc -O3 -std=c++17 --shared -Xcompiler -fPIC --ptxas-options=-v \
+            -DMAGATAMA_BUILDING_DLL -Iinclude -Ikernels \
+            $GENCODE \
+            src/magatama_engine.cu src/magatama_model.cu kernels/deltanet_step.cu \
+            -o /tmp/libmagatama_cuda.so 2>&1 | tee /tmp/ptxas_dll.log
+          nvcc -O3 -std=c++17 --ptxas-options=-v \
+            -Iinclude -Ikernels \
+            $GENCODE \
+            tests/bench_dp4a_v4.cu \
+            -o /tmp/bench_dp4a_v4 2>&1 | tee /tmp/ptxas_bench.log
+          python3 tools/check_ptxas_spill.py /tmp/ptxas_dll.log /tmp/ptxas_bench.log

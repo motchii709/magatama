@@ -760,13 +760,28 @@ int main(int argc, char** argv) {
 #endif
     using Clock = std::chrono::steady_clock;
 
-    std::string model_path = R"(E:\LLM\models\qwen3.5-9b-magatama-q3-rco.mgtm)";
-    std::string tok_path   = R"(E:\LLM\models\qwen3.5-9b\tokenizer.json)";
-    std::string prompt     = "Hello! Introduce yourself briefly.";
+    auto getenv_str = [](const char* k) -> std::string {
+#ifdef _WIN32
+        char* buf = nullptr;
+        size_t len = 0;
+        if (_dupenv_s(&buf, &len, k) == 0 && buf != nullptr) {
+            std::string s(buf);
+            std::free(buf);
+            return s;
+        }
+        return std::string();
+#else
+        const char* v = std::getenv(k);
+        return v ? std::string(v) : std::string();
+#endif
+    };
+    std::string model_path  = getenv_str("MAGATAMA_MODEL");
+    std::string tok_path    = getenv_str("MAGATAMA_TOKENIZER");
+    std::string prompt      = "Hello! Introduce yourself briefly.";
     std::string prompt_file;
-    std::string mode_str   = "baseline";
-    std::string mtp_path;
-    std::string dflash_path;
+    std::string mode_str    = "baseline";
+    std::string mtp_path    = getenv_str("MAGATAMA_MTP");
+    std::string dflash_path = getenv_str("MAGATAMA_DFLASH");
     int32_t verify_m   = 0;
     int32_t max_tokens = 128;
     int32_t max_ctx    = 4096;
@@ -844,6 +859,17 @@ int main(int argc, char** argv) {
         prompt.assign((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
     }
 
+    if (tok_path.empty()) {
+        std::fprintf(stderr, "[ERROR] Missing required --tokenizer <path> (or MAGATAMA_TOKENIZER env var)\n");
+        print_usage(args[0].c_str());
+        return 1;
+    }
+    if (!tokenize_only && model_path.empty()) {
+        std::fprintf(stderr, "[ERROR] Missing required --model <path> (or MAGATAMA_MODEL env var)\n");
+        print_usage(args[0].c_str());
+        return 1;
+    }
+
     auto t_tok0 = Clock::now();
     ByteLevelBPETokenizer tok;
     if (!tok.load_from_file(tok_path)) {
@@ -919,10 +945,14 @@ int main(int argc, char** argv) {
                           || (spec_mode == magatama::SpecMode::DSPARK && !dflash_path.empty());
 
     if (want_mtp && mtp_path.empty()) {
-        mtp_path = R"(E:\LLM\models\qwen3.5-9b-mtp-q2.mgtm)";
+        std::fprintf(stderr, "[ERROR] --mode %s requires --mtp <path> (or MAGATAMA_MTP env var)\n", mode_str.c_str());
+        cleanup_all();
+        return 1;
     }
     if (want_dflash && dflash_path.empty()) {
-        dflash_path = R"(E:\LLM\models\qwen3.5-9b-dflash-q2.mgtm)";
+        std::fprintf(stderr, "[ERROR] --mode %s requires --dflash <path> (or MAGATAMA_DFLASH env var)\n", mode_str.c_str());
+        cleanup_all();
+        return 1;
     }
 
     if (want_mtp) {

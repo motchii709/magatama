@@ -505,8 +505,8 @@ __global__ void full_attn_qknorm_rope_cache_batch_kernel(
     if (d < 64) srot[d] = normed;
     __syncthreads();
     if (d < 64) {
-        int pair = (d < 32) ? d : (d - 32);
-        float freq = 1.0f / powf(10000000.0f, (float)(pair * 2) / 64.0f);
+        int pair = d & 31;
+        float freq = expf((-2.0f / 64.0f * 16.11809565095832f) * (float)pair);
         float ang = (float)pos * freq;
         float c = cosf(ang);
         float s = sinf(ang);

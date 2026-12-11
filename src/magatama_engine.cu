@@ -16,18 +16,37 @@
 
 using namespace magatama;
 
-static inline void dispatch_gemm_v4(
+static inline bool is_valid_gemm_m(int32_t M) {
+    return (M == 1 || M == 2 || M == 4 || M == 8 || M == 16);
+}
+
+static inline bool is_valid_gemm_fmt(int32_t fmt) {
+    return (fmt == 2 || fmt == 3 || fmt == 4);
+}
+
+static inline cudaError_t dispatch_gemm_v4(
     int32_t fmt, const WeightView& w,
     const int4* x_q8, const float* x_scales, float* y_out,
     int32_t M, int32_t N, int32_t K, cudaStream_t stream)
 {
+    if (!is_valid_gemm_fmt(fmt) || !is_valid_gemm_m(M) || N <= 0 || K <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    const int32_t g = (fmt == 2) ? 64 : 128;
+    if ((K % g) != 0 || !w.scales || !x_q8 || !x_scales || !y_out) {
+        return cudaErrorInvalidValue;
+    }
     if (fmt == 2) {
+        if (!w.w_q2_or_lo2) return cudaErrorInvalidValue;
         launch_gemm_dp4a_v4<QuantFmt::Q2_DP4A>(w, x_q8, x_scales, y_out, M, N, K, stream);
     } else if (fmt == 3) {
+        if (!w.w_q2_or_lo2 || !w.w_q3_hi1) return cudaErrorInvalidValue;
         launch_gemm_dp4a_v4<QuantFmt::Q3_DP4A>(w, x_q8, x_scales, y_out, M, N, K, stream);
     } else {
+        if (!w.w_q4) return cudaErrorInvalidValue;
         launch_gemm_dp4a_v4<QuantFmt::Q4_DP4A>(w, x_q8, x_scales, y_out, M, N, K, stream);
     }
+    return cudaGetLastError();
 }
 
 extern "C" {
@@ -70,8 +89,7 @@ MGTM_API int32_t magatama_gemm_dp4a_v4(
     w.w_q3_hi1 = (const uint16_t*)w_q3_hi1;
     w.w_q4 = (const uint2*)w_q4;
     w.scales = (const half*)scales_fp16;
-    dispatch_gemm_v4(fmt, w, (const int4*)x_q8, x_scales, y_out, M, N, K, (cudaStream_t)cuda_stream);
-    return (int32_t)cudaGetLastError();
+    return (int32_t)dispatch_gemm_v4(fmt, w, (const int4*)x_q8, x_scales, y_out, M, N, K, (cudaStream_t)cuda_stream);
 }
 
 MGTM_API int32_t magatama_run_bench(
@@ -84,8 +102,8 @@ MGTM_API int32_t magatama_run_bench(
     int32_t iters,
     MgtmBenchResult* out_result)
 {
-    if (!out_result || (fmt != 2 && fmt != 3 && fmt != 4) ||
-        (M != 1 && M != 2 && M != 4 && M != 8 && M != 16) ||
+    if (!out_result || !is_valid_gemm_fmt(fmt) || !is_valid_gemm_m(M) ||
+        N <= 0 || K <= 0 || (K % 128) != 0 ||
         ctx_len < 512 || ctx_len > 262144) {
         return -1;
     }
@@ -106,21 +124,45 @@ MGTM_API int32_t magatama_run_bench(
     void *d_w1 = nullptr, *d_w2 = nullptr, *d_sc = nullptr;
     int4* d_x = nullptr;
     float *d_xsc = nullptr, *d_y = nullptr, *d_y1 = nullptr;
-    const size_t w1_sz = (fmt == 2) ? q2_bytes : ((fmt == 3) ? q3_lo_bytes : q4_bytes);
-    cudaMalloc(&d_w1, w1_sz);
-    if (fmt == 3) cudaMalloc(&d_w2, q3_hi_bytes);
-    cudaMalloc(&d_sc, sc_bytes);
-    cudaMalloc(&d_x, (size_t)M * K);
-    cudaMalloc(&d_xsc, (size_t)M * (K / 128) * sizeof(float));
-    cudaMalloc(&d_y, (size_t)M * N * sizeof(float));
-    cudaMalloc(&d_y1, (size_t)N * sizeof(float));
+    cudaStream_t stream = nullptr;
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t instance = nullptr;
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
 
-    cudaMemset(d_w1, 0x55, w1_sz);
-    if (d_w2) cudaMemset(d_w2, 0x33, q3_hi_bytes);
-    cudaMemset(d_sc, 0x3C, sc_bytes);
-    cudaMemset(d_x, 0x05, (size_t)M * K);
+    auto cleanup = [&]() {
+        if (ev0) cudaEventDestroy(ev0);
+        if (ev1) cudaEventDestroy(ev1);
+        if (instance) cudaGraphExecDestroy(instance);
+        if (graph) cudaGraphDestroy(graph);
+        if (stream) cudaStreamDestroy(stream);
+        if (d_w1) cudaFree(d_w1);
+        if (d_w2) cudaFree(d_w2);
+        if (d_sc) cudaFree(d_sc);
+        if (d_x) cudaFree(d_x);
+        if (d_xsc) cudaFree(d_xsc);
+        if (d_y) cudaFree(d_y);
+        if (d_y1) cudaFree(d_y1);
+    };
+    auto fail = [&](cudaError_t e) -> int32_t {
+        cleanup();
+        return (e != cudaSuccess) ? (int32_t)e : -2;
+    };
+
+    const size_t w1_sz = (fmt == 2) ? q2_bytes : ((fmt == 3) ? q3_lo_bytes : q4_bytes);
+    if ((err = cudaMalloc(&d_w1, w1_sz)) != cudaSuccess) return fail(err);
+    if (fmt == 3 && (err = cudaMalloc(&d_w2, q3_hi_bytes)) != cudaSuccess) return fail(err);
+    if ((err = cudaMalloc(&d_sc, sc_bytes)) != cudaSuccess) return fail(err);
+    if ((err = cudaMalloc(&d_x, (size_t)M * K)) != cudaSuccess) return fail(err);
+    if ((err = cudaMalloc(&d_xsc, (size_t)M * (K / 128) * sizeof(float))) != cudaSuccess) return fail(err);
+    if ((err = cudaMalloc(&d_y, (size_t)M * N * sizeof(float))) != cudaSuccess) return fail(err);
+    if ((err = cudaMalloc(&d_y1, (size_t)N * sizeof(float))) != cudaSuccess) return fail(err);
+
+    if ((err = cudaMemset(d_w1, 0x55, w1_sz)) != cudaSuccess) return fail(err);
+    if (d_w2 && (err = cudaMemset(d_w2, 0x33, q3_hi_bytes)) != cudaSuccess) return fail(err);
+    if ((err = cudaMemset(d_sc, 0x3C, sc_bytes)) != cudaSuccess) return fail(err);
+    if ((err = cudaMemset(d_x, 0x05, (size_t)M * K)) != cudaSuccess) return fail(err);
     std::vector<float> h_xsc((size_t)M * (K / 128), 0.01f);
-    cudaMemcpy(d_xsc, h_xsc.data(), h_xsc.size() * sizeof(float), cudaMemcpyHostToDevice);
+    if ((err = cudaMemcpy(d_xsc, h_xsc.data(), h_xsc.size() * sizeof(float), cudaMemcpyHostToDevice)) != cudaSuccess) return fail(err);
 
     WeightView w{};
     w.w_q2_or_lo2 = (const uint32_t*)d_w1;
@@ -128,16 +170,15 @@ MGTM_API int32_t magatama_run_bench(
     w.w_q4 = (const uint2*)d_w1;
     w.scales = (const half*)d_sc;
 
-    cudaStream_t stream = nullptr;
-    cudaStreamCreate(&stream);
+    if ((err = cudaStreamCreate(&stream)) != cudaSuccess) return fail(err);
 
     // 1) Width-invariance check (M vs M=1)
-    dispatch_gemm_v4(fmt, w, d_x, d_xsc, d_y, M, N, K, stream);
-    dispatch_gemm_v4(fmt, w, d_x, d_xsc, d_y1, 1, N, K, stream);
-    cudaStreamSynchronize(stream);
+    if ((err = dispatch_gemm_v4(fmt, w, d_x, d_xsc, d_y, M, N, K, stream)) != cudaSuccess) return fail(err);
+    if ((err = dispatch_gemm_v4(fmt, w, d_x, d_xsc, d_y1, 1, N, K, stream)) != cudaSuccess) return fail(err);
+    if ((err = cudaStreamSynchronize(stream)) != cudaSuccess) return fail(err);
     std::vector<float> h_ym(N), h_y1(N);
-    cudaMemcpy(h_ym.data(), d_y, N * sizeof(float), cudaMemcpyDeviceToHost);
-    cudaMemcpy(h_y1.data(), d_y1, N * sizeof(float), cudaMemcpyDeviceToHost);
+    if ((err = cudaMemcpy(h_ym.data(), d_y, N * sizeof(float), cudaMemcpyDeviceToHost)) != cudaSuccess) return fail(err);
+    if ((err = cudaMemcpy(h_y1.data(), d_y1, N * sizeof(float), cudaMemcpyDeviceToHost)) != cudaSuccess) return fail(err);
     float max_diff = 0.0f;
     for (int i = 0; i < N; ++i) {
         float d = fabsf(h_ym[i] - h_y1[i]);
@@ -145,24 +186,29 @@ MGTM_API int32_t magatama_run_bench(
     }
 
     // 2) CUDA Graph GEMM timing
-    cudaGraph_t graph = nullptr;
-    cudaGraphExec_t instance = nullptr;
-    cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
-    dispatch_gemm_v4(fmt, w, d_x, d_xsc, d_y, M, N, K, stream);
-    cudaStreamEndCapture(stream, &graph);
-    cudaGraphInstantiate(&instance, graph, nullptr, nullptr, 0);
+    if ((err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal)) != cudaSuccess) return fail(err);
+    if ((err = dispatch_gemm_v4(fmt, w, d_x, d_xsc, d_y, M, N, K, stream)) != cudaSuccess) {
+        cudaStreamEndCapture(stream, &graph);
+        return fail(err);
+    }
+    if ((err = cudaStreamEndCapture(stream, &graph)) != cudaSuccess) return fail(err);
+    if ((err = cudaGraphInstantiate(&instance, graph, nullptr, nullptr, 0)) != cudaSuccess) return fail(err);
 
-    for (int i = 0; i < 10; ++i) cudaGraphLaunch(instance, stream);
-    cudaStreamSynchronize(stream);
+    for (int i = 0; i < 10; ++i) {
+        if ((err = cudaGraphLaunch(instance, stream)) != cudaSuccess) return fail(err);
+    }
+    if ((err = cudaStreamSynchronize(stream)) != cudaSuccess) return fail(err);
 
-    cudaEvent_t ev0, ev1;
-    cudaEventCreate(&ev0); cudaEventCreate(&ev1);
-    cudaEventRecord(ev0, stream);
-    for (int i = 0; i < iters; ++i) cudaGraphLaunch(instance, stream);
-    cudaEventRecord(ev1, stream);
-    cudaEventSynchronize(ev1);
+    if ((err = cudaEventCreate(&ev0)) != cudaSuccess) return fail(err);
+    if ((err = cudaEventCreate(&ev1)) != cudaSuccess) return fail(err);
+    if ((err = cudaEventRecord(ev0, stream)) != cudaSuccess) return fail(err);
+    for (int i = 0; i < iters; ++i) {
+        if ((err = cudaGraphLaunch(instance, stream)) != cudaSuccess) return fail(err);
+    }
+    if ((err = cudaEventRecord(ev1, stream)) != cudaSuccess) return fail(err);
+    if ((err = cudaEventSynchronize(ev1)) != cudaSuccess) return fail(err);
     float total_ms = 0.0f;
-    cudaEventElapsedTime(&total_ms, ev0, ev1);
+    if ((err = cudaEventElapsedTime(&total_ms, ev0, ev1)) != cudaSuccess) return fail(err);
 
     // 3) Real KV4 context & Tiered Host-Pinned DMA prefetch benchmark (Qwen3.5-9B: 8 Full-Attn layers, 9.0 KiB/tok)
     const uint64_t kv4_total = (uint64_t)ctx_len * 9216ULL;
@@ -214,11 +260,7 @@ MGTM_API int32_t magatama_run_bench(
     out_result->ctx_len = ctx_len;
     out_result->tiered_kv_active = tiered ? 1 : 0;
 
-    cudaEventDestroy(ev0); cudaEventDestroy(ev1);
-    cudaGraphExecDestroy(instance); cudaGraphDestroy(graph);
-    cudaStreamDestroy(stream);
-    cudaFree(d_w1); if (d_w2) cudaFree(d_w2); cudaFree(d_sc);
-    cudaFree(d_x); cudaFree(d_xsc); cudaFree(d_y); cudaFree(d_y1);
+    cleanup();
     return 0;
 }
 

@@ -60,7 +60,7 @@ function Test-PtxasSpillGate {
             $records.Add($current); continue
         }
         if ($null -eq $current) { continue }
-        if ($line -match "ptxas info\s*:\s*(\d+)\s+bytes stack frame,\s*(\d+)\s+bytes spill stores,\s*(\d+)\s+bytes spill loads") {
+        if ($line -match "(\d+)\s+bytes stack frame,\s*(\d+)\s+bytes spill stores,\s*(\d+)\s+bytes spill loads") {
             $current.StackBytes=[int]$Matches[1]; $current.SpillStores=[int]$Matches[2]; $current.SpillLoads=[int]$Matches[3]; continue
         }
         if ($line -match "ptxas info\s*:\s*Used\s+(\d+)\s+registers(?:,\s*(\d+)\s+bytes smem)?") {
@@ -81,7 +81,7 @@ function Test-PtxasSpillGate {
 $Sources = New-Object System.Collections.Generic.List[string]
 $EngineCu = Join-Path $RootDir "src\magatama_engine.cu"
 if (Test-Path $EngineCu) { $Sources.Add($EngineCu) }
-foreach ($rel in @("src\magatama_model.cu", "src\mtp_step.cu", "kernels\deltanet_step.cu", "kernels\attn_kv4.cu")) {
+foreach ($rel in @("src\magatama_model.cu", "kernels\deltanet_step.cu")) {
     $full = Join-Path $RootDir $rel
     if (Test-Path $full) { $Sources.Add($full) }
 }

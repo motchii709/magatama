@@ -35,31 +35,77 @@ def classify_tensor(name: str, body_dtype: MgtmDtype, embed_dtype: MgtmDtype) ->
         return MgtmDtype.Q3_DP4A, MgtmLocation.DEVICE_VRAM, MgtmTensorRole.BODY, layer_idx
     return body_dtype, MgtmLocation.DEVICE_VRAM, MgtmTensorRole.BODY, layer_idx
 
-def encode_chunked(t_pt: torch.Tensor, dtype: MgtmDtype, chunk_rows: int = 4096) -> bytes:
+def stream_encode_tensor(
+    t_pt: torch.Tensor,
+    dtype: MgtmDtype,
+    out_f,
+    stage_dir: Path,
+    chunk_rows: int = 4096,
+) -> Tuple[int, bytes]:
+    """Stream-quantize a tensor directly to `out_f` with O(chunk_rows) peak RAM."""
+    h = hashlib.sha256()
     if dtype == MgtmDtype.FP32:
-        return np.ascontiguousarray(t_pt.to(torch.float32).numpy(), dtype=np.float32).tobytes()
+        raw = np.ascontiguousarray(t_pt.to(torch.float32).numpy(), dtype=np.float32).tobytes()
+        out_f.write(raw); h.update(raw)
+        return len(raw), h.digest()
     if dtype == MgtmDtype.FP16:
-        return np.ascontiguousarray(t_pt.to(torch.float16).numpy(), dtype=np.float16).tobytes()
+        raw = np.ascontiguousarray(t_pt.to(torch.float16).numpy(), dtype=np.float16).tobytes()
+        out_f.write(raw); h.update(raw)
+        return len(raw), h.digest()
+    pack_fn = {
+        MgtmDtype.Q8_0: pack_q8_0,
+        MgtmDtype.Q2_DP4A: pack_q2_dp4a,
+        MgtmDtype.Q3_DP4A: pack_q3_dp4a,
+        MgtmDtype.Q4_DP4A: pack_q4_dp4a,
+    }[dtype]
     N = int(t_pt.shape[0])
     if t_pt.ndim != 2 or N <= chunk_rows:
-        arr = t_pt.to(torch.float32).numpy()
-        return {MgtmDtype.Q8_0: pack_q8_0, MgtmDtype.Q2_DP4A: pack_q2_dp4a, MgtmDtype.Q3_DP4A: pack_q3_dp4a, MgtmDtype.Q4_DP4A: pack_q4_dp4a}[dtype](arr)
-    ql_p, qh_p, sc_p = [], [], []
+        raw = pack_fn(t_pt.to(torch.float32).numpy())
+        out_f.write(raw); h.update(raw)
+        return len(raw), h.digest()
+
     K, g = int(t_pt.shape[1]), dtype_group_size(dtype)
-    for r0 in range(0, N, chunk_rows):
-        r1 = min(N, r0 + chunk_rows)
-        sub = t_pt[r0:r1].to(torch.float32).numpy()
-        ng = (r1 - r0) * (K // g)
-        if dtype == MgtmDtype.Q8_0:
-            raw = pack_q8_0(sub); ql_p.append(raw[:ng*32]); sc_p.append(raw[ng*32:])
-        elif dtype == MgtmDtype.Q2_DP4A:
-            raw = pack_q2_dp4a(sub); ql_p.append(raw[:ng*16]); sc_p.append(raw[ng*16:])
-        elif dtype == MgtmDtype.Q3_DP4A:
-            raw = pack_q3_dp4a(sub); ql_p.append(raw[:ng*32]); qh_p.append(raw[ng*32:ng*48]); sc_p.append(raw[ng*48:])
-        elif dtype == MgtmDtype.Q4_DP4A:
-            raw = pack_q4_dp4a(sub); ql_p.append(raw[:ng*64]); sc_p.append(raw[ng*64:])
-        del sub
-    return b"".join(ql_p) + b"".join(qh_p) + b"".join(sc_p)
+    qh_tmp = stage_dir / "_qh.part"
+    sc_tmp = stage_dir / "_sc.part"
+    total_bytes = 0
+    has_qh = (dtype == MgtmDtype.Q3_DP4A)
+    fqh = open(qh_tmp, "wb") if has_qh else None
+    try:
+        with open(sc_tmp, "wb") as fsc:
+            for r0 in range(0, N, chunk_rows):
+                r1 = min(N, r0 + chunk_rows)
+                sub = t_pt[r0:r1].to(torch.float32).numpy()
+                ng = (r1 - r0) * (K // g)
+                raw = pack_fn(sub)
+                del sub
+                if dtype == MgtmDtype.Q8_0:
+                    ql, sc = raw[:ng * 32], raw[ng * 32:]
+                elif dtype == MgtmDtype.Q2_DP4A:
+                    ql, sc = raw[:ng * 16], raw[ng * 16:]
+                elif dtype == MgtmDtype.Q3_DP4A:
+                    ql, qh, sc = raw[:ng * 32], raw[ng * 32:ng * 48], raw[ng * 48:]
+                    fqh.write(qh)
+                else:  # Q4_DP4A
+                    ql, sc = raw[:ng * 64], raw[ng * 64:]
+                out_f.write(ql); h.update(ql); total_bytes += len(ql)
+                fsc.write(sc)
+                del raw
+    finally:
+        if fqh is not None:
+            fqh.close()
+
+    def _copy_part(part_path: Path) -> int:
+        n = 0
+        with open(part_path, "rb") as fin:
+            while buf := fin.read(4 * 1024 * 1024):
+                out_f.write(buf); h.update(buf); n += len(buf)
+        part_path.unlink(missing_ok=True)
+        return n
+
+    if has_qh:
+        total_bytes += _copy_part(qh_tmp)
+    total_bytes += _copy_part(sc_tmp)
+    return total_bytes, h.digest()
 
 def convert_model(model_dir: Path, out_path: Path, body_dtype: MgtmDtype, embed_dtype: MgtmDtype) -> None:
     t0 = time.time()
@@ -84,21 +130,21 @@ def convert_model(model_dir: Path, out_path: Path, body_dtype: MgtmDtype, embed_
                     dtype, loc, role, lidx = classify_tensor(name, body_dtype, embed_dtype)
                     t_pt = sf.get_tensor(name)
                     shape = tuple(int(x) for x in t_pt.shape)
-                    payload = encode_chunked(t_pt, dtype, chunk_rows=4096)
+                    target_f = fv if loc == MgtmLocation.DEVICE_VRAM else fh
+                    nb, sha = stream_encode_tensor(t_pt, dtype, target_f, stage_dir, chunk_rows=4096)
                     del t_pt
-                    nb = len(payload)
                     padded = align_up(nb, MGTM_ALIGN_BYTES)
                     pad = padded - nb
-                    rec = {"name": name, "dtype": dtype, "location": loc, "role": role, "layer_idx": lidx, "shape": shape, "nbytes": nb, "padded": padded, "sha256": hashlib.sha256(payload).digest()}
+                    if pad:
+                        target_f.write(b"\x00" * pad)
+                    rec = {"name": name, "dtype": dtype, "location": loc, "role": role, "layer_idx": lidx, "shape": shape, "nbytes": nb, "padded": padded, "sha256": sha}
                     if loc == MgtmLocation.DEVICE_VRAM:
-                        rec["rel_offset"] = vram_cur; fv.write(payload)
-                        if pad: fv.write(b"\x00" * pad)
+                        rec["rel_offset"] = vram_cur
                         vram_cur += padded; vram_recs.append(rec)
                     else:
-                        rec["rel_offset"] = host_cur; fh.write(payload)
-                        if pad: fh.write(b"\x00" * pad)
+                        rec["rel_offset"] = host_cur
                         host_cur += padded; host_recs.append(rec)
-                    del payload; done += 1
+                    done += 1
                     if done % 25 == 0 or done == total_tensors or nb > 50_000_000:
                         print(f"  [{done:3d}/{total_tensors}] {name:50s} {dtype.name:7s} {nb/1048576:6.1f} MiB | VRAM={vram_cur/1048576:6.1f} Host={host_cur/1048576:6.1f} ({time.time()-t0:.1f}s)", flush=True)
             gc.collect()
