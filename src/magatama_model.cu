@@ -748,6 +748,151 @@ __global__ void deltanet_recurrence_gated_norm_kernel(
     x_q8[h * 128 + j] = (int8_t)q;
 }
 
+// Single-read tiled DeltaNet recurrence: caches each 128x32 FP32 SSM tile (16 KiB) in shared memory
+// so Sh_in (49.5 MiB/tok across 24 layers) is read from GDDR6 ONCE instead of twice (-49.5 MiB/tok).
+// Grid: dim3(32, 4) = 128 blocks (32 heads x 4 column tiles of 32), Block: 128 threads (4 warps).
+__global__ __launch_bounds__(128, 3)
+void deltanet_recurrence_tile_kernel(
+    const float* __restrict__ qkv,        // [8192]: Q[2048], K[2048], V[4096]
+    const float* __restrict__ a,          // [32]
+    const float* __restrict__ b,          // [32]
+    const float* __restrict__ A_log,      // [32]
+    const float* __restrict__ dt_bias,    // [32]
+    float* const* __restrict__ d_dn_ptrs, // [4]: ssm_in, ssm_out, conv_in, conv_out
+    int lin_idx,
+    float* __restrict__ out_buf           // [4096] (reuses d_proj before out_proj)
+) {
+    const int h      = blockIdx.x;
+    const int tile   = blockIdx.y;        // 0..3 -> j_base = tile * 32
+    const int tid    = threadIdx.x;       // 0..127
+    const int warp   = tid >> 5;          // 0..3 -> 32 rows i per warp
+    const int lane   = tid & 31;          // 0..31 -> column within tile
+    const int j      = tile * 32 + lane;  // 0..127
+    const int kh     = h >> 1;
+
+    __shared__ float sq[128];
+    __shared__ float sk[128];
+    __shared__ float s_tile[128][32];     // 16 KiB, bank-conflict-free (lane -> bank lane)
+    __shared__ float s_part[4][32];       // 512 B partial reductions across 4 warps
+    __shared__ float sbuf_q[4];
+    __shared__ float sbuf_k[4];
+
+    // 1. Fused Q & K L2-normalization (single sync)
+    const float qv = __ldg(qkv + kh * 128 + tid);
+    const float kv = __ldg(qkv + 2048 + kh * 128 + tid);
+    float q2 = warp_reduce_sum(qv * qv);
+    float k2 = warp_reduce_sum(kv * kv);
+    if (lane == 0) {
+        sbuf_q[warp] = q2;
+        sbuf_k[warp] = k2;
+    }
+    __syncthreads();
+    if (tid < 32) {
+        float tq = (tid < 4) ? sbuf_q[tid] : 0.0f;
+        float tk = (tid < 4) ? sbuf_k[tid] : 0.0f;
+        tq = warp_reduce_sum(tq);
+        tk = warp_reduce_sum(tk);
+        if (tid == 0) {
+            sbuf_q[0] = rsqrtf(tq + 1e-6f) * 0.08838834764831845f;
+            sbuf_k[0] = rsqrtf(tk + 1e-6f);
+        }
+    }
+    __syncthreads();
+    sq[tid] = qv * sbuf_q[0];
+    sk[tid] = kv * sbuf_k[0];
+    __syncthreads();
+
+    const float ab    = a[h] + dt_bias[h];
+    const float sp    = (ab > 20.0f) ? ab : log1pf(expf(ab));
+    const float alpha = expf(-expf(A_log[h]) * sp);
+    const float beta  = 1.0f / (1.0f + expf(-b[h]));
+
+    const size_t head_off = (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
+    const float* Sh_in    = d_dn_ptrs[0] + head_off;
+    float*       Sh_out   = d_dn_ptrs[1] + head_off;
+
+    const int i_begin = warp * 32;
+    const int i_end   = i_begin + 32;
+
+    // 2. Single coalesced DRAM read of Sh_in -> cache in s_tile + partial v_pred
+    float vp = 0.0f;
+    #pragma unroll 4
+    for (int i = i_begin; i < i_end; ++i) {
+        float s_old = Sh_in[i * 128 + j];
+        s_tile[i][lane] = s_old;
+        vp = fmaf(s_old, sk[i], vp);
+    }
+    s_part[warp][lane] = vp;
+    __syncthreads();
+
+    const float v_pred = alpha * (s_part[0][lane] + s_part[1][lane] + s_part[2][lane] + s_part[3][lane]);
+    const float vh     = __ldg(qkv + 4096 + h * 128 + j);
+    const float delta  = beta * (vh - v_pred);
+
+    // 3. Update state from shared memory (ZERO second DRAM read!) + write Sh_out + partial out_j
+    float oj = 0.0f;
+    #pragma unroll 4
+    for (int i = i_begin; i < i_end; ++i) {
+        float s_new = fmaf(sk[i], delta, alpha * s_tile[i][lane]);
+        Sh_out[i * 128 + j] = s_new;
+        oj = fmaf(s_new, sq[i], oj);
+    }
+    s_part[warp][lane] = oj;
+    __syncthreads();
+
+    if (warp == 0) {
+        out_buf[h * 128 + j] = s_part[0][lane] + s_part[1][lane] + s_part[2][lane] + s_part[3][lane];
+    }
+}
+
+// Companion RMSNormGated + Q8 quantization epilogue (reads 16 KiB out_buf from L2)
+// Grid: 32 blocks (heads), Block: 128 threads
+__global__ void deltanet_gated_norm_quant_kernel(
+    const float* __restrict__ out_buf,   // [4096]
+    const float* __restrict__ z,         // [4096]
+    const float* __restrict__ lin_norm,  // [128]
+    int8_t* __restrict__ x_q8,           // [4096]
+    float* __restrict__ x_s,             // [4096 / group_size]
+    int group_size                       // 64 or 128
+) {
+    const int h = blockIdx.x;
+    const int j = threadIdx.x; // 0..127
+    __shared__ float sbuf[4];
+    __shared__ float s_abuf[4];
+
+    const float out_j = out_buf[h * 128 + j];
+    float o2 = warp_reduce_sum(out_j * out_j);
+    if ((j & 31) == 0) sbuf[j >> 5] = o2;
+    __syncthreads();
+    if (j < 32) {
+        float t = (j < 4) ? sbuf[j] : 0.0f;
+        t = warp_reduce_sum(t);
+        if (j == 0) sbuf[0] = rsqrtf(t / 128.0f + 1e-6f);
+    }
+    __syncthreads();
+    const float zv = z[h * 128 + j];
+    const float silu_z = zv / (1.0f + expf(-zv));
+    const float val = (out_j * sbuf[0] * lin_norm[j]) * silu_z;
+
+    float amax = warp_reduce_max(fabsf(val));
+    if ((j & 31) == 0) s_abuf[j >> 5] = amax;
+    __syncthreads();
+    float sc;
+    if (group_size == 128) {
+        float m = fmaxf(fmaxf(s_abuf[0], s_abuf[1]), fmaxf(s_abuf[2], s_abuf[3]));
+        sc = fmaxf(m / 127.0f, 1e-8f);
+        if (j == 0) x_s[h] = sc;
+    } else {
+        int half_id = j >> 6;
+        float m = fmaxf(s_abuf[half_id * 2], s_abuf[half_id * 2 + 1]);
+        sc = fmaxf(m / 127.0f, 1e-8f);
+        if ((j & 63) == 0) x_s[h * 2 + half_id] = sc;
+    }
+    int q = __float2int_rn(val / sc);
+    q = max(-127, min(127, q));
+    x_q8[h * 128 + j] = (int8_t)q;
+}
+
 // Full Attention Q/K Gemma RMSNorm + Partial RoPE (rotary_dim=64, theta=1e7) + KV cache store
 // Grid: 20 blocks (0..15 = Q heads, 16..19 = K/V heads), Block: 256 threads
 __global__ void full_attn_qknorm_rope_cache_kernel(
@@ -2236,9 +2381,11 @@ static void record_forward_kernels(magatama::Qwen35Model* m, bool compute_logits
                 m->d_qkv, L.conv1d_w, m->d_dn_ptrs, lin_idx, 8192
             );
             int g_out = (L.out_proj.dtype == 10) ? 64 : 128;
-            deltanet_recurrence_gated_norm_kernel<<<32, 128, 0, m->stream>>>(
-                m->d_qkv, m->d_z, m->d_a, m->d_b, L.A_log, L.dt_bias, L.lin_norm, m->d_dn_ptrs, lin_idx,
-                reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_out
+            deltanet_recurrence_tile_kernel<<<dim3(32, 4), 128, 0, m->stream>>>(
+                m->d_qkv, m->d_a, m->d_b, L.A_log, L.dt_bias, m->d_dn_ptrs, lin_idx, m->d_proj
+            );
+            deltanet_gated_norm_quant_kernel<<<32, 128, 0, m->stream>>>(
+                m->d_proj, m->d_z, L.lin_norm, reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_out
             );
             launch_linear_prequant(m, L.out_proj, m->d_proj);
             lin_idx++;
@@ -2253,8 +2400,8 @@ static void record_forward_kernels(magatama::Qwen35Model* m, bool compute_logits
                 m->d_qkv, m->d_k, m->d_v, L.q_norm, L.k_norm, L.k_cache, L.v_cache, m->d_pos
             );
             int g_o = (L.o_proj.dtype == 10) ? 64 : 128;
-            if (m->max_ctx >= 2048 && m->d_fa_part_o && m->d_fa_part_ml) {
-                // Issue #53: FlashDecoding Split-KV (256 blocks across all SMs for 64K-256K scaling)
+            if (m->max_ctx >= 8192 && m->d_fa_part_o && m->d_fa_part_ml) {
+                // Issue #53: FlashDecoding Split-KV (256 blocks across all SMs for 8K-256K scaling)
                 full_attn_decode_splitk_kernel<<<dim3(16, Qwen35Model::FA_SPLIT_K), 32, 0, m->stream>>>(
                     m->d_qkv, L.k_cache, L.v_cache, m->d_fa_part_o, m->d_fa_part_ml, m->d_pos
                 );

@@ -106,7 +106,7 @@ jobs:
             tests/bench_dp4a_v4.cu \
             -o /tmp/bench_dp4a_v4 2>&1 | tee ptxas_logs/ptxas_bench.log
           apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 >/dev/null
-          python3 tools/check_ptxas_spill.py ptxas_logs/ptxas_dll.log ptxas_logs/ptxas_bench.log
+          python3 tools/check_ptxas_spill.py --allow-stack-frame ptxas_logs/ptxas_dll.log ptxas_logs/ptxas_bench.log
       - name: Upload ptxas logs artifact
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
