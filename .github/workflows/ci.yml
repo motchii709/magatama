@@ -52,5 +52,5 @@ jobs:
             $GENCODE \
             tests/bench_dp4a_v4.cu \
             -o /tmp/bench_dp4a_v4 2>&1 | tee /tmp/ptxas_bench.log
-          apt-get update -qq && apt-get install -y -qq --no-install-recommends python3-minimal >/dev/null
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 >/dev/null
           python3 tools/check_ptxas_spill.py --allow-stack-frame /tmp/ptxas_dll.log /tmp/ptxas_bench.log
