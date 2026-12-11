@@ -284,13 +284,14 @@ void deltanet_ssm_replay_only_kernel(
 
     const float exp_A = expf(A_log[h]);
     const float dtb   = dt_bias[h];
-    const size_t head_off = (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
-    const float* Sh_in = d_dn_ptrs[0] + head_off;
 
     float sr[32];
-    #pragma unroll
-    for (int r = 0; r < 32; ++r) {
-        sr[r] = Sh_in[(i_base + r) * 128 + j];
+    {
+        const float* Sh_in = d_dn_ptrs[0] + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            sr[r] = Sh_in[(i_base + r) * 128 + j];
+        }
     }
 
     for (int t = 0; t < accepted; ++t) {
@@ -332,10 +333,12 @@ void deltanet_ssm_replay_only_kernel(
         __syncthreads();
     }
 
-    float* Sh_out = d_dn_ptrs[1] + head_off;
-    #pragma unroll
-    for (int r = 0; r < 32; ++r) {
-        Sh_out[(i_base + r) * 128 + j] = sr[r];
+    {
+        float* Sh_out = d_dn_ptrs[1] + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            Sh_out[(i_base + r) * 128 + j] = sr[r];
+        }
     }
 }
 
