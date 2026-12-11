@@ -758,7 +758,7 @@ inline void launch_gemm_dp4a_v4_argmax(
     switch (M) {
         case 1:  run(std::integral_constant<int,1>{}, std::integral_constant<int,1>{},  std::integral_constant<int,8>{}); break;
         case 2:  run(std::integral_constant<int,1>{}, std::integral_constant<int,2>{},  std::integral_constant<int,8>{}); break;
-        case 4:  run(std::integral_constant<int,4>{}, std::integral_constant<int,4>{},  std::integral_constant<int,8>{}); break;
+        case 4:  run(std::integral_constant<int,4>{}, std::integral_constant<int,4>{},  std::integral_constant<int,6>{}); break;
         case 8:  run(std::integral_constant<int,4>{}, std::integral_constant<int,8>{},  std::integral_constant<int,4>{}); break;
         case 16: run(std::integral_constant<int,4>{}, std::integral_constant<int,16>{}, std::integral_constant<int,2>{}); break;
         default: return;
