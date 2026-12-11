@@ -80,7 +80,9 @@ struct DFlashDrafter {
     cudaGraphExec_t draft_graph_exec[3][2] = {};                // [b_idx: 4/8/16][has_margins: 0/1]
     cudaGraphExec_t draft_swap_layer_graph[3][NUM_LAYERS] = {}; // [b_idx][l] for l < swap_k
     cudaGraphExec_t draft_swap_suffix_graph[3][2] = {};         // [b_idx][has_margins] for l >= swap_k + lm_head
-    cudaGraphExec_t ingest_graph_exec[5] = {};                  // [m_idx: 1/2/4/8/16]
+    cudaGraphExec_t ingest_graph_exec[5] = {};                  // [m_idx: 1/2/4/8/16] (swap_k == 0)
+    cudaGraphExec_t ingest_swap_prefix_graph[5] = {};           // [m_idx] resident fc + hidden_norm
+    cudaGraphExec_t ingest_swap_layer_graph[5][NUM_LAYERS] = {};// [m_idx][l] per-layer k_proj + v_proj + kv_store
 
     cudaEvent_t ev0 = nullptr;
     cudaEvent_t ev1 = nullptr;
@@ -214,6 +216,10 @@ MGTM_API void magatama_dflash_free(void* dflash_handle) {
     }
     for (int mi = 0; mi < 5; ++mi) {
         if (df->ingest_graph_exec[mi]) cudaGraphExecDestroy(df->ingest_graph_exec[mi]);
+        if (df->ingest_swap_prefix_graph[mi]) cudaGraphExecDestroy(df->ingest_swap_prefix_graph[mi]);
+        for (int l = 0; l < DFlashDrafter::NUM_LAYERS; ++l) {
+            if (df->ingest_swap_layer_graph[mi][l]) cudaGraphExecDestroy(df->ingest_swap_layer_graph[mi][l]);
+        }
     }
     delete df;
 }
@@ -581,16 +587,15 @@ MGTM_API int32_t magatama_dflash_load(
     return 0;
 }
 
-static inline void dflash_emit_ingest_body(
+static inline void dflash_emit_ingest_prefix(
     magatama::Qwen35Model* target,
     magatama::DFlashDrafter* df,
     int M_pad
 ) {
     using namespace magatama;
-    cudaStream_t stream = target->stream;
     const int g_fc = (df->fc.dtype == 10) ? 64 : 128;
 
-    // 1. Concat 8 target taps [8, MAX_BATCH, 4096] -> [M_pad, 32768] Q8 -> fc [4096, 32768]
+    // 1. Concat 8 target taps [8, MAX_BATCH, 4096] -> [M_pad, 32768] Q8 -> fc [4096, 32768] (resident)
     launch_dflash_concat8_quant(target, df, M_pad, g_fc);
     launch_linear_prequant_m(target, df->fc, df->d_fc_q8, df->d_fc_s, df->d_ctx_feat, M_pad);
 
@@ -599,27 +604,48 @@ static inline void dflash_emit_ingest_body(
     launch_dflash_rmsnorm_std_quant_batch(
         target, df->d_ctx_feat, nullptr, df->hidden_norm, target->d_norm, M_pad, g_cur
     );
+}
 
-    // 3. Project target_hidden directly (NO input_layernorm) into each layer's draft KV cache
-    for (int l = 0; l < DFlashDrafter::NUM_LAYERS; ++l) {
-        const auto& L = df->layers[l];
-        const int g_k = (L.k_proj.dtype == 10) ? 64 : 128;
-        if (g_k != g_cur) {
-            quantize_x_batch(target, target->d_norm, M_pad, DFlashDrafter::HIDDEN, g_k);
-            g_cur = g_k;
-        }
-        launch_linear_prequant_m(target, L.k_proj, target->d_x_q8, target->d_x_s, df->d_df_k, M_pad);
+static inline void dflash_emit_ingest_layer(
+    magatama::Qwen35Model* target,
+    magatama::DFlashDrafter* df,
+    int M_pad,
+    int l
+) {
+    using namespace magatama;
+    cudaStream_t stream = target->stream;
+    const auto& L = df->layers[l];
+    int g_cur = (l == 0)
+        ? ((df->layers[0].k_proj.dtype == 10) ? 64 : 128)
+        : ((df->layers[l - 1].v_proj.dtype == 10) ? 64 : 128);
 
-        const int g_v = (L.v_proj.dtype == 10) ? 64 : 128;
-        if (g_v != g_cur) {
-            quantize_x_batch(target, target->d_norm, M_pad, DFlashDrafter::HIDDEN, g_v);
-            g_cur = g_v;
-        }
-        launch_linear_prequant_m(target, L.v_proj, target->d_x_q8, target->d_x_s, df->d_df_v, M_pad);
+    const int g_k = (L.k_proj.dtype == 10) ? 64 : 128;
+    if (g_k != g_cur) {
+        quantize_x_batch(target, target->d_norm, M_pad, DFlashDrafter::HIDDEN, g_k);
+        g_cur = g_k;
+    }
+    launch_linear_prequant_m(target, L.k_proj, target->d_x_q8, target->d_x_s, df->d_df_k, M_pad);
 
-        dflash_kv_norm_rope_store_kernel<<<dim3(DFlashDrafter::KV_HEADS, M_pad), DFlashDrafter::HEAD_DIM, 0, stream>>>(
-            df->d_df_k, df->d_df_v, L.k_norm, L.k_cache, L.v_cache, df->d_pos_kv
-        );
+    const int g_v = (L.v_proj.dtype == 10) ? 64 : 128;
+    if (g_v != g_cur) {
+        quantize_x_batch(target, target->d_norm, M_pad, DFlashDrafter::HIDDEN, g_v);
+        g_cur = g_v;
+    }
+    launch_linear_prequant_m(target, L.v_proj, target->d_x_q8, target->d_x_s, df->d_df_v, M_pad);
+
+    dflash_kv_norm_rope_store_kernel<<<dim3(DFlashDrafter::KV_HEADS, M_pad), DFlashDrafter::HEAD_DIM, 0, stream>>>(
+        df->d_df_k, df->d_df_v, L.k_norm, L.k_cache, L.v_cache, df->d_pos_kv
+    );
+}
+
+static inline void dflash_emit_ingest_body(
+    magatama::Qwen35Model* target,
+    magatama::DFlashDrafter* df,
+    int M_pad
+) {
+    dflash_emit_ingest_prefix(target, df, M_pad);
+    for (int l = 0; l < magatama::DFlashDrafter::NUM_LAYERS; ++l) {
+        dflash_emit_ingest_layer(target, df, M_pad, l);
     }
 }
 
@@ -753,25 +779,72 @@ MGTM_API int32_t magatama_dflash_ingest_ctx(
     const int M_pad = dflash_pad_m(num_tokens);
     const int m_idx = (M_pad == 1) ? 0 : (M_pad == 2 ? 1 : (M_pad == 4 ? 2 : (M_pad == 8 ? 3 : 4)));
 
-    if (!df->ingest_graph_exec[m_idx]) {
-        cudaGraph_t graph = nullptr;
-        if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-            dflash_emit_ingest_body(target, df, M_pad);
-            if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph != nullptr) {
-                cudaGraphInstantiate(&df->ingest_graph_exec[m_idx], graph, nullptr, nullptr, 0);
-                cudaGraphDestroy(graph);
+    if (df->swap_k <= 0) {
+        if (!df->ingest_graph_exec[m_idx]) {
+            cudaGraph_t graph = nullptr;
+            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                dflash_emit_ingest_body(target, df, M_pad);
+                if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph != nullptr) {
+                    cudaGraphInstantiate(&df->ingest_graph_exec[m_idx], graph, nullptr, nullptr, 0);
+                    cudaGraphDestroy(graph);
+                }
             }
         }
-    }
-
-    swap_ensure_dflash_all(target);
-
-    dflash_set_pos_kv_kernel<<<1, 1, 0, stream>>>(df->d_pos_kv, pos0, df->kv_len, num_tokens);
-
-    if (df->ingest_graph_exec[m_idx]) {
-        cudaGraphLaunch(df->ingest_graph_exec[m_idx], stream);
+        dflash_set_pos_kv_kernel<<<1, 1, 0, stream>>>(df->d_pos_kv, pos0, df->kv_len, num_tokens);
+        if (df->ingest_graph_exec[m_idx]) {
+            cudaGraphLaunch(df->ingest_graph_exec[m_idx], stream);
+        } else {
+            dflash_emit_ingest_body(target, df, M_pad);
+        }
     } else {
-        dflash_emit_ingest_body(target, df, M_pad);
+        if (!df->ingest_swap_prefix_graph[m_idx]) {
+            cudaGraph_t graph = nullptr;
+            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                dflash_emit_ingest_prefix(target, df, M_pad);
+                if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph != nullptr) {
+                    cudaGraphInstantiate(&df->ingest_swap_prefix_graph[m_idx], graph, nullptr, nullptr, 0);
+                    cudaGraphDestroy(graph);
+                }
+            }
+        }
+        for (int l = 0; l < DFlashDrafter::NUM_LAYERS; ++l) {
+            if (!df->ingest_swap_layer_graph[m_idx][l]) {
+                cudaGraph_t graph = nullptr;
+                if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                    dflash_emit_ingest_layer(target, df, M_pad, l);
+                    if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph != nullptr) {
+                        cudaGraphInstantiate(&df->ingest_swap_layer_graph[m_idx][l], graph, nullptr, nullptr, 0);
+                        cudaGraphDestroy(graph);
+                    }
+                }
+            }
+        }
+
+        // If DFlash layers are not yet on GPU or in-flight (e.g. during Prefill), bring them in now
+        if (!target->dflash_prefetch_inflight && !target->dflash_owns_swap) {
+            swap_ensure_dflash_all(target);
+        }
+
+        // Run resident fc + hidden_norm immediately without waiting on DFlash layer H2D!
+        dflash_set_pos_kv_kernel<<<1, 1, 0, stream>>>(df->d_pos_kv, pos0, df->kv_len, num_tokens);
+        if (df->ingest_swap_prefix_graph[m_idx]) {
+            cudaGraphLaunch(df->ingest_swap_prefix_graph[m_idx], stream);
+        } else {
+            dflash_emit_ingest_prefix(target, df, M_pad);
+        }
+
+        // Per-layer wait for H2D prefetch before k_proj/v_proj
+        for (int l = 0; l < DFlashDrafter::NUM_LAYERS; ++l) {
+            if (l < df->swap_k && target->dflash_prefetch_inflight) {
+                cudaStreamWaitEvent(stream, target->ev_dflash_layer_ready[l], 0);
+            }
+            if (df->ingest_swap_layer_graph[m_idx][l]) {
+                cudaGraphLaunch(df->ingest_swap_layer_graph[m_idx][l], stream);
+            } else {
+                dflash_emit_ingest_layer(target, df, M_pad, l);
+            }
+        }
+        target->dflash_prefetch_inflight = false;
     }
 
     df->kv_len += num_tokens;
@@ -1009,13 +1082,38 @@ MGTM_API int32_t magatama_dflash_warmup(
     if (target->d_tap_buf && target->num_taps >= DFlashDrafter::NUM_TAPS) {
         const int mp_list[5] = {1, 2, 4, 8, 16};
         for (int m_idx = 0; m_idx < 5; ++m_idx) {
-            if (!df->ingest_graph_exec[m_idx]) {
-                cudaGraph_t graph = nullptr;
-                if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                    dflash_emit_ingest_body(target, df, mp_list[m_idx]);
-                    if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph != nullptr) {
-                        cudaGraphInstantiate(&df->ingest_graph_exec[m_idx], graph, nullptr, nullptr, 0);
-                        cudaGraphDestroy(graph);
+            if (df->swap_k <= 0) {
+                if (!df->ingest_graph_exec[m_idx]) {
+                    cudaGraph_t graph = nullptr;
+                    if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                        dflash_emit_ingest_body(target, df, mp_list[m_idx]);
+                        if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph != nullptr) {
+                            cudaGraphInstantiate(&df->ingest_graph_exec[m_idx], graph, nullptr, nullptr, 0);
+                            cudaGraphDestroy(graph);
+                        }
+                    }
+                }
+            } else {
+                if (!df->ingest_swap_prefix_graph[m_idx]) {
+                    cudaGraph_t graph = nullptr;
+                    if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                        dflash_emit_ingest_prefix(target, df, mp_list[m_idx]);
+                        if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph != nullptr) {
+                            cudaGraphInstantiate(&df->ingest_swap_prefix_graph[m_idx], graph, nullptr, nullptr, 0);
+                            cudaGraphDestroy(graph);
+                        }
+                    }
+                }
+                for (int l = 0; l < DFlashDrafter::NUM_LAYERS; ++l) {
+                    if (!df->ingest_swap_layer_graph[m_idx][l]) {
+                        cudaGraph_t graph = nullptr;
+                        if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                            dflash_emit_ingest_layer(target, df, mp_list[m_idx], l);
+                            if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph != nullptr) {
+                                cudaGraphInstantiate(&df->ingest_swap_layer_graph[m_idx][l], graph, nullptr, nullptr, 0);
+                                cudaGraphDestroy(graph);
+                            }
+                        }
                     }
                 }
             }

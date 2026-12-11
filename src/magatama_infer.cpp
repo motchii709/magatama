@@ -1090,21 +1090,11 @@ int main(int argc, char** argv) {
         target_cb.handle = handle;
         target_cb.step = [&](void* h, int32_t token_id, int32_t p, int32_t compute_logits,
                              int32_t* out_next_token, float* out_step_ms) -> int32_t {
-            int32_t r = magatama_model_step_batch(h, &token_id, 1, p, compute_logits, out_next_token, out_step_ms);
-            if (r == 0 && rt.dflash) {
-                r = magatama_dflash_crop_kv(rt.dflash, p);
-                if (r == 0) r = magatama_dflash_ingest_ctx(h, rt.dflash, 1, p);
-            }
-            return r;
+            return magatama_model_step_batch(h, &token_id, 1, p, compute_logits, out_next_token, out_step_ms);
         };
         target_cb.step_batch = [&](void* h, const int32_t* token_ids, int32_t M, int32_t pos0,
                                    int32_t compute_logits, int32_t* out_next_tokens, float* out_step_ms) -> int32_t {
-            int32_t r = magatama_model_step_batch(h, token_ids, M, pos0, compute_logits, out_next_tokens, out_step_ms);
-            if (r == 0 && rt.dflash && compute_logits != 0) {
-                r = magatama_dflash_crop_kv(rt.dflash, pos0);
-                if (r == 0) r = magatama_dflash_ingest_ctx(h, rt.dflash, M, pos0);
-            }
-            return r;
+            return magatama_model_step_batch(h, token_ids, M, pos0, compute_logits, out_next_tokens, out_step_ms);
         };
         target_cb.snapshot_state    = magatama_model_snapshot_state;
         target_cb.restore_state     = magatama_model_restore_state;
@@ -1168,9 +1158,14 @@ int main(int argc, char** argv) {
                 out->draft_ms = dms;
                 return 0;
             };
-            dflash_cb.on_commit = [](void* ud, int32_t, int32_t, int32_t, int32_t new_pos, int32_t, int32_t) {
+            dflash_cb.on_commit = [](void* ud, int32_t, int32_t n_emit, int32_t, int32_t new_pos, int32_t, int32_t) {
                 auto* r = static_cast<SpecRuntime*>(ud);
-                magatama_dflash_crop_kv(r->dflash, new_pos);
+                int32_t old_pos = new_pos - n_emit;
+                if (old_pos < 0) old_pos = 0;
+                magatama_dflash_crop_kv(r->dflash, old_pos);
+                if (n_emit > 0) {
+                    magatama_dflash_ingest_ctx(r->target, r->dflash, n_emit, old_pos);
+                }
             };
         }
 

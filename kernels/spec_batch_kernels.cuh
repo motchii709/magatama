@@ -15,25 +15,34 @@ __global__ void rmsnorm_gemma_quant_q8_batch_kernel(
     int8_t* __restrict__ x_q8,           // [M, 4096]
     float* __restrict__ x_s              // [M, 4096 / G]
 ) {
-    const int m = blockIdx.x;
-    const int tid = threadIdx.x; // 0..255
-    const int off = m * 4096;
+    const int m     = blockIdx.x;
+    const int tid   = threadIdx.x; // 0..255
+    const int off4  = m * 1024;    // in float4 units (4096 / 4)
     const int s_off = m * (4096 / G);
     __shared__ float ssum[8];
-    __shared__ float smax[8];
 
-    float vals[16];
+    float4*       x4 = reinterpret_cast<float4*>(x) + off4;
+    const float4* y4 = add_y ? (reinterpret_cast<const float4*>(add_y) + off4) : nullptr;
+    float4*       o4 = out_fp32 ? (reinterpret_cast<float4*>(out_fp32) + off4) : nullptr;
+    char4*        q4 = reinterpret_cast<char4*>(x_q8) + off4;
+    const half2*  w2 = reinterpret_cast<const half2*>(w);
+
+    float4 vals[4];
     float sq = 0.0f;
     #pragma unroll
-    for (int k = 0; k < 16; ++k) {
-        int i = tid + k * 256;
-        float v = x[off + i];
-        if (add_y) {
-            v += add_y[off + i];
-            x[off + i] = v;
+    for (int k = 0; k < 4; ++k) {
+        int idx4 = k * 256 + tid;
+        float4 v = x4[idx4];
+        if (y4) {
+            float4 a = y4[idx4];
+            v.x += a.x; v.y += a.y; v.z += a.z; v.w += a.w;
+            x4[idx4] = v;
         }
         vals[k] = v;
-        sq = fmaf(v, v, sq);
+        sq = fmaf(v.x, v.x, sq);
+        sq = fmaf(v.y, v.y, sq);
+        sq = fmaf(v.z, v.z, sq);
+        sq = fmaf(v.w, v.w, sq);
     }
     sq = warp_reduce_sum(sq);
     if ((tid & 31) == 0) ssum[tid >> 5] = sq;
@@ -46,35 +55,52 @@ __global__ void rmsnorm_gemma_quant_q8_batch_kernel(
     __syncthreads();
     const float inv_rms = ssum[0];
 
+    // Barrier-free warp/half-warp Q8 quantization (G=128: 32 threads x 4 = 128; G=64: 16 threads x 4 = 64)
     #pragma unroll
-    for (int k = 0; k < 16; ++k) {
-        int i = tid + k * 256;
-        float v = vals[k] * inv_rms * (1.0f + __half2float(__ldg(w + i)));
-        vals[k] = v;
-        if (out_fp32) out_fp32[off + i] = v;
-    }
+    for (int k = 0; k < 4; ++k) {
+        int idx4 = k * 256 + tid;
+        float2 w01 = __half22float2(__ldg(w2 + idx4 * 2 + 0));
+        float2 w23 = __half22float2(__ldg(w2 + idx4 * 2 + 1));
+        float4 v = vals[k];
+        v.x = v.x * inv_rms * (1.0f + w01.x);
+        v.y = v.y * inv_rms * (1.0f + w01.y);
+        v.z = v.z * inv_rms * (1.0f + w23.x);
+        v.w = v.w * inv_rms * (1.0f + w23.y);
+        if (o4) o4[idx4] = v;
 
-    // Group-wise Q8 quantization (G = 128 or 64)
-    constexpr int GROUPS_PER_256 = 256 / G;
-    constexpr int WARPS_PER_GROUP = G / 32;
-    #pragma unroll
-    for (int k = 0; k < 16; ++k) {
-        int base_g = k * GROUPS_PER_256;
-        float v = vals[k];
-        float amax = warp_reduce_max(fabsf(v));
-        if ((tid & 31) == 0) smax[tid >> 5] = amax;
-        __syncthreads();
-        int sub_g = tid / G;
-        int w0 = sub_g * WARPS_PER_GROUP;
-        float gm = smax[w0];
-        #pragma unroll
-        for (int r = 1; r < WARPS_PER_GROUP; ++r) gm = fmaxf(gm, smax[w0 + r]);
-        float sc = fmaxf(gm / 127.0f, 1e-8f);
-        if ((tid & (G - 1)) == 0) x_s[s_off + base_g + sub_g] = sc;
-        int q = __float2int_rn(v / sc);
-        q = max(-127, min(127, q));
-        x_q8[off + k * 256 + tid] = (int8_t)q;
-        __syncthreads();
+        float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        if constexpr (G == 128) {
+            // Full-warp butterfly max (all 32 lanes receive exact group max, 0 syncthreads)
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            float sc = fmaxf(amax / 127.0f, 1e-8f);
+            if ((tid & 31) == 0) x_s[s_off + k * 8 + (tid >> 5)] = sc;
+            float inv_sc = 1.0f / sc;
+            char4 out_q;
+            out_q.x = (signed char)max(-127, min(127, __float2int_rn(v.x * inv_sc)));
+            out_q.y = (signed char)max(-127, min(127, __float2int_rn(v.y * inv_sc)));
+            out_q.z = (signed char)max(-127, min(127, __float2int_rn(v.z * inv_sc)));
+            out_q.w = (signed char)max(-127, min(127, __float2int_rn(v.w * inv_sc)));
+            q4[idx4] = out_q;
+        } else {
+            // G == 64: half-warp (16 threads x 4 elems = 64)
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            float sc = fmaxf(amax / 127.0f, 1e-8f);
+            if ((tid & 15) == 0) x_s[s_off + k * 16 + (tid >> 4)] = sc;
+            float inv_sc = 1.0f / sc;
+            char4 out_q;
+            out_q.x = (signed char)max(-127, min(127, __float2int_rn(v.x * inv_sc)));
+            out_q.y = (signed char)max(-127, min(127, __float2int_rn(v.y * inv_sc)));
+            out_q.z = (signed char)max(-127, min(127, __float2int_rn(v.z * inv_sc)));
+            out_q.w = (signed char)max(-127, min(127, __float2int_rn(v.w * inv_sc)));
+            q4[idx4] = out_q;
+        }
     }
 }
 
@@ -201,7 +227,8 @@ __global__ void deltanet_conv_silu_replay_kernel(
     st[0] = s0; st[1] = s1; st[2] = s2; st[3] = s3;
 }
 
-__global__ void deltanet_ssm_replay_only_kernel(
+__global__ __launch_bounds__(512, 2)
+void deltanet_ssm_replay_only_kernel(
     const float*   __restrict__ qkv,       // [accepted, 8192]
     const float*   __restrict__ a,         // [accepted, 32]
     const float*   __restrict__ b,         // [accepted, 32]
@@ -211,30 +238,41 @@ __global__ void deltanet_ssm_replay_only_kernel(
     const int32_t* __restrict__ d_accepted
 ) {
     const int accepted = *d_accepted;
-    const int h = blockIdx.x;
-    const int j = threadIdx.x; // 0..127
-    const int kh = h >> 1;
+    if (accepted <= 0) return;
+    const int h      = blockIdx.x;
+    const int tid    = threadIdx.x; // 0..511
+    const int j      = tid & 127;   // col 0..127
+    const int p      = tid >> 7;    // row-quarter 0..3
+    const int i_base = p * 32;
+    const int kh     = h >> 1;
+
     __shared__ float sk[128];
+    __shared__ float s_vpart[4][128];
     __shared__ float sbuf[4];
 
     const float exp_A = expf(A_log[h]);
-    const float dtb = dt_bias[h];
-    float* Sh = ssm_state + h * 16384;
+    const float dtb   = dt_bias[h];
+    float* Sh = ssm_state + (size_t)h * 16384;
+
+    float sr[32];
+    #pragma unroll
+    for (int r = 0; r < 32; ++r) {
+        sr[r] = Sh[(i_base + r) * 128 + j];
+    }
 
     for (int t = 0; t < accepted; ++t) {
         const float* qkv_t = qkv + (size_t)t * 8192;
-        float kv = qkv_t[2048 + kh * 128 + j];
-
-        float k2 = warp_reduce_sum(kv * kv);
-        if ((j & 31) == 0) sbuf[j >> 5] = k2;
-        __syncthreads();
-        if (j < 32) {
-            float s = (j < 4) ? sbuf[j] : 0.0f;
-            s = warp_reduce_sum(s);
-            if (j == 0) sbuf[0] = rsqrtf(s + 1e-6f);
+        float kv = 0.0f;
+        if (p == 0) {
+            kv = qkv_t[2048 + kh * 128 + j];
+            float k2 = warp_reduce_sum(kv * kv);
+            if ((j & 31) == 0) sbuf[j >> 5] = k2;
         }
         __syncthreads();
-        sk[j] = kv * sbuf[0];
+        if (p == 0) {
+            float k_inv = rsqrtf((sbuf[0] + sbuf[1]) + (sbuf[2] + sbuf[3]) + 1e-6f);
+            sk[j] = kv * k_inv;
+        }
         __syncthreads();
 
         float ab = a[t * 32 + h] + dtb;
@@ -242,26 +280,34 @@ __global__ void deltanet_ssm_replay_only_kernel(
         float alpha = expf(-exp_A * sp);
         float beta  = 1.0f / (1.0f + expf(-b[t * 32 + h]));
 
-        float v_pred = 0.0f;
-        #pragma unroll 4
-        for (int i = 0; i < 128; ++i) {
-            v_pred = fmaf(Sh[i * 128 + j], sk[i], v_pred);
+        float v_part = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            v_part = fmaf(sr[r], sk[i_base + r], v_part);
         }
-        v_pred *= alpha;
+        s_vpart[p][j] = v_part;
+        __syncthreads();
 
-        float vh = qkv_t[4096 + h * 128 + j];
-        float delta = beta * (vh - v_pred);
+        float v_pred = ((s_vpart[0][j] + s_vpart[1][j]) + (s_vpart[2][j] + s_vpart[3][j])) * alpha;
+        float vh     = qkv_t[4096 + h * 128 + j];
+        float delta  = beta * (vh - v_pred);
 
-        #pragma unroll 4
-        for (int i = 0; i < 128; ++i) {
-            Sh[i * 128 + j] = fmaf(sk[i], delta, alpha * Sh[i * 128 + j]);
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            sr[r] = fmaf(sk[i_base + r], delta, alpha * sr[r]);
         }
         __syncthreads();
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 32; ++r) {
+        Sh[(i_base + r) * 128 + j] = sr[r];
     }
 }
 
 
-__global__ void deltanet_recurrence_gated_norm_batch_kernel(
+__global__ __launch_bounds__(512, 2)
+void deltanet_recurrence_gated_norm_batch_kernel(
     const float* __restrict__ qkv,       // [M, 8192]
     const float* __restrict__ z,         // [M, 4096]
     const float* __restrict__ a,         // [M, 32]
@@ -275,46 +321,54 @@ __global__ void deltanet_recurrence_gated_norm_batch_kernel(
     int group_size,                      // 64 or 128
     int M
 ) {
-    const int h = blockIdx.x;
-    const int j = threadIdx.x; // 0..127
-    const int kh = h >> 1;
+    const int h      = blockIdx.x;
+    const int tid    = threadIdx.x; // 0..511
+    const int j      = tid & 127;   // col 0..127
+    const int p      = tid >> 7;    // row-quarter 0..3
+    const int i_base = p * 32;
+    const int kh     = h >> 1;
+
     __shared__ float sq[128];
     __shared__ float sk[128];
-    __shared__ float sbuf[4];
+    __shared__ float s_vpart[4][128];
+    __shared__ float s_opart[4][128];
+    __shared__ float sbuf_q[4];
+    __shared__ float sbuf_k[4];
 
     const float exp_A = expf(A_log[h]);
-    const float dtb = dt_bias[h];
-    const float ln_j = lin_norm[j];
-    float* Sh = ssm_state + h * 16384;
+    const float dtb   = dt_bias[h];
+    const float ln_j  = (p == 0) ? lin_norm[j] : 0.0f;
+    float* Sh = ssm_state + (size_t)h * 16384;
     const int ng = 4096 / group_size;
+
+    // Load 128x128 FP32 recurrent state ONCE into registers (32 regs/thread, 0 DRAM traffic inside M loop!)
+    float sr[32];
+    #pragma unroll
+    for (int r = 0; r < 32; ++r) {
+        sr[r] = Sh[(i_base + r) * 128 + j];
+    }
 
     for (int t = 0; t < M; ++t) {
         const float* qkv_t = qkv + (size_t)t * 8192;
-        float qv = qkv_t[kh * 128 + j];
-        float kv = qkv_t[2048 + kh * 128 + j];
-
-        float q2 = warp_reduce_sum(qv * qv);
-        if ((j & 31) == 0) sbuf[j >> 5] = q2;
-        __syncthreads();
-        if (j < 32) {
-            float s = (j < 4) ? sbuf[j] : 0.0f;
-            s = warp_reduce_sum(s);
-            if (j == 0) sbuf[0] = rsqrtf(s + 1e-6f) * 0.08838834764831845f;
+        // Warp-parallel Q norm (p==0) and K norm (p==1) simultaneously in 1 barrier!
+        float qv = 0.0f, kv = 0.0f;
+        if (p == 0) {
+            qv = qkv_t[kh * 128 + j];
+            float q2 = warp_reduce_sum(qv * qv);
+            if ((j & 31) == 0) sbuf_q[j >> 5] = q2;
+        } else if (p == 1) {
+            kv = qkv_t[2048 + kh * 128 + j];
+            float k2 = warp_reduce_sum(kv * kv);
+            if ((j & 31) == 0) sbuf_k[j >> 5] = k2;
         }
         __syncthreads();
-        sq[j] = qv * sbuf[0];
-        __syncthreads();
-
-        float k2 = warp_reduce_sum(kv * kv);
-        if ((j & 31) == 0) sbuf[j >> 5] = k2;
-        __syncthreads();
-        if (j < 32) {
-            float s = (j < 4) ? sbuf[j] : 0.0f;
-            s = warp_reduce_sum(s);
-            if (j == 0) sbuf[0] = rsqrtf(s + 1e-6f);
+        if (p == 0) {
+            float q_inv = rsqrtf((sbuf_q[0] + sbuf_q[1]) + (sbuf_q[2] + sbuf_q[3]) + 1e-6f) * 0.08838834764831845f;
+            sq[j] = qv * q_inv;
+        } else if (p == 1) {
+            float k_inv = rsqrtf((sbuf_k[0] + sbuf_k[1]) + (sbuf_k[2] + sbuf_k[3]) + 1e-6f);
+            sk[j] = kv * k_inv;
         }
-        __syncthreads();
-        sk[j] = kv * sbuf[0];
         __syncthreads();
 
         float ab = a[t * 32 + h] + dtb;
@@ -322,55 +376,70 @@ __global__ void deltanet_recurrence_gated_norm_batch_kernel(
         float alpha = expf(-exp_A * sp);
         float beta  = 1.0f / (1.0f + expf(-b[t * 32 + h]));
 
-        float v_pred = 0.0f;
-        #pragma unroll 4
-        for (int i = 0; i < 128; ++i) {
-            v_pred = fmaf(Sh[i * 128 + j], sk[i], v_pred);
+        float v_part = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            v_part = fmaf(sr[r], sk[i_base + r], v_part);
         }
-        v_pred *= alpha;
+        s_vpart[p][j] = v_part;
+        __syncthreads();
 
-        float vh = qkv_t[4096 + h * 128 + j];
-        float delta = beta * (vh - v_pred);
+        float v_pred = ((s_vpart[0][j] + s_vpart[1][j]) + (s_vpart[2][j] + s_vpart[3][j])) * alpha;
+        float vh     = qkv_t[4096 + h * 128 + j];
+        float delta  = beta * (vh - v_pred);
+
+        float o_part = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            sr[r]  = fmaf(sk[i_base + r], delta, alpha * sr[r]);
+            o_part = fmaf(sr[r], sq[i_base + r], o_part);
+        }
+        s_opart[p][j] = o_part;
+        __syncthreads();
 
         float out_j = 0.0f;
-        #pragma unroll 4
-        for (int i = 0; i < 128; ++i) {
-            float s_new = fmaf(sk[i], delta, alpha * Sh[i * 128 + j]);
-            Sh[i * 128 + j] = s_new;
-            out_j = fmaf(s_new, sq[i], out_j);
+        if (p == 0) {
+            out_j = (s_opart[0][j] + s_opart[1][j]) + (s_opart[2][j] + s_opart[3][j]);
+            float o2 = warp_reduce_sum(out_j * out_j);
+            if ((j & 31) == 0) sbuf_q[j >> 5] = o2;
         }
+        __syncthreads();
 
-        float o2 = warp_reduce_sum(out_j * out_j);
-        if ((j & 31) == 0) sbuf[j >> 5] = o2;
-        __syncthreads();
-        if (j < 32) {
-            float s = (j < 4) ? sbuf[j] : 0.0f;
-            s = warp_reduce_sum(s);
-            if (j == 0) sbuf[0] = rsqrtf(s / 128.0f + 1e-6f);
-        }
-        __syncthreads();
-        float zv = z[t * 4096 + h * 128 + j];
-        float silu_z = zv / (1.0f + expf(-zv));
-        float val = (out_j * sbuf[0] * ln_j) * silu_z;
+        float val = 0.0f;
+        if (p == 0) {
+            float o_inv = rsqrtf(((sbuf_q[0] + sbuf_q[1]) + (sbuf_q[2] + sbuf_q[3])) / 128.0f + 1e-6f);
+            float zv = z[t * 4096 + h * 128 + j];
+            float silu_z = zv / (1.0f + expf(-zv));
+            val = (out_j * o_inv * ln_j) * silu_z;
 
-        float amax = warp_reduce_max(fabsf(val));
-        if ((j & 31) == 0) sbuf[j >> 5] = amax;
-        __syncthreads();
-        float sc;
-        if (group_size == 128) {
-            float mx = fmaxf(fmaxf(sbuf[0], sbuf[1]), fmaxf(sbuf[2], sbuf[3]));
-            sc = fmaxf(mx / 127.0f, 1e-8f);
-            if (j == 0) x_s[t * ng + h] = sc;
-        } else {
-            int half_id = j >> 6;
-            float mx = fmaxf(sbuf[half_id * 2], sbuf[half_id * 2 + 1]);
-            sc = fmaxf(mx / 127.0f, 1e-8f);
-            if ((j & 63) == 0) x_s[t * ng + h * 2 + half_id] = sc;
+            float amax = warp_reduce_max(fabsf(val));
+            if ((j & 31) == 0) sbuf_k[j >> 5] = amax;
         }
-        int q = __float2int_rn(val / sc);
-        q = max(-127, min(127, q));
-        x_q8[t * 4096 + h * 128 + j] = (int8_t)q;
         __syncthreads();
+
+        if (p == 0) {
+            float sc;
+            if (group_size == 128) {
+                float mx = fmaxf(fmaxf(sbuf_k[0], sbuf_k[1]), fmaxf(sbuf_k[2], sbuf_k[3]));
+                sc = fmaxf(mx / 127.0f, 1e-8f);
+                if (j == 0) x_s[t * ng + h] = sc;
+            } else {
+                int half_id = j >> 6;
+                float mx = fmaxf(sbuf_k[half_id * 2], sbuf_k[half_id * 2 + 1]);
+                sc = fmaxf(mx / 127.0f, 1e-8f);
+                if ((j & 63) == 0) x_s[t * ng + h * 2 + half_id] = sc;
+            }
+            int q = __float2int_rn(val / sc);
+            q = max(-127, min(127, q));
+            x_q8[t * 4096 + h * 128 + j] = (int8_t)q;
+        }
+        __syncthreads();
+    }
+
+    // Store updated 128x128 FP32 recurrent state ONCE back to GDDR6
+    #pragma unroll
+    for (int r = 0; r < 32; ++r) {
+        Sh[(i_base + r) * 128 + j] = sr[r];
     }
 }
 

@@ -1628,7 +1628,7 @@ MGTM_API int32_t magatama_model_rollback_deltanet(void* handle, int32_t accepted
             deltanet_conv_silu_replay_kernel<<<8192 / 256, 256, 0, m->stream>>>(
                 raw_qkv, m->d_qkv, L.conv1d_w, L.conv_state, 8192, m->d_replay_n
             );
-            deltanet_ssm_replay_only_kernel<<<32, 128, 0, m->stream>>>(
+            deltanet_ssm_replay_only_kernel<<<32, 512, 0, m->stream>>>(
                 m->d_qkv, a_save, b_save, L.A_log, L.dt_bias, L.ssm_state, m->d_replay_n
             );
             lin_idx++;
@@ -1788,7 +1788,7 @@ static void record_forward_batch_range(
                 m->d_qkv, L.conv1d_w, L.conv_state, raw_qkv_save, 8192, M
             );
             int g_out = (L.out_proj.dtype == 10) ? 64 : 128;
-            deltanet_recurrence_gated_norm_batch_kernel<<<32, 128, 0, m->stream>>>(
+            deltanet_recurrence_gated_norm_batch_kernel<<<32, 512, 0, m->stream>>>(
                 m->d_qkv, m->d_z, m->d_a, m->d_b, L.A_log, L.dt_bias, L.lin_norm, L.ssm_state,
                 reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_out, M
             );
