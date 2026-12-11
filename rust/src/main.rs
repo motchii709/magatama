@@ -1,5 +1,5 @@
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process;
 
 use magatama::ffi::{parse_ctx_len, CudaBackend};
@@ -14,59 +14,133 @@ fn usage() {
     eprintln!("  magatama bench [--lib <magatama_cuda.dll>] [--quant q2|q3|q4] [--batch 1|2|4|8|16] [--ctx 4k|64k|256k] [--iters 100]");
 }
 
-fn run_bench(args: &[String]) {
-    let mut lib_path = PathBuf::from(if cfg!(windows) {
-        "build\\magatama_cuda.dll"
+fn default_lib_path() -> PathBuf {
+    let lib_name = if cfg!(windows) {
+        "magatama_cuda.dll"
     } else {
-        "build/libmagatama_cuda.so"
-    });
-    let mut fmt: i32 = 4;
-    let mut batch: i32 = 16;
-    let mut ctx_len: i32 = 262_144; // 256K default for benchmarks (user-selectable 512..=262144)
-    let mut iters: i32 = 100;
+        "libmagatama_cuda.so"
+    };
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let beside = dir.join(lib_name);
+            if beside.exists() {
+                return beside;
+            }
+            // Check sibling build/ relative to workspace root if running from target/{debug,release}
+            let build_rel = dir.join("..").join("..").join("..").join("build").join(lib_name);
+            if build_rel.exists() {
+                return build_rel;
+            }
+        }
+    }
+    PathBuf::from("build").join(lib_name)
+}
+
+#[derive(Debug, PartialEq)]
+struct BenchOpts {
+    lib_path: PathBuf,
+    fmt: i32,
+    batch: i32,
+    ctx_len: i32,
+    iters: i32,
+}
+
+fn parse_bench_opts(args: &[String]) -> Result<BenchOpts, String> {
+    let mut opts = BenchOpts {
+        lib_path: default_lib_path(),
+        fmt: 4,
+        batch: 16,
+        ctx_len: 262_144,
+        iters: 100,
+    };
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--lib" if i + 1 < args.len() => {
-                i += 1;
-                lib_path = PathBuf::from(&args[i]);
+        let flag = args[i].as_str();
+        let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
+            if *idx + 1 >= args.len() {
+                return Err(format!("Missing value for {name}"));
             }
-            "--quant" if i + 1 < args.len() => {
-                i += 1;
-                fmt = match args[i].to_ascii_lowercase().as_str() {
+            *idx += 1;
+            Ok(args[*idx].clone())
+        };
+        match flag {
+            "--lib" => {
+                opts.lib_path = PathBuf::from(next_val(&mut i, "--lib")?);
+            }
+            "--quant" => {
+                let v = next_val(&mut i, "--quant")?;
+                opts.fmt = match v.to_ascii_lowercase().as_str() {
                     "q2" | "q2_dp4a" | "2" => 2,
                     "q3" | "q3_dp4a" | "3" => 3,
                     "q4" | "q4_dp4a" | "4" => 4,
-                    other => {
-                        eprintln!("Invalid --quant: {other}");
-                        process::exit(2);
-                    }
+                    other => return Err(format!("Invalid --quant: {other} (expected q2|q3|q4)")),
                 };
             }
-            "--batch" if i + 1 < args.len() => {
-                i += 1;
-                batch = args[i].parse().unwrap_or(16);
+            "--batch" => {
+                let v = next_val(&mut i, "--batch")?;
+                let b: i32 = v
+                    .parse()
+                    .map_err(|_| format!("Invalid --batch: {v} (expected 1|2|4|8|16)"))?;
+                if !matches!(b, 1 | 2 | 4 | 8 | 16) {
+                    return Err(format!("Invalid --batch: {b} (expected 1|2|4|8|16)"));
+                }
+                opts.batch = b;
             }
-            "--ctx" | "--max-ctx" if i + 1 < args.len() => {
-                i += 1;
-                ctx_len = match parse_ctx_len(&args[i]) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        eprintln!("{e}");
-                        process::exit(2);
-                    }
-                };
+            "--ctx" | "--max-ctx" => {
+                let v = next_val(&mut i, flag)?;
+                opts.ctx_len = parse_ctx_len(&v)?;
             }
-            "--iters" if i + 1 < args.len() => {
-                i += 1;
-                iters = args[i].parse().unwrap_or(100);
+            "--iters" => {
+                let v = next_val(&mut i, "--iters")?;
+                let it: i32 = v
+                    .parse()
+                    .map_err(|_| format!("Invalid --iters: {v} (expected positive integer)"))?;
+                if it <= 0 {
+                    return Err(format!("Invalid --iters: {it} (must be > 0)"));
+                }
+                opts.iters = it;
             }
-            _ => {}
+            other => {
+                return Err(format!("Unknown argument for bench: {other}"));
+            }
         }
         i += 1;
     }
+    Ok(opts)
+}
 
-    let backend = match CudaBackend::load(&lib_path) {
+fn parse_path_opts(args: &[String], allow_fast: bool) -> Result<(PathBuf, bool), String> {
+    let mut path: Option<PathBuf> = None;
+    let mut fast = false;
+    for a in args {
+        if a == "--fast" {
+            if !allow_fast {
+                return Err("Unknown flag --fast for inspect".into());
+            }
+            fast = true;
+        } else if a.starts_with('-') {
+            return Err(format!("Unknown flag: {a}"));
+        } else if path.is_some() {
+            return Err(format!("Unexpected extra positional argument: {a}"));
+        } else {
+            path = Some(PathBuf::from(a));
+        }
+    }
+    let p = path.ok_or_else(|| "Missing required <model.mgtm> path".to_string())?;
+    Ok((p, fast))
+}
+
+fn run_bench(args: &[String]) {
+    let opts = match parse_bench_opts(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            usage();
+            process::exit(2);
+        }
+    };
+
+    let backend = match CudaBackend::load(&opts.lib_path) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("FAIL: {e}");
@@ -80,7 +154,7 @@ fn run_bench(args: &[String]) {
             process::exit(1);
         }
     };
-    let res = match backend.run_bench(0, fmt, batch, 12288, 4096, ctx_len, iters) {
+    let res = match backend.run_bench(0, opts.fmt, opts.batch, 12288, 4096, opts.ctx_len, opts.iters) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("FAIL: {e}");
@@ -88,7 +162,7 @@ fn run_bench(args: &[String]) {
         }
     };
 
-    let fmt_name = match fmt {
+    let fmt_name = match opts.fmt {
         2 => "Q2_DP4A",
         3 => "Q3_DP4A",
         _ => "Q4_DP4A",
@@ -105,7 +179,7 @@ fn run_bench(args: &[String]) {
     println!(
         "GEMM {} M={} (N=12288,K=4096) | {:.4} ms ({:.4} ms/tok) | {:.1} GB/s | {:.3} TOPS | width_diff={:.1e} ({})",
         fmt_name,
-        batch,
+        opts.batch,
         res.ms_per_iter,
         res.ms_per_token,
         res.effective_bw_gbps,
@@ -135,14 +209,17 @@ fn main() {
     match args[1].as_str() {
         "bench" => run_bench(&args[2..]),
         "verify" | "inspect" => {
-            if args.len() < 3 {
-                usage();
-                process::exit(2);
-            }
-            let path = Path::new(&args[2]);
-            let fast = args.iter().any(|a| a == "--fast");
-            let full = args[1] == "verify" && !fast;
-            match verify_file(path, full) {
+            let is_verify = args[1] == "verify";
+            let (path, fast) = match parse_path_opts(&args[2..], is_verify) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    usage();
+                    process::exit(2);
+                }
+            };
+            let full = is_verify && !fast;
+            match verify_file(&path, full) {
                 Ok(rep) => {
                     println!(
                         "PASS [{}] {} | tensors={} | VRAM={:.2} MiB ({:.3} GiB) | Host={:.2} MiB ({:.3} GiB) | Total={:.3} GiB",
@@ -156,15 +233,16 @@ fn main() {
                         rep.header.file_size as f64 / 1_073_741_824.0,
                     );
                     println!("  file_sha256: {}", hex_encode(&rep.header.file_sha256));
-                    if args[1] == "inspect" {
+                    if !is_verify {
                         println!("  metadata: {}", rep.metadata_json);
                         for t in &rep.tensors {
+                            let nd = (t.ndim as usize).min(4);
                             println!(
                                 "  - {:48} {:8} {:11} shape={:?} bytes={}",
                                 t.name,
                                 dtype_name(t.dtype),
                                 location_name(t.location),
-                                &t.shape[..t.ndim as usize],
+                                &t.shape[..nd],
                                 t.data_bytes
                             );
                         }
@@ -180,5 +258,39 @@ fn main() {
             usage();
             process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn svec(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn test_strict_bench_opts() {
+        let ok = parse_bench_opts(&svec(&["--quant", "q3", "--batch", "8", "--iters", "50"])).unwrap();
+        assert_eq!(ok.fmt, 3);
+        assert_eq!(ok.batch, 8);
+        assert_eq!(ok.iters, 50);
+
+        assert!(parse_bench_opts(&svec(&["--batch", "3"])).is_err());
+        assert!(parse_bench_opts(&svec(&["--batch", "abc"])).is_err());
+        assert!(parse_bench_opts(&svec(&["--iters", "0"])).is_err());
+        assert!(parse_bench_opts(&svec(&["--quat", "q4"])).is_err());
+        assert!(parse_bench_opts(&svec(&["--batch"])).is_err());
+    }
+
+    #[test]
+    fn test_verify_fast_any_position() {
+        let (p1, f1) = parse_path_opts(&svec(&["--fast", "model.mgtm"]), true).unwrap();
+        let (p2, f2) = parse_path_opts(&svec(&["model.mgtm", "--fast"]), true).unwrap();
+        assert_eq!(p1, PathBuf::from("model.mgtm"));
+        assert_eq!(p2, PathBuf::from("model.mgtm"));
+        assert!(f1 && f2);
+        assert!(parse_path_opts(&svec(&["a.mgtm", "b.mgtm"]), true).is_err());
+        assert!(parse_path_opts(&svec(&["--unknown", "a.mgtm"]), true).is_err());
     }
 }

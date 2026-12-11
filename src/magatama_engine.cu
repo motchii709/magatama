@@ -51,6 +51,15 @@ static inline cudaError_t dispatch_gemm_v4(
 
 extern "C" {
 
+MGTM_API int32_t magatama_get_abi_version(void) {
+    return MGTM_CUDA_ABI_VERSION;
+}
+
+MGTM_API void magatama_get_struct_sizes(size_t* out_device_info_bytes, size_t* out_bench_result_bytes) {
+    if (out_device_info_bytes) *out_device_info_bytes = sizeof(MgtmDeviceInfo);
+    if (out_bench_result_bytes) *out_bench_result_bytes = sizeof(MgtmBenchResult);
+}
+
 MGTM_API int32_t magatama_get_device_info(int32_t device_id, MgtmDeviceInfo* out_info) {
     if (!out_info) return -1;
     memset(out_info, 0, sizeof(*out_info));

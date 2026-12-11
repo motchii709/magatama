@@ -17,6 +17,12 @@
 extern "C" {
 #endif
 
+#define MGTM_CUDA_ABI_VERSION 1
+
+/* ABI version & struct-size handshake for safe FFI loading (Issue #63) */
+MGTM_API int32_t magatama_get_abi_version(void);
+MGTM_API void    magatama_get_struct_sizes(size_t* out_device_info_bytes, size_t* out_bench_result_bytes);
+
 typedef struct MgtmDeviceInfo {
     char     name[128];
     int32_t  sm_major;
