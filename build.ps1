@@ -49,33 +49,14 @@ foreach ($arch in $ArchList) {
 }
 $GencodeFlags.Add("-gencode=arch=compute_$MaxSmNum,code=compute_$MaxSmNum")
 
-function Test-PtxasSpillGate {
+function Invoke-PtxasSpillGate {
     param([Parameter(Mandatory)][string]$LogPath, [switch]$AllowStack)
-    $lines = Get-Content -Path $LogPath
-    $records = New-Object System.Collections.Generic.List[PSCustomObject]
-    $current = $null
-    foreach ($line in $lines) {
-        if ($line -match "ptxas info\s*:\s*Compiling entry function '([^']+)' for '(sm_\d+)'") {
-            $current = [PSCustomObject]@{ Arch=$Matches[2]; Kernel=$Matches[1]; Registers=0; SmemBytes=0; StackBytes=0; SpillStores=0; SpillLoads=0 }
-            $records.Add($current); continue
-        }
-        if ($null -eq $current) { continue }
-        if ($line -match "(\d+)\s+bytes stack frame,\s*(\d+)\s+bytes spill stores,\s*(\d+)\s+bytes spill loads") {
-            $current.StackBytes=[int]$Matches[1]; $current.SpillStores=[int]$Matches[2]; $current.SpillLoads=[int]$Matches[3]; continue
-        }
-        if ($line -match "ptxas info\s*:\s*Used\s+(\d+)\s+registers(?:,\s*(\d+)\s+bytes smem)?") {
-            $current.Registers=[int]$Matches[1]; if ($Matches[2]) { $current.SmemBytes=[int]$Matches[2] }; continue
-        }
-    }
-    if ($records.Count -eq 0) { Write-Error "[CI GATE FAIL] No ptxas entry functions found."; return $false }
-    $violations = $records | Where-Object { ($_.SpillStores -gt 0) -or ($_.SpillLoads -gt 0) -or ((-not $AllowStack) -and ($_.StackBytes -gt 0)) }
-    Write-Host ("ptxas 0-Spill Gate: audited={0} violations={1}" -f $records.Count, @($violations).Count)
-    if (@($violations).Count -gt 0) {
-        $violations | Format-Table Arch, Registers, StackBytes, SpillStores, SpillLoads, Kernel -AutoSize | Out-String | Write-Host -ForegroundColor Red
-        return $false
-    }
-    Write-Host "[CI GATE PASS] All $($records.Count) kernel instances have 0 bytes spill." -ForegroundColor Green
-    return $true
+    $GateScript = Join-Path $RootDir "tools\check_ptxas_spill.py"
+    $PyArgs = @($GateScript)
+    if ($AllowStack) { $PyArgs += "--allow-stack-frame" }
+    $PyArgs += $LogPath
+    & python @PyArgs
+    return ($LASTEXITCODE -eq 0)
 }
 
 $Sources = New-Object System.Collections.Generic.List[string]
@@ -97,7 +78,7 @@ if ($Sources.Count -gt 0) {
     & $Nvcc @NvccArgs 2>&1 | Tee-Object -FilePath $PtxLog
     $rc = $LASTEXITCODE; $ErrorActionPreference = $prev
     if ($rc -ne 0) { throw "[magatama] nvcc failed ($rc)" }
-    if (-not (Test-PtxasSpillGate -LogPath $PtxLog -AllowStack:$AllowStackFrame)) { Remove-Item -Force -ErrorAction SilentlyContinue $DllOut; exit 1 }
+    if (-not (Invoke-PtxasSpillGate -LogPath $PtxLog -AllowStack:$AllowStackFrame)) { Remove-Item -Force -ErrorAction SilentlyContinue $DllOut; exit 1 }
 }
 
 if ($BuildBench) {
@@ -109,7 +90,7 @@ if ($BuildBench) {
     & $Nvcc @BenchArgs 2>&1 | Tee-Object -FilePath $BenchLog
     $rc = $LASTEXITCODE; $ErrorActionPreference = $prev
     if ($rc -ne 0) { throw "[magatama] bench nvcc failed ($rc)" }
-    if (-not (Test-PtxasSpillGate -LogPath $BenchLog -AllowStack:$AllowStackFrame)) { Remove-Item -Force -ErrorAction SilentlyContinue $BenchOut; exit 1 }
+    if (-not (Invoke-PtxasSpillGate -LogPath $BenchLog -AllowStack:$AllowStackFrame)) { Remove-Item -Force -ErrorAction SilentlyContinue $BenchOut; exit 1 }
 }
 
 $InferCpp = Join-Path $RootDir "src\magatama_infer.cpp"

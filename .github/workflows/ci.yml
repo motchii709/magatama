@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   rust-test:
     runs-on: ${{ matrix.os }}
@@ -13,29 +16,63 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: rust
       - working-directory: rust
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo test --all-targets -- --nocapture && cargo build --release
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test --all-targets -- --nocapture
+          cargo build --release
 
   cpp17-and-c99-abi:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Verify C99 header ABI
         run: |
           printf '#include "magatama_cuda.h"\nint main(void) { MgtmModelInfo info = {0}; return sizeof(info) == 0; }\n' \
             | gcc -std=c99 -Wall -Wextra -Werror -pedantic -fsyntax-only -Iinclude -x c -
       - name: Build and run C++17 header/ABI test
         run: g++ -std=c++17 -O2 -Wall -Wextra -Werror -Iinclude tests/test_mgtm_cpp.cpp -o /tmp/t && /tmp/t
+      - name: Compile-check native C++17 inference CLI (src/magatama_infer.cpp)
+        run: g++ -std=c++17 -O2 -Wall -Wextra -Iinclude -c src/magatama_infer.cpp -o /tmp/magatama_infer.o
+
+  python-numerical-oracle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Install minimal CPU numerical test dependencies
+        run: python3 -m pip install --no-cache-dir numpy==2.2.4
+      - name: Run CPU quantization pack/unpack, DP4A oracle, and integrity unit tests
+        run: |
+          python3 tests/test_quant_pack.py
+          python3 tools/ref_decode.py
+          python3 tools/kl_check.py --self-test
+      - name: Python tools syntax & CLI smoke checks
+        run: |
+          python3 -m py_compile tools/*.py tests/test_quant_pack.py
+          python3 tools/check_ptxas_spill.py --help >/dev/null
+          python3 tools/kl_check.py --help >/dev/null
+          python3 tools/test_spec_core.py --help >/dev/null
 
   toy-model-e2e-smoke:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: rust
       - name: Generate synthetic toy .mgtm model
         run: python3 tools/make_toy_mgtm.py /tmp/toy_model.mgtm
       - name: Verify toy .mgtm with Rust 3-level SHA-256 verifier
@@ -49,23 +86,31 @@ jobs:
   cuda-ptxas-spill-gate:
     runs-on: ubuntu-latest
     container:
-      image: nvidia/cuda:12.6.3-devel-ubuntu22.04
+      image: nvidia/cuda:12.6.3-devel-ubuntu22.04@sha256:d49bb8a4ff97fb5fe477947a3f02aa8c0a53eae77e11f00ec28618a0bcaa2ad1
     steps:
-      - uses: actions/checkout@v4
-      - name: Compile CUDA library & benchmark and enforce ptxas 0-Spill Gate
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Compile CUDA library & benchmark and enforce strict ptxas 0-Spill & 0-Stack Gate
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p ptxas_logs
           GENCODE="-gencode=arch=compute_61,code=sm_61 -gencode=arch=compute_75,code=sm_75 -gencode=arch=compute_86,code=sm_86 -gencode=arch=compute_89,code=sm_89 -gencode=arch=compute_89,code=compute_89"
           nvcc -O3 -std=c++17 --shared -Xcompiler -fPIC --ptxas-options=-v \
             -DMAGATAMA_BUILDING_DLL -Iinclude -Ikernels \
             $GENCODE \
             src/magatama_engine.cu src/magatama_model.cu \
-            -o /tmp/libmagatama_cuda.so 2>&1 | tee /tmp/ptxas_dll.log
+            -o /tmp/libmagatama_cuda.so 2>&1 | tee ptxas_logs/ptxas_dll.log
           nvcc -O3 -std=c++17 --ptxas-options=-v \
             -Iinclude -Ikernels \
             $GENCODE \
             tests/bench_dp4a_v4.cu \
-            -o /tmp/bench_dp4a_v4 2>&1 | tee /tmp/ptxas_bench.log
+            -o /tmp/bench_dp4a_v4 2>&1 | tee ptxas_logs/ptxas_bench.log
           apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 >/dev/null
-          python3 tools/check_ptxas_spill.py --allow-stack-frame /tmp/ptxas_dll.log /tmp/ptxas_bench.log
+          python3 tools/check_ptxas_spill.py ptxas_logs/ptxas_dll.log ptxas_logs/ptxas_bench.log
+      - name: Upload ptxas logs artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ptxas-logs
+          path: ptxas_logs/*.log
+          if-no-files-found: ignore

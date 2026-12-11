@@ -119,7 +119,8 @@ To ensure 100% transparency, every detail of `tools/convert_mgtm_gsqrco.py` is d
    - Activations `[4, 48, 4096]` are propagated sequentially through layers `0..31` using exact FP32 `deltanet_core` (24 Gated DeltaNet layers) and `full_attn_core` (8 Gated Full Attention layers, partial RoPE `rotary_dim=64`, $\theta = 10^7$).
    - At each linear projection input $X \in \mathbb{R}^{T \times K}$, the converter computes $H = \frac{1}{T} X^\top X + \lambda I$ (`damp_ratio = 0.01`, with automatic damping escalation $1\times, 10\times, 100\times$ if Cholesky fails) and its upper-triangular Cholesky inverse $H^{-1/2}$.
 
-4. **GSQ-RCO Quantization (`fit_group_scale_weighted` + `gsq_rco_quantize_matrix`)**:
+4. **AWM-RCO Quantization (`fit_group_scale_weighted` + `gsq_rco_quantize_matrix`)**:
+   - *Algorithm note*: The production streaming converter (`tools/convert_mgtm_gsqrco.py`) implements **AWM-RCO** (Activation-Weighted Clipped Scale Search + Blocked Cholesky RCO Error Compensation) rather than Gumbel-Softmax SGD refinement (`tools/gsq_rco_quant.py` is kept as an offline research reference). Output `.mgtm` files set `MgtmHeaderFlags.GSQ_RCO_CALIBRATED` (`1 << 4`) and `MgtmTensorFlags.GSQ_RCO_APPLIED` (`1 << 2`) for binary v1 compatibility, visible in `magatama inspect`.
    - For each `G=128` group, searches clipping multipliers $\alpha \in \{1.00, 0.96, 0.92, 0.88, 0.84, 0.80, 0.76\}$ to minimize Hessian-diagonal-weighted error $\sum_j h_{jj}(w_j - \hat{w}_j)^2$, followed by 2 closed-form weighted L2 scale polish iterations (rounded to `FP16`).
    - Applies blocked Cholesky error compensation column-by-column inside each `G=128` block and propagates residual error to remaining columns (`W[:, j1:] -= Err_blk @ Hinv_u[j0:j1, j1:]`).
 

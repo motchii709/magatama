@@ -1,0 +1,6 @@
+# Pinned Python dependencies for Magatama tools, converters, and CPU unit tests.
+numpy==2.2.4
+safetensors==0.5.3
+tokenizers==0.21.1
+# Optional GPU conversion / verification (install matching CUDA wheel from pytorch.org):
+# torch==2.6.0
