@@ -766,4 +766,224 @@ inline void launch_gemm_dp4a_v4_argmax(
     argmax_stage2_batch_kernel<<<M, 32, 0, stream>>>(tmp_blk_v, tmp_blk_i, NUM_BLKS, out_tok);
 }
 
+// ============================================================================
+// Fused LM-Head + Top-2 Argmax + Margin (Issue #33):
+// Reads lm_head weights ONCE for M in {1, 2, 4, 8, 16} with 0 bytes written to
+// d_logits, returning both argmax token and (top1 - top2) logit margin per row.
+// ============================================================================
+template <QuantFmt FMT, int M_WIDTH, int ROW_TILE, int MIN_BLOCKS>
+__global__ __launch_bounds__(128, MIN_BLOCKS)
+void gemm_dp4a_l1_mr_argmax_top2_kernel(
+    const WeightView W,
+    const int4* __restrict__ X_q8,
+    const float* __restrict__ X_s,
+    float* __restrict__ out_blk_v1,   // [M_WIDTH, gridDim.x]
+    int32_t* __restrict__ out_blk_i1, // [M_WIDTH, gridDim.x]
+    float* __restrict__ out_blk_v2,   // [M_WIDTH, gridDim.x]
+    int N,
+    int K
+) {
+    constexpr int WARPS_PER_BLOCK = 4;
+    constexpr int GROUP_SIZE = (FMT == QuantFmt::Q2_DP4A || FMT == QuantFmt::Q2_SM75) ? 64 : 128;
+    constexpr int K_PER_TILE = 512;
+    constexpr int GROUPS_PER_TILE = K_PER_TILE / GROUP_SIZE;
+
+    const int lane    = threadIdx.x & 31;
+    const int warp_id = threadIdx.x >> 5;
+    const int g_in_t  = (GROUP_SIZE == 64) ? (lane >> 2) : (lane >> 3);
+
+    const int K_tiles     = K >> 9;
+    const int x_stride_i4 = K >> 4;
+    const int sx_stride   = K_tiles * GROUPS_PER_TILE;
+
+    __shared__ float   s_v1[WARPS_PER_BLOCK][M_WIDTH];
+    __shared__ int32_t s_i1[WARPS_PER_BLOCK][M_WIDTH];
+    __shared__ float   s_v2[WARPS_PER_BLOCK][M_WIDTH];
+
+    if (lane < M_WIDTH) {
+        s_v1[warp_id][lane] = -1e30f;
+        s_i1[warp_id][lane] = 0;
+        s_v2[warp_id][lane] = -1e30f;
+    }
+
+    const int total_warps = gridDim.x * WARPS_PER_BLOCK;
+    const int global_warp = blockIdx.x * WARPS_PER_BLOCK + warp_id;
+    const int row_step    = total_warps * ROW_TILE;
+
+    for (int base_row = global_warp * ROW_TILE; base_row < N; base_row += row_step) {
+        const bool full_tile = (base_row + ROW_TILE <= N);
+        float acc[ROW_TILE][M_WIDTH];
+        #pragma unroll
+        for (int r = 0; r < ROW_TILE; ++r) {
+            #pragma unroll
+            for (int m = 0; m < M_WIDTH; ++m) acc[r][m] = 0.0f;
+        }
+
+        for (int kt = 0; kt < K_tiles; ++kt) {
+            int32_t w[ROW_TILE][4];
+            float   sw[ROW_TILE];
+            if (full_tile) {
+                #pragma unroll
+                for (int r = 0; r < ROW_TILE; ++r) {
+                    load_and_unpack_16w<FMT>(W, base_row + r, kt, lane, K_tiles, w[r], sw[r]);
+                }
+            } else {
+                #pragma unroll
+                for (int r = 0; r < ROW_TILE; ++r) {
+                    const int row = base_row + r;
+                    if (row < N) {
+                        load_and_unpack_16w<FMT>(W, row, kt, lane, K_tiles, w[r], sw[r]);
+                    } else {
+                        w[r][0] = w[r][1] = w[r][2] = w[r][3] = 0;
+                        sw[r] = 0.0f;
+                    }
+                }
+            }
+
+            #pragma unroll
+            for (int m = 0; m < M_WIDTH; ++m) {
+                const int4  xv   = __ldg(X_q8 + m * x_stride_i4 + kt * 32 + lane);
+                const float sx_m = __ldg(X_s  + m * sx_stride + kt * GROUPS_PER_TILE + g_in_t);
+                #pragma unroll
+                for (int r = 0; r < ROW_TILE; ++r) {
+                    int32_t dot = 0;
+                    dot = __dp4a(w[r][0], xv.x, dot);
+                    dot = __dp4a(w[r][1], xv.y, dot);
+                    dot = __dp4a(w[r][2], xv.z, dot);
+                    dot = __dp4a(w[r][3], xv.w, dot);
+                    acc[r][m] = __fmaf_rn(__int2float_rn(dot), __fmul_rn(sw[r], sx_m), acc[r][m]);
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int r = 0; r < ROW_TILE; ++r) {
+            const int row = base_row + r;
+            if (row < N) {
+                #pragma unroll
+                for (int m = 0; m < M_WIDTH; ++m) {
+                    float val = acc[r][m];
+                    #pragma unroll
+                    for (int offset = 16; offset > 0; offset >>= 1) {
+                        val = __fadd_rn(val, __shfl_down_sync(0xffffffffu, val, offset));
+                    }
+                    if (lane == 0) {
+                        float cur1 = s_v1[warp_id][m];
+                        if (val > cur1) {
+                            s_v2[warp_id][m] = cur1;
+                            s_v1[warp_id][m] = val;
+                            s_i1[warp_id][m] = row;
+                        } else if (val > s_v2[warp_id][m]) {
+                            s_v2[warp_id][m] = val;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+    if (warp_id == 0 && lane < M_WIDTH) {
+        float   bv1 = s_v1[0][lane];
+        int32_t bi1 = s_i1[0][lane];
+        float   bv2 = s_v2[0][lane];
+        #pragma unroll
+        for (int w = 1; w < WARPS_PER_BLOCK; ++w) {
+            float   v1 = s_v1[w][lane];
+            int32_t i1 = s_i1[w][lane];
+            float   v2 = s_v2[w][lane];
+            if (v1 > bv1 || (v1 == bv1 && i1 < bi1)) {
+                bv2 = fmaxf(bv1, v2);
+                bv1 = v1;
+                bi1 = i1;
+            } else {
+                bv2 = fmaxf(bv2, v1);
+            }
+        }
+        out_blk_v1[lane * gridDim.x + blockIdx.x] = bv1;
+        out_blk_i1[lane * gridDim.x + blockIdx.x] = bi1;
+        out_blk_v2[lane * gridDim.x + blockIdx.x] = bv2;
+    }
+}
+
+static __global__ void argmax_top2_stage2_batch_kernel(
+    const float*   __restrict__ blk_v1,    // [M, num_blocks]
+    const int32_t* __restrict__ blk_i1,    // [M, num_blocks]
+    const float*   __restrict__ blk_v2,    // [M, num_blocks]
+    int num_blocks,
+    int32_t*       __restrict__ out_tok,   // [M]
+    float*         __restrict__ out_margin // [M]
+) {
+    const int m = blockIdx.x;
+    const int lane = threadIdx.x; // 0..31
+    float   bv1 = -1e30f;
+    int32_t bi1 = 0;
+    float   bv2 = -1e30f;
+    const float*   row_v1 = blk_v1 + (size_t)m * num_blocks;
+    const int32_t* row_i1 = blk_i1 + (size_t)m * num_blocks;
+    const float*   row_v2 = blk_v2 + (size_t)m * num_blocks;
+    for (int i = lane; i < num_blocks; i += 32) {
+        float   v1 = row_v1[i];
+        int32_t i1 = row_i1[i];
+        float   v2 = row_v2[i];
+        if (v1 > bv1 || (v1 == bv1 && i1 < bi1)) {
+            bv2 = fmaxf(bv1, v2);
+            bv1 = v1;
+            bi1 = i1;
+        } else {
+            bv2 = fmaxf(bv2, v1);
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float   ov1 = __shfl_down_sync(0xffffffffu, bv1, off);
+        int32_t oi1 = __shfl_down_sync(0xffffffffu, bi1, off);
+        float   ov2 = __shfl_down_sync(0xffffffffu, bv2, off);
+        if (ov1 > bv1 || (ov1 == bv1 && oi1 < bi1)) {
+            bv2 = fmaxf(bv1, ov2);
+            bv1 = ov1;
+            bi1 = oi1;
+        } else {
+            bv2 = fmaxf(bv2, ov1);
+        }
+    }
+    if (lane == 0) {
+        out_tok[m] = bi1;
+        if (out_margin) out_margin[m] = fmaxf(bv1 - bv2, 0.0f);
+    }
+}
+
+template <QuantFmt FMT>
+inline void launch_gemm_dp4a_v4_argmax_top2(
+    const WeightView& W,
+    const int4* X_q8,
+    const float* X_s,
+    float* tmp_blk_v1,
+    int32_t* tmp_blk_i1,
+    float* tmp_blk_v2,
+    int32_t* out_tok,
+    float* out_margin,
+    int M, int N, int K,
+    cudaStream_t stream = 0
+) {
+    constexpr int NUM_BLKS = 112;
+    auto run = [&](auto row_tile_tag, auto m_tag, auto min_blk_tag) {
+        constexpr int R  = decltype(row_tile_tag)::value;
+        constexpr int MW = decltype(m_tag)::value;
+        constexpr int MB = decltype(min_blk_tag)::value;
+        gemm_dp4a_l1_mr_argmax_top2_kernel<FMT, MW, R, MB><<<NUM_BLKS, 128, 0, stream>>>(
+            W, X_q8, X_s, tmp_blk_v1, tmp_blk_i1, tmp_blk_v2, N, K
+        );
+    };
+    switch (M) {
+        case 1:  run(std::integral_constant<int,1>{}, std::integral_constant<int,1>{},  std::integral_constant<int,8>{}); break;
+        case 2:  run(std::integral_constant<int,1>{}, std::integral_constant<int,2>{},  std::integral_constant<int,8>{}); break;
+        case 4:  run(std::integral_constant<int,4>{}, std::integral_constant<int,4>{},  std::integral_constant<int,6>{}); break;
+        case 8:  run(std::integral_constant<int,4>{}, std::integral_constant<int,8>{},  std::integral_constant<int,4>{}); break;
+        case 16: run(std::integral_constant<int,4>{}, std::integral_constant<int,16>{}, std::integral_constant<int,2>{}); break;
+        default: return;
+    }
+    argmax_top2_stage2_batch_kernel<<<M, 32, 0, stream>>>(tmp_blk_v1, tmp_blk_i1, tmp_blk_v2, NUM_BLKS, out_tok, out_margin);
+}
+
 } // namespace magatama

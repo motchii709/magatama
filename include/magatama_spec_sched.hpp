@@ -198,11 +198,13 @@ struct DrafterCallbacks {
 
 struct VerifyLatencyTable {
     // Real measured GTX 1650 target verify latencies (milliseconds, signed int8x4 L1-MR + fused argmax + CUDA Graph)
+    // Calibrated against README measured timings (Issue #35)
     double t_m1  = 21.43;
     double t_m2  = 28.00;
     double t_m4  = 39.73;
-    double t_m8  = 50.50;
-    double t_m16 = 99.45;
+    double t_m8  = 71.81;
+    double t_m16 = 124.45;
+    double deltanet_rollback_ms = 0.60; // Measured DeltaNet-only rollback (0ms with VRAM ping-pong)
 
     double get(int32_t m) const noexcept {
         switch (m) {
@@ -221,10 +223,11 @@ struct VerifyLatencyTable {
         }
     }
 
-    // Estimates rollback replay latency using greedy {8, 4, 2, 1} decomposition
-    // with compute_logits = 0 (slightly cheaper than full verify).
-    double rollback_estimate_ms(int32_t replay_tokens, double no_logits_factor = 0.88) const noexcept {
+    // Estimates rollback latency: uses fast DeltaNet-only rollback (~0.6ms) when available,
+    // otherwise falls back to greedy {8, 4, 2, 1} replay estimate.
+    double rollback_estimate_ms(int32_t replay_tokens, double no_logits_factor = 0.88, bool has_fast_rollback = true) const noexcept {
         if (replay_tokens <= 0) return 0.0;
+        if (has_fast_rollback) return deltanet_rollback_ms;
         static constexpr int32_t kChunks[4] = {8, 4, 2, 1};
         double total = 0.0;
         int32_t rem = replay_tokens;
@@ -448,6 +451,8 @@ public:
     int32_t current_tap_batch_m() const noexcept { return tap_batch_m_; }
     DrafterKind active_dfly_drafter() const noexcept { return dfly_active_; }
 
+    bool is_unrecoverable() const noexcept { return unrecoverable_; }
+
     void reset_state(
         int32_t initial_last_token,
         int32_t initial_pos,
@@ -455,10 +460,11 @@ public:
         int32_t initial_tap_batch_m = 1,
         bool reset_stats = true
     ) noexcept {
-        last_token_  = initial_last_token;
-        pos_         = initial_pos;
-        tap_row_idx_ = initial_tap_row_idx;
-        tap_batch_m_ = (initial_tap_batch_m > 0) ? initial_tap_batch_m : 1;
+        last_token_    = initial_last_token;
+        pos_           = initial_pos;
+        tap_row_idx_   = initial_tap_row_idx;
+        tap_batch_m_   = (initial_tap_batch_m > 0) ? initial_tap_batch_m : 1;
+        unrecoverable_ = false;
         if (reset_stats) {
             stats_.reset();
             init_online_state();
@@ -609,6 +615,7 @@ public:
     // ------------------------------------------------------------------------
 
     int32_t step_round(int32_t max_tokens_this_round, StepReport* out_report) {
+        if (unrecoverable_) return -99; // Issue #56: Refuse rounds after unrecoverable target state corruption
         if (!target_.valid() || max_tokens_this_round <= 0) return -1;
 
         const int32_t ctx_room = cfg_.max_ctx - pos_;
@@ -769,6 +776,19 @@ public:
             verify_in[i + 1] = draft.tokens[i];
         }
 
+        // Helper (Issue #56): Best-effort restore target state on any post-snapshot failure;
+        // latch unrecoverable_ if restore itself fails so subsequent rounds never run on corrupted state.
+        auto fail_after_snapshot = [&](int32_t err_rc) -> int32_t {
+            if (target_.restore_state) {
+                if (target_.restore_state(target_.handle) != 0) {
+                    unrecoverable_ = true;
+                }
+            } else {
+                unrecoverable_ = true;
+            }
+            return err_rc;
+        };
+
         // 3) Batched target forward pass with compute_logits = 1
         float batch_ms = 0.0f;
         const auto ver_t0 = Clock::now();
@@ -782,7 +802,7 @@ public:
             &batch_ms
         );
         const auto ver_t1 = Clock::now();
-        if (ver_rc != 0) return ver_rc;
+        if (ver_rc != 0) return fail_after_snapshot(ver_rc);
 
         rep.verify_ms = (batch_ms > 0.0f)
             ? static_cast<double>(batch_ms)
@@ -805,7 +825,19 @@ public:
         rep.n_accepted = n_acc;
         rep.n_emitted  = n_emit;
 
+        // EOS check within emitted tokens (computed before on_commit so n_emitted is final)
+        if (cfg_.eos_token >= 0) {
+            for (int32_t i = 0; i < rep.n_emitted; ++i) {
+                if (rep.emitted_tokens[i] == cfg_.eos_token) {
+                    rep.n_emitted = i + 1;
+                    rep.hit_eos = true;
+                    break;
+                }
+            }
+        }
+
         // 5) Exact state commit or rollback + greedy {8, 4, 2, 1} replay
+        bool committed_notified = false;
         if (n_acc == K) {
             // Full acceptance: target state is ALREADY at pos_ + M (exact!).
             // No rollback needed; final row K holds the committed hidden state.
@@ -821,20 +853,37 @@ public:
             rep.rolled_back = true;
             const auto rb_t0 = Clock::now();
             if (target_.rollback_deltanet) {
-                // Fast 0.6 ms bit-exact DeltaNet-only rollback!
+                // Fast 0.6 ms (or 0 ms ping-pong) bit-exact DeltaNet-only rollback!
                 // Full-Attn KV cache ALREADY holds exact K,V for pos_..pos_+n_emit-1,
-                // and d_tap_buf ALREADY holds exact hidden states for rows 0..M-1!
+                // and d_tap_buf ALREADY holds exact hidden states for rows 0..n_emit-1!
                 const int32_t rb_rc = target_.rollback_deltanet(target_.handle, n_emit);
                 const auto rb_t1 = Clock::now();
-                if (rb_rc != 0) return rb_rc;
+                if (rb_rc != 0) return fail_after_snapshot(rb_rc);
                 rep.rollback_ms = elapsed_ms(rb_t0, rb_t1);
                 last_token_     = target_out[n_acc];
                 pos_           += n_emit;
                 tap_row_idx_    = n_acc;
                 tap_batch_m_    = M;
             } else {
+                // Issue #34: Capture DFlash accepted hidden states from d_tap_buf[0..n_emit-1]
+                // BEFORE fallback replay_prefix_greedy overwrites d_tap_buf with a smaller chunk!
+                if (active_drafter->kind == DrafterKind::DFLASH && active_drafter->on_commit) {
+                    active_drafter->on_commit(
+                        active_drafter->user_data,
+                        n_acc,
+                        rep.n_emitted,
+                        target_out[n_acc],
+                        pos_ + n_emit,
+                        n_acc,
+                        M
+                    );
+                    committed_notified = true;
+                }
                 const int32_t rst_rc = target_.restore_state(target_.handle);
-                if (rst_rc != 0) return rst_rc;
+                if (rst_rc != 0) {
+                    unrecoverable_ = true;
+                    return rst_rc;
+                }
 
                 int32_t last_chunk_m = 1;
                 double replay_ms = 0.0;
@@ -847,7 +896,7 @@ public:
                     &replay_ms
                 );
                 const auto rb_t1 = Clock::now();
-                if (rep_rc != 0) return rep_rc;
+                if (rep_rc != 0) return fail_after_snapshot(rep_rc);
 
                 const double rb_wall_ms = elapsed_ms(rb_t0, rb_t1);
                 rep.rollback_ms = (replay_ms > 0.0) ? (std::max)(replay_ms, rb_wall_ms) : rb_wall_ms;
@@ -858,24 +907,13 @@ public:
             }
         }
 
-        // EOS check within emitted tokens
-        if (cfg_.eos_token >= 0) {
-            for (int32_t i = 0; i < rep.n_emitted; ++i) {
-                if (rep.emitted_tokens[i] == cfg_.eos_token) {
-                    rep.n_emitted = i + 1;
-                    rep.hit_eos = true;
-                    break;
-                }
-            }
-        }
-
         rep.next_token  = last_token_;
         rep.new_pos     = pos_;
         rep.tap_row_idx = tap_row_idx_;
         rep.tap_batch_m = tap_batch_m_;
 
         // Notify drafter of committed state & tap row
-        if (active_drafter->on_commit) {
+        if (!committed_notified && active_drafter->on_commit) {
             active_drafter->on_commit(
                 active_drafter->user_data,
                 n_acc,
@@ -1275,10 +1313,11 @@ private:
     SpecStats        stats_;
 
     // Current exact target state
-    int32_t last_token_  = 0;
-    int32_t pos_         = 0;
-    int32_t tap_row_idx_ = 0;
-    int32_t tap_batch_m_ = 1;
+    int32_t last_token_    = 0;
+    int32_t pos_           = 0;
+    int32_t tap_row_idx_   = 0;
+    int32_t tap_batch_m_   = 1;
+    bool    unrecoverable_ = false;
 
     // Online DSpark & DFly estimators
     double         ema_accept_rate_         = 0.70;

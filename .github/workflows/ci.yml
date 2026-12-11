@@ -60,7 +60,7 @@ jobs:
           nvcc -O3 -std=c++17 --shared -Xcompiler -fPIC --ptxas-options=-v \
             -DMAGATAMA_BUILDING_DLL -Iinclude -Ikernels \
             $GENCODE \
-            src/magatama_engine.cu src/magatama_model.cu kernels/deltanet_step.cu \
+            src/magatama_engine.cu src/magatama_model.cu \
             -o /tmp/libmagatama_cuda.so 2>&1 | tee /tmp/ptxas_dll.log
           nvcc -O3 -std=c++17 --ptxas-options=-v \
             -Iinclude -Ikernels \

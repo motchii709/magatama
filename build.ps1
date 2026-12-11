@@ -81,7 +81,8 @@ function Test-PtxasSpillGate {
 $Sources = New-Object System.Collections.Generic.List[string]
 $EngineCu = Join-Path $RootDir "src\magatama_engine.cu"
 if (Test-Path $EngineCu) { $Sources.Add($EngineCu) }
-foreach ($rel in @("src\magatama_model.cu", "kernels\deltanet_step.cu")) {
+# Issue #44: kernels\deltanet_step.cu was dead code (all active DeltaNet kernels live in src\magatama_model.cu)
+foreach ($rel in @("src\magatama_model.cu")) {
     $full = Join-Path $RootDir $rel
     if (Test-Path $full) { $Sources.Add($full) }
 }

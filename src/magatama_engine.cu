@@ -29,11 +29,11 @@ static inline cudaError_t dispatch_gemm_v4(
     const int4* x_q8, const float* x_scales, float* y_out,
     int32_t M, int32_t N, int32_t K, cudaStream_t stream)
 {
-    if (!is_valid_gemm_fmt(fmt) || !is_valid_gemm_m(M) || N <= 0 || K <= 0) {
+    static constexpr int32_t K_PER_TILE = 512;
+    if (!is_valid_gemm_fmt(fmt) || !is_valid_gemm_m(M) || N <= 0 || K < K_PER_TILE || (K % K_PER_TILE) != 0) {
         return cudaErrorInvalidValue;
     }
-    const int32_t g = (fmt == 2) ? 64 : 128;
-    if ((K % g) != 0 || !w.scales || !x_q8 || !x_scales || !y_out) {
+    if (!w.scales || !x_q8 || !x_scales || !y_out) {
         return cudaErrorInvalidValue;
     }
     if (fmt == 2) {
@@ -102,8 +102,9 @@ MGTM_API int32_t magatama_run_bench(
     int32_t iters,
     MgtmBenchResult* out_result)
 {
+    static constexpr int32_t K_PER_TILE = 512;
     if (!out_result || !is_valid_gemm_fmt(fmt) || !is_valid_gemm_m(M) ||
-        N <= 0 || K <= 0 || (K % 128) != 0 ||
+        N <= 0 || K < K_PER_TILE || (K % K_PER_TILE) != 0 ||
         ctx_len < 512 || ctx_len > 262144) {
         return -1;
     }
@@ -148,12 +149,13 @@ MGTM_API int32_t magatama_run_bench(
         return (e != cudaSuccess) ? (int32_t)e : -2;
     };
 
+    const size_t xsc_count = (size_t)M * (size_t)(K / G);
     const size_t w1_sz = (fmt == 2) ? q2_bytes : ((fmt == 3) ? q3_lo_bytes : q4_bytes);
     if ((err = cudaMalloc(&d_w1, w1_sz)) != cudaSuccess) return fail(err);
     if (fmt == 3 && (err = cudaMalloc(&d_w2, q3_hi_bytes)) != cudaSuccess) return fail(err);
     if ((err = cudaMalloc(&d_sc, sc_bytes)) != cudaSuccess) return fail(err);
     if ((err = cudaMalloc(&d_x, (size_t)M * K)) != cudaSuccess) return fail(err);
-    if ((err = cudaMalloc(&d_xsc, (size_t)M * (K / 128) * sizeof(float))) != cudaSuccess) return fail(err);
+    if ((err = cudaMalloc(&d_xsc, xsc_count * sizeof(float))) != cudaSuccess) return fail(err);
     if ((err = cudaMalloc(&d_y, (size_t)M * N * sizeof(float))) != cudaSuccess) return fail(err);
     if ((err = cudaMalloc(&d_y1, (size_t)N * sizeof(float))) != cudaSuccess) return fail(err);
 
@@ -161,8 +163,8 @@ MGTM_API int32_t magatama_run_bench(
     if (d_w2 && (err = cudaMemset(d_w2, 0x33, q3_hi_bytes)) != cudaSuccess) return fail(err);
     if ((err = cudaMemset(d_sc, 0x3C, sc_bytes)) != cudaSuccess) return fail(err);
     if ((err = cudaMemset(d_x, 0x05, (size_t)M * K)) != cudaSuccess) return fail(err);
-    std::vector<float> h_xsc((size_t)M * (K / 128), 0.01f);
-    if ((err = cudaMemcpy(d_xsc, h_xsc.data(), h_xsc.size() * sizeof(float), cudaMemcpyHostToDevice)) != cudaSuccess) return fail(err);
+    std::vector<float> h_xsc(xsc_count, 0.01f);
+    if ((err = cudaMemcpy(d_xsc, h_xsc.data(), xsc_count * sizeof(float), cudaMemcpyHostToDevice)) != cudaSuccess) return fail(err);
 
     WeightView w{};
     w.w_q2_or_lo2 = (const uint32_t*)d_w1;

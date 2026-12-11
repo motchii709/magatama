@@ -263,22 +263,50 @@ MGTM_API int32_t magatama_dflash_load(
     FILE* fp = std::fopen(dflash_mgtm_path, "rb");
     if (!fp) return -2;
 
+    if (mgtm_fseek64(fp, 0, SEEK_END) != 0) { std::fclose(fp); return -3; }
+    int64_t fsz_raw = mgtm_ftell64(fp);
+    if (fsz_raw < (int64_t)sizeof(MgtmHeaderRaw) || mgtm_fseek64(fp, 0, SEEK_SET) != 0) {
+        std::fclose(fp); return -3;
+    }
+    const uint64_t file_size = (uint64_t)fsz_raw;
+
     MgtmHeaderRaw hdr;
     if (std::fread(&hdr, 1, sizeof(hdr), fp) != sizeof(hdr)) { std::fclose(fp); return -3; }
     if (std::memcmp(hdr.magic, "MGTM\0\0\0\0", 8) != 0 || hdr.version != 1 || hdr.vram_size == 0) {
         std::fclose(fp); return -4;
     }
+    if (hdr.tensor_count == 0 || hdr.tensor_count > 65536 || hdr.strtab_size > (64ULL << 20)) {
+        std::fclose(fp); return -4;
+    }
+    const uint64_t dir_bytes = (uint64_t)hdr.tensor_count * sizeof(MgtmTensorDescRaw);
+    if (!mgtm_range_in_file(hdr.dir_offset, dir_bytes, file_size) ||
+        !mgtm_range_in_file(hdr.strtab_offset, hdr.strtab_size, file_size) ||
+        !mgtm_range_in_file(hdr.vram_offset, hdr.vram_size, file_size)) {
+        std::fclose(fp); return -4;
+    }
 
     std::vector<MgtmTensorDescRaw> descs(hdr.tensor_count);
-    _fseeki64(fp, (long long)hdr.dir_offset, SEEK_SET);
-    if (std::fread(descs.data(), sizeof(MgtmTensorDescRaw), hdr.tensor_count, fp) != hdr.tensor_count) {
+    if (mgtm_fseek64(fp, (int64_t)hdr.dir_offset, SEEK_SET) != 0 ||
+        std::fread(descs.data(), sizeof(MgtmTensorDescRaw), hdr.tensor_count, fp) != hdr.tensor_count) {
         std::fclose(fp); return -5;
     }
 
     std::vector<char> strtab(hdr.strtab_size);
-    _fseeki64(fp, (long long)hdr.strtab_offset, SEEK_SET);
-    if (std::fread(strtab.data(), 1, hdr.strtab_size, fp) != hdr.strtab_size) {
+    if (hdr.strtab_size > 0 &&
+        (mgtm_fseek64(fp, (int64_t)hdr.strtab_offset, SEEK_SET) != 0 ||
+         std::fread(strtab.data(), 1, hdr.strtab_size, fp) != hdr.strtab_size)) {
         std::fclose(fp); return -6;
+    }
+
+    for (const auto& d : descs) {
+        if ((uint64_t)d.name_offset > hdr.strtab_size ||
+            (uint64_t)d.name_len > hdr.strtab_size - (uint64_t)d.name_offset) {
+            std::fclose(fp); return -6;
+        }
+        uint64_t sz = d.padded_bytes ? d.padded_bytes : d.data_bytes;
+        if (d.data_bytes > sz || !mgtm_range_in_file(d.data_offset, sz, file_size)) {
+            std::fclose(fp); return -6;
+        }
     }
 
     auto* df = new DFlashDrafter();
@@ -354,7 +382,7 @@ MGTM_API int32_t magatama_dflash_load(
     auto read_group_to_device = [&](int g, uint8_t* d_dst) -> bool {
         for (const auto& e : groups[g]) {
             const auto& d = descs[e.desc_idx];
-            _fseeki64(fp, (long long)d.data_offset, SEEK_SET);
+            if (mgtm_fseek64(fp, (int64_t)d.data_offset, SEEK_SET) != 0) return false;
             uint64_t done = 0;
             while (done < e.bytes) {
                 size_t chunk = (size_t)std::min<uint64_t>(stage_sz, e.bytes - done);
@@ -369,7 +397,7 @@ MGTM_API int32_t magatama_dflash_load(
     auto read_group_to_host = [&](int g, uint8_t* h_dst) -> bool {
         for (const auto& e : groups[g]) {
             const auto& d = descs[e.desc_idx];
-            _fseeki64(fp, (long long)d.data_offset, SEEK_SET);
+            if (mgtm_fseek64(fp, (int64_t)d.data_offset, SEEK_SET) != 0) return false;
             if (std::fread(h_dst + e.group_off, 1, (size_t)e.bytes, fp) != (size_t)e.bytes) return false;
         }
         return true;
@@ -724,7 +752,6 @@ static inline void dflash_emit_draft_tail(
     int start_layer
 ) {
     using namespace magatama;
-    cudaStream_t stream = target->stream;
     for (int l = start_layer; l < DFlashDrafter::NUM_LAYERS; ++l) {
         dflash_emit_draft_layer(target, df, block_size, l);
     }
@@ -738,27 +765,11 @@ static inline void dflash_emit_draft_tail(
     if (!has_margins) {
         launch_linear_prequant_m_argmax(target, target->lm_head, target->d_x_q8, target->d_x_s, target->d_next_tok, block_size);
     } else {
-        for (int c = 0; c < block_size; c += Qwen35Model::LM_CHUNK) {
-            int mc = (block_size - c < Qwen35Model::LM_CHUNK) ? (block_size - c) : Qwen35Model::LM_CHUNK;
-            const int4*  q8_c = target->d_x_q8 + (size_t)c * (DFlashDrafter::HIDDEN / 16);
-            const float* s_c  = target->d_x_s  + (size_t)c * (DFlashDrafter::HIDDEN / g_lm);
-            launch_linear_prequant_m(target, target->lm_head, q8_c, s_c, target->d_logits, mc);
-
-            for (int r = 0; r < mc; ++r) {
-                int row = c + r;
-                if (row == 0) continue;
-                int out_idx = row - 1;
-                argmax_top2_stage1_kernel<<<28, 256, 0, stream>>>(
-                    target->d_logits + (size_t)r * Qwen35Model::VOCAB,
-                    Qwen35Model::VOCAB,
-                    target->d_arg_v, target->d_arg_i, df->d_arg_v2
-                );
-                argmax_top2_stage2_kernel<<<1, 32, 0, stream>>>(
-                    target->d_arg_v, target->d_arg_i, df->d_arg_v2, 28,
-                    target->d_next_tok + out_idx, df->d_out_margins + out_idx
-                );
-            }
-        }
+        // Issue #33: 1-pass fused lm_head + top-2 margin (zero d_logits global writes)
+        launch_linear_prequant_m_argmax_top2(
+            target, target->lm_head, target->d_x_q8, target->d_x_s,
+            target->d_next_tok, df->d_out_margins, block_size
+        );
     }
 }
 
@@ -981,11 +992,9 @@ MGTM_API int32_t magatama_dflash_draft(
         }
     }
 
-    if (!has_margins) {
-        cudaMemcpyAsync(target->h_tok_pinned, target->d_next_tok + 1, (size_t)num_drafts * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
-    } else {
-        cudaMemcpyAsync(target->h_tok_pinned, target->d_next_tok, (size_t)num_drafts * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
-        cudaMemcpyAsync(df->h_margins_pinned, df->d_out_margins, (size_t)num_drafts * sizeof(float), cudaMemcpyDeviceToHost, stream);
+    cudaMemcpyAsync(target->h_tok_pinned, target->d_next_tok + 1, (size_t)num_drafts * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+    if (has_margins) {
+        cudaMemcpyAsync(df->h_margins_pinned, df->d_out_margins + 1, (size_t)num_drafts * sizeof(float), cudaMemcpyDeviceToHost, stream);
     }
 
     cudaEventRecord(df->ev1, stream);

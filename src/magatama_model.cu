@@ -144,6 +144,7 @@ struct Qwen35Model {
     float* d_ssm_slab = nullptr;
     float* d_conv_slab = nullptr;
     half*  d_kv_slab = nullptr;
+    size_t kv_slab_bytes = 0;
     uint64_t vram_state_kv_bytes = 0;
 
     // Lazy speculative rollback snapshots (allocated on first snapshot_state or warmup)
@@ -192,7 +193,12 @@ struct Qwen35Model {
     float* d_x_s = nullptr;          // [12288 / 64]
     float* d_arg_v = nullptr;        // [16 * 112]
     int32_t* d_arg_i = nullptr;      // [16 * 112]
+    float* d_arg_v2 = nullptr;       // [16 * 112] (Issue #33 fused top-2 margins)
     int32_t* d_next_tok = nullptr;   // [16]
+    // FlashDecoding Split-KV scratch buffers (Issue #53: 16 heads x 16 splits = 258 KiB total)
+    static constexpr int FA_SPLIT_K = 16;
+    float* d_fa_part_o = nullptr;    // [16 * FA_SPLIT_K * 256]
+    float* d_fa_part_ml = nullptr;   // [16 * FA_SPLIT_K * 2]
 
     // GPU Temperature / Top-k / Top-p sampling state (Issue #27)
     static constexpr int SAMPLE_TOPK_BLOCKS = 32;
@@ -209,8 +215,11 @@ struct Qwen35Model {
     cudaEvent_t ev1 = nullptr;
     cudaGraphExec_t graph_logits_exec = nullptr;
     cudaGraphExec_t graph_nologits_exec = nullptr;
+    bool graph_logits_failed = false;
+    bool graph_nologits_failed = false;
     // Cached CUDA Graphs for step_batch: [m_idx(0..4)][want_logits][has_taps][save_dn]
     cudaGraphExec_t batch_graph_exec[5][2][2][2] = {};
+    bool batch_graph_failed[5][2][2][2] = {};
 
     // Per-layer contiguous VRAM spans (byte offsets into d_vram_slab) for VRAM Shared Ping-Pong
     uint64_t layer_vram_begin[NUM_LAYERS] = {};
@@ -245,10 +254,14 @@ struct Qwen35Model {
     cudaStream_t    snap_stream       = nullptr;
     cudaEvent_t     ev_snapshot_start = nullptr;
     cudaEvent_t     ev_snapshot_done  = nullptr;
+    cudaEvent_t     ev_replay_n_done  = nullptr;
+    bool            replay_n_inflight = false;
     bool            snapshot_inflight = false;
     int32_t*        d_replay_n        = nullptr;
     int32_t*        h_replay_n_pin    = nullptr;
     cudaGraphExec_t rollback_graph_exec = nullptr;
+    bool            rollback_graph_failed = false;
+    bool            batch_swap_graph_failed = false;
 
     std::atomic<bool> embed_preload_stop{false};
     std::thread       embed_preload_thread;
@@ -445,7 +458,9 @@ __global__ void quantize_act_q8_kernel(
 }
 
 // Fused [optional residual_add] + Gemma RMSNorm + Q8 quantization (+ optional FP32 norm write)
-// Single block of 256 threads; G is 64 or 128.
+// Issue #39: Single-pass float4/half2/char4 vectorized with barrier-free warp/half-warp Q8 quant
+// (cuts 50 __syncthreads() down to 2 __syncthreads() per call; 64 calls/token).
+// Single block of 256 threads; dim == 4096; G is 64 or 128.
 template <int G>
 __global__ void rmsnorm_gemma_quant_q8_kernel(
     float* __restrict__ x,
@@ -458,17 +473,30 @@ __global__ void rmsnorm_gemma_quant_q8_kernel(
     float eps
 ) {
     __shared__ float ssum[8];
-    __shared__ float smax[4][4];
-    const int tid = threadIdx.x;
+    const int tid = threadIdx.x; // 0..255
 
+    float4*       x4 = reinterpret_cast<float4*>(x);
+    const float4* a4 = add_src ? reinterpret_cast<const float4*>(add_src) : nullptr;
+    float4*       y4 = y_fp32 ? reinterpret_cast<float4*>(y_fp32) : nullptr;
+    char4*        q4 = reinterpret_cast<char4*>(x_q8);
+    const half2*  w2 = reinterpret_cast<const half2*>(w);
+
+    float4 vals[4];
     float sum = 0.0f;
-    for (int i = tid; i < dim; i += 256) {
-        float v = x[i];
-        if (add_src) {
-            v += add_src[i];
-            x[i] = v;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        int idx4 = k * 256 + tid;
+        float4 v = x4[idx4];
+        if (a4) {
+            float4 av = a4[idx4];
+            v.x += av.x; v.y += av.y; v.z += av.z; v.w += av.w;
+            x4[idx4] = v;
         }
-        sum += v * v;
+        vals[k] = v;
+        sum = fmaf(v.x, v.x, sum);
+        sum = fmaf(v.y, v.y, sum);
+        sum = fmaf(v.z, v.z, sum);
+        sum = fmaf(v.w, v.w, sum);
     }
     sum = warp_reduce_sum(sum);
     if ((tid & 31) == 0) ssum[tid >> 5] = sum;
@@ -481,34 +509,38 @@ __global__ void rmsnorm_gemma_quant_q8_kernel(
     __syncthreads();
     const float inv_rms = ssum[0];
 
-    constexpr int GROUPS_PER_ITER = 256 / G;
-    constexpr int WARPS_PER_GRP   = G / 32;
-    const int grp_in_blk  = tid / G;
-    const int lane_in_grp = tid % G;
-    const int warp_in_grp = lane_in_grp >> 5;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        int idx4 = k * 256 + tid;
+        float2 w01 = __half22float2(__ldg(w2 + idx4 * 2));
+        float2 w23 = __half22float2(__ldg(w2 + idx4 * 2 + 1));
+        float4 o;
+        o.x = vals[k].x * inv_rms * (1.0f + w01.x);
+        o.y = vals[k].y * inv_rms * (1.0f + w01.y);
+        o.z = vals[k].z * inv_rms * (1.0f + w23.x);
+        o.w = vals[k].w * inv_rms * (1.0f + w23.y);
+        if (y4) y4[idx4] = o;
 
-    for (int base = 0; base < dim; base += 256) {
-        int i = base + tid;
-        float val = x[i] * inv_rms * (1.0f + __half2float(__ldg(w + i)));
-        if (y_fp32) y_fp32[i] = val;
-
-        float amax = warp_reduce_max(fabsf(val));
-        if ((lane_in_grp & 31) == 0) smax[grp_in_blk][warp_in_grp] = amax;
-        __syncthreads();
-        if (lane_in_grp == 0) {
-            float m = smax[grp_in_blk][0];
-            #pragma unroll
-            for (int k = 1; k < WARPS_PER_GRP; ++k) m = fmaxf(m, smax[grp_in_blk][k]);
-            float s = fmaxf(m / 127.0f, 1e-8f);
-            smax[grp_in_blk][0] = s;
-            x_s[(base / G) + grp_in_blk] = s;
+        float amax = fmaxf(fmaxf(fabsf(o.x), fabsf(o.y)), fmaxf(fabsf(o.z), fabsf(o.w)));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        if constexpr (G == 128) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
         }
-        __syncthreads();
-        float s = smax[grp_in_blk][0];
-        int q = __float2int_rn(val / s);
-        q = max(-127, min(127, q));
-        x_q8[i] = (int8_t)q;
-        __syncthreads();
+        const float sc = fmaxf(amax / 127.0f, 1e-8f);
+        if constexpr (G == 128) {
+            if ((tid & 31) == 0) x_s[k * 8 + (tid >> 5)] = sc;
+        } else {
+            if ((tid & 15) == 0) x_s[k * 16 + (tid >> 4)] = sc;
+        }
+        const float inv_sc = 1.0f / sc;
+        auto q8 = [&](float fv) -> int8_t {
+            int qi = __float2int_rn(fv * inv_sc);
+            return static_cast<int8_t>(max(-127, min(127, qi)));
+        };
+        q4[idx4] = make_char4(q8(o.x), q8(o.y), q8(o.z), q8(o.w));
     }
 }
 
@@ -626,6 +658,7 @@ __global__ void deltanet_recurrence_gated_norm_kernel(
     __shared__ float sq[128];
     __shared__ float sk[128];
     __shared__ float sbuf[4];
+    __shared__ float s_abuf[4];
 
     float qv = qkv[kh * 128 + j];
     float kv = qkv[2048 + kh * 128 + j];
@@ -695,18 +728,18 @@ __global__ void deltanet_recurrence_gated_norm_kernel(
     float silu_z = zv / (1.0f + expf(-zv));
     float val = (out_j * sbuf[0] * lin_norm[j]) * silu_z;
 
-    // Fused Q8 quantization (group_size = 128 or 64)
+    // Fused Q8 quantization (group_size = 128 or 64) — use s_abuf to avoid sbuf[0] data race (Issue #46)
     float amax = warp_reduce_max(fabsf(val));
-    if ((j & 31) == 0) sbuf[j >> 5] = amax;
+    if ((j & 31) == 0) s_abuf[j >> 5] = amax;
     __syncthreads();
     float sc;
     if (group_size == 128) {
-        float m = fmaxf(fmaxf(sbuf[0], sbuf[1]), fmaxf(sbuf[2], sbuf[3]));
+        float m = fmaxf(fmaxf(s_abuf[0], s_abuf[1]), fmaxf(s_abuf[2], s_abuf[3]));
         sc = fmaxf(m / 127.0f, 1e-8f);
         if (j == 0) x_s[h] = sc;
     } else {
         int half_id = j >> 6;
-        float m = fmaxf(sbuf[half_id * 2], sbuf[half_id * 2 + 1]);
+        float m = fmaxf(s_abuf[half_id * 2], s_abuf[half_id * 2 + 1]);
         sc = fmaxf(m / 127.0f, 1e-8f);
         if ((j & 63) == 0) x_s[h * 2 + half_id] = sc;
     }
@@ -878,44 +911,193 @@ __global__ void full_attn_decode_kernel(
     out4[lane * 2 + 1] = c1;
 }
 
+// FlashDecoding Split-KV Stage 1 (Issue #53):
+// Parallelizes long-context KV scan across FA_SPLIT_K=16 blocks per head (256 blocks total)
+// using 128-bit uint4/half2 loads and 0 __syncthreads().
+// Grid: dim3(16, FA_SPLIT_K), Block: 32 threads
+__global__ void full_attn_decode_splitk_kernel(
+    const float* __restrict__ q_and_gate, // [16, 2, 256]
+    const half* __restrict__ k_cache,     // [max_ctx, 4, 256]
+    const half* __restrict__ v_cache,     // [max_ctx, 4, 256]
+    float* __restrict__ part_o,           // [16 * FA_SPLIT_K, 256]
+    float* __restrict__ part_ml,          // [16 * FA_SPLIT_K, 2]
+    const int32_t* __restrict__ d_pos
+) {
+    const int seq_len = (*d_pos) + 1;
+    const int qh   = blockIdx.x;
+    const int sp   = blockIdx.y;
+    const int nsp  = gridDim.y;
+    const int lane = threadIdx.x;
+    const int kh   = qh >> 2;
+    const int slot = qh * nsp + sp;
+
+    // For short sequences (< 256), let split 0 handle everything so latency matches single-block
+    int t_start, t_end;
+    if (seq_len < 256) {
+        t_start = (sp == 0) ? 0 : seq_len;
+        t_end   = seq_len;
+    } else {
+        const int chunk = (seq_len + nsp - 1) / nsp;
+        t_start = sp * chunk;
+        t_end   = min(seq_len, t_start + chunk);
+    }
+
+    if (t_start >= t_end) {
+        if (lane == 0) {
+            part_ml[slot * 2]     = -1e30f;
+            part_ml[slot * 2 + 1] = 0.0f;
+        }
+        return;
+    }
+
+    const float4* qg4 = reinterpret_cast<const float4*>(q_and_gate + qh * 512);
+    const float4 qv0 = __ldg(qg4 + lane * 2);
+    const float4 qv1 = __ldg(qg4 + lane * 2 + 1);
+    const float scale = 0.0625f;
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+    for (int t = t_start; t < t_end; ++t) {
+        const size_t base = ((size_t)t * 4 + kh) * 256;
+        const uint4 ku = __ldg(reinterpret_cast<const uint4*>(k_cache + base) + lane);
+        const float2 k0 = mgtm_unpack_half2_u32(ku.x);
+        const float2 k1 = mgtm_unpack_half2_u32(ku.y);
+        const float2 k2 = mgtm_unpack_half2_u32(ku.z);
+        const float2 k3 = mgtm_unpack_half2_u32(ku.w);
+
+        float dot = qv0.x * k0.x + qv0.y * k0.y + qv0.z * k1.x + qv0.w * k1.y
+                  + qv1.x * k2.x + qv1.y * k2.y + qv1.z * k3.x + qv1.w * k3.y;
+        dot = warp_reduce_sum(dot);
+        float score = __shfl_sync(0xffffffffu, dot, 0) * scale;
+
+        float m_new = fmaxf(m_max, score);
+        float exp_old = expf(m_max - m_new);
+        float exp_new = expf(score - m_new);
+
+        const uint4 vu = __ldg(reinterpret_cast<const uint4*>(v_cache + base) + lane);
+        const float2 v0 = mgtm_unpack_half2_u32(vu.x);
+        const float2 v1 = mgtm_unpack_half2_u32(vu.y);
+        const float2 v2 = mgtm_unpack_half2_u32(vu.z);
+        const float2 v3 = mgtm_unpack_half2_u32(vu.w);
+
+        a0 = a0 * exp_old + exp_new * v0.x;
+        a1 = a1 * exp_old + exp_new * v0.y;
+        a2 = a2 * exp_old + exp_new * v1.x;
+        a3 = a3 * exp_old + exp_new * v1.y;
+        a4 = a4 * exp_old + exp_new * v2.x;
+        a5 = a5 * exp_old + exp_new * v2.y;
+        a6 = a6 * exp_old + exp_new * v3.x;
+        a7 = a7 * exp_old + exp_new * v3.y;
+        l_sum = l_sum * exp_old + exp_new;
+        m_max = m_new;
+    }
+
+    float4* po4 = reinterpret_cast<float4*>(part_o + (size_t)slot * 256);
+    po4[lane * 2]     = make_float4(a0, a1, a2, a3);
+    po4[lane * 2 + 1] = make_float4(a4, a5, a6, a7);
+    if (lane == 0) {
+        part_ml[slot * 2]     = m_max;
+        part_ml[slot * 2 + 1] = l_sum;
+    }
+}
+
+// FlashDecoding Split-KV Stage 2 Combine + Sigmoid Gate + Q8 Quant (Issue #53)
+// Grid: 16 blocks (qh = 0..15), Block: 32 threads (0 __syncthreads())
+__global__ void full_attn_decode_combine_kernel(
+    const float* __restrict__ q_and_gate, // [16, 2, 256]
+    const float* __restrict__ part_o,     // [16 * FA_SPLIT_K, 256]
+    const float* __restrict__ part_ml,    // [16 * FA_SPLIT_K, 2]
+    int num_splits,
+    int8_t* __restrict__ x_q8,            // [4096]
+    float* __restrict__ x_s,              // [4096 / group_size]
+    int group_size
+) {
+    const int qh   = blockIdx.x;
+    const int lane = threadIdx.x;
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+    for (int sp = 0; sp < num_splits; ++sp) {
+        const int slot = qh * num_splits + sp;
+        const float ls = __ldg(part_ml + slot * 2 + 1);
+        if (ls <= 0.0f) continue;
+        const float ms = __ldg(part_ml + slot * 2);
+        const float4* po4 = reinterpret_cast<const float4*>(part_o + (size_t)slot * 256);
+        const float4 p0 = __ldg(po4 + lane * 2);
+        const float4 p1 = __ldg(po4 + lane * 2 + 1);
+
+        const float m_new = fmaxf(m_max, ms);
+        const float w_old = (l_sum > 0.0f) ? expf(m_max - m_new) : 0.0f;
+        const float w_new = expf(ms - m_new);
+        a0 = a0 * w_old + p0.x * w_new;
+        a1 = a1 * w_old + p0.y * w_new;
+        a2 = a2 * w_old + p0.z * w_new;
+        a3 = a3 * w_old + p0.w * w_new;
+        a4 = a4 * w_old + p1.x * w_new;
+        a5 = a5 * w_old + p1.y * w_new;
+        a6 = a6 * w_old + p1.z * w_new;
+        a7 = a7 * w_old + p1.w * w_new;
+        l_sum = l_sum * w_old + ls * w_new;
+        m_max = m_new;
+    }
+
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    const float4* qg4 = reinterpret_cast<const float4*>(q_and_gate + qh * 512);
+    const float4 gv0 = __ldg(qg4 + 64 + lane * 2);
+    const float4 gv1 = __ldg(qg4 + 64 + lane * 2 + 1);
+    float o0 = (a0 * inv_l) / (1.0f + expf(-gv0.x));
+    float o1 = (a1 * inv_l) / (1.0f + expf(-gv0.y));
+    float o2 = (a2 * inv_l) / (1.0f + expf(-gv0.z));
+    float o3 = (a3 * inv_l) / (1.0f + expf(-gv0.w));
+    float o4 = (a4 * inv_l) / (1.0f + expf(-gv1.x));
+    float o5 = (a5 * inv_l) / (1.0f + expf(-gv1.y));
+    float o6 = (a6 * inv_l) / (1.0f + expf(-gv1.z));
+    float o7 = (a7 * inv_l) / (1.0f + expf(-gv1.w));
+
+    float amax = fmaxf(
+        fmaxf(fmaxf(fabsf(o0), fabsf(o1)), fmaxf(fabsf(o2), fabsf(o3))),
+        fmaxf(fmaxf(fabsf(o4), fabsf(o5)), fmaxf(fabsf(o6), fabsf(o7)))
+    );
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    if (group_size == 128) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+    }
+    const float sc = fmaxf(amax / 127.0f, 1e-8f);
+    if (group_size == 128) {
+        if ((lane & 15) == 0) x_s[qh * 2 + (lane >> 4)] = sc;
+    } else {
+        if ((lane & 7) == 0) x_s[qh * 4 + (lane >> 3)] = sc;
+    }
+
+    const float inv_sc = 1.0f / sc;
+    char4 c0 = make_char4(
+        mgtm_quant_q8_elem(o0, inv_sc), mgtm_quant_q8_elem(o1, inv_sc),
+        mgtm_quant_q8_elem(o2, inv_sc), mgtm_quant_q8_elem(o3, inv_sc)
+    );
+    char4 c1 = make_char4(
+        mgtm_quant_q8_elem(o4, inv_sc), mgtm_quant_q8_elem(o5, inv_sc),
+        mgtm_quant_q8_elem(o6, inv_sc), mgtm_quant_q8_elem(o7, inv_sc)
+    );
+    char4* out4 = reinterpret_cast<char4*>(x_q8 + qh * 256);
+    out4[lane * 2] = c0;
+    out4[lane * 2 + 1] = c1;
+}
+
 __global__ void residual_add_kernel(float* __restrict__ x, const float* __restrict__ y, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] += y[i];
 }
 
-// 2-stage multi-block argmax over vocab logits [VOCAB] (28 blocks x 256 threads -> 1 block x 32 threads)
-__global__ void argmax_stage1_kernel(
-    const float* __restrict__ logits,
-    int n,
-    float* __restrict__ block_vals,
-    int32_t* __restrict__ block_idxs
-) {
-    __shared__ float sval[256];
-    __shared__ int32_t sidx[256];
-    const int tid = threadIdx.x;
-    const int stride_g = gridDim.x * blockDim.x;
-    float best_v = -1e30f;
-    int32_t best_i = 0;
-    for (int i = blockIdx.x * blockDim.x + tid; i < n; i += stride_g) {
-        float v = __ldg(logits + i);
-        if (v > best_v) { best_v = v; best_i = i; }
-    }
-    sval[tid] = best_v;
-    sidx[tid] = best_i;
-    __syncthreads();
-    for (int s = 128; s > 0; s >>= 1) {
-        if (tid < s && sval[tid + s] > sval[tid]) {
-            sval[tid] = sval[tid + s];
-            sidx[tid] = sidx[tid + s];
-        }
-        __syncthreads();
-    }
-    if (tid == 0) {
-        block_vals[blockIdx.x] = sval[0];
-        block_idxs[blockIdx.x] = sidx[0];
-    }
-}
-
+// Stage-2 warp argmax reducer used exclusively by sample_gumbel_stage1_kernel (temperature-only sampling).
+// Note (Issue #66): Greedy decoding uses fused gemm_dp4a_v4_argmax directly (unused argmax_stage1_kernel removed).
 __global__ void argmax_stage2_kernel(
     const float* __restrict__ block_vals,
     const int32_t* __restrict__ block_idxs,
@@ -1276,6 +1458,83 @@ MGTM_API int32_t magatama_get_vram_margin_mb(void) {
     return resolve_vram_margin_mb();
 }
 
+// Minimal self-contained SHA-256 for fast header_meta_sha256 verification (Issue #43)
+struct MgtmSha256 {
+    uint32_t s[8];
+    uint64_t bitlen;
+    uint8_t  buf[64];
+    size_t   buflen;
+
+    void init() {
+        s[0]=0x6a09e667u; s[1]=0xbb67ae85u; s[2]=0x3c6ef372u; s[3]=0xa54ff53au;
+        s[4]=0x510e527fu; s[5]=0x9b05688cu; s[6]=0x1f83d9abu; s[7]=0x5be0cd19u;
+        bitlen = 0; buflen = 0;
+    }
+    static inline uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+    void compress(const uint8_t b[64]) {
+        static const uint32_t k[64] = {
+            0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+            0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+            0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+            0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+            0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+            0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+            0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+            0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+        };
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i)
+            w[i] = ((uint32_t)b[i*4]<<24)|((uint32_t)b[i*4+1]<<16)|((uint32_t)b[i*4+2]<<8)|b[i*4+3];
+        for (int i = 16; i < 64; ++i) {
+            uint32_t s0 = rotr(w[i-15],7) ^ rotr(w[i-15],18) ^ (w[i-15] >> 3);
+            uint32_t s1 = rotr(w[i-2],17) ^ rotr(w[i-2],19) ^ (w[i-2] >> 10);
+            w[i] = w[i-16] + s0 + w[i-7] + s1;
+        }
+        uint32_t a=s[0], bb=s[1], c=s[2], d=s[3], e=s[4], f=s[5], g=s[6], h=s[7];
+        for (int i = 0; i < 64; ++i) {
+            uint32_t S1 = rotr(e,6) ^ rotr(e,11) ^ rotr(e,25);
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t t1 = h + S1 + ch + k[i] + w[i];
+            uint32_t S0 = rotr(a,2) ^ rotr(a,13) ^ rotr(a,22);
+            uint32_t maj = (a & bb) ^ (a & c) ^ (bb & c);
+            uint32_t t2 = S0 + maj;
+            h=g; g=f; f=e; e=d+t1; d=c; c=bb; bb=a; a=t1+t2;
+        }
+        s[0]+=a; s[1]+=bb; s[2]+=c; s[3]+=d; s[4]+=e; s[5]+=f; s[6]+=g; s[7]+=h;
+    }
+    void update(const void* data, size_t len) {
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        bitlen += (uint64_t)len * 8ULL;
+        while (len > 0) {
+            size_t take = std::min(len, 64 - buflen);
+            std::memcpy(buf + buflen, p, take);
+            buflen += take; p += take; len -= take;
+            if (buflen == 64) { compress(buf); buflen = 0; }
+        }
+    }
+    void final(uint8_t out[32]) {
+        buf[buflen++] = 0x80;
+        if (buflen > 56) {
+            while (buflen < 64) buf[buflen++] = 0;
+            compress(buf); buflen = 0;
+        }
+        while (buflen < 56) buf[buflen++] = 0;
+        for (int i = 0; i < 8; ++i) buf[56 + i] = (uint8_t)(bitlen >> (56 - i * 8));
+        compress(buf);
+        for (int i = 0; i < 8; ++i) {
+            out[i*4]   = (uint8_t)(s[i] >> 24);
+            out[i*4+1] = (uint8_t)(s[i] >> 16);
+            out[i*4+2] = (uint8_t)(s[i] >> 8);
+            out[i*4+3] = (uint8_t)(s[i]);
+        }
+    }
+};
+
+static inline bool mgtm_range_in_file(uint64_t off, uint64_t sz, uint64_t fsize) {
+    if (sz == 0) return off <= fsize;
+    return off <= fsize && sz <= (fsize - off);
+}
+
 MGTM_API int32_t magatama_model_load(
     const char* mgtm_path,
     int32_t max_ctx,
@@ -1289,9 +1548,43 @@ MGTM_API int32_t magatama_model_load(
     FILE* fp = std::fopen(mgtm_path, "rb");
     if (!fp) return -2;
 
+    // Issue #12: Determine actual file size before trusting any header offset/size/count
+    if (mgtm_fseek64(fp, 0, SEEK_END) != 0) { std::fclose(fp); return -3; }
+    int64_t actual_fsize_i64 = mgtm_ftell64(fp);
+    if (actual_fsize_i64 < (int64_t)sizeof(MgtmHeaderRaw)) {
+        std::fprintf(stderr, "[MGTM-LOAD] File too small (%lld bytes)\n", (long long)actual_fsize_i64);
+        std::fclose(fp); return -3;
+    }
+    const uint64_t actual_fsize = static_cast<uint64_t>(actual_fsize_i64);
+    mgtm_fseek64(fp, 0, SEEK_SET);
+
     MgtmHeaderRaw hdr;
     if (std::fread(&hdr, 1, sizeof(hdr), fp) != sizeof(hdr)) { std::fclose(fp); return -3; }
-    if (std::memcmp(hdr.magic, "MGTM\0\0\0\0", 8) != 0 || hdr.version != 1) { std::fclose(fp); return -4; }
+    if (std::memcmp(hdr.magic, "MGTM\0\0\0\0", 8) != 0 || hdr.version != 1 || hdr.header_size != sizeof(MgtmHeaderRaw)) {
+        std::fprintf(stderr, "[MGTM-LOAD] Invalid magic/version/header_size\n");
+        std::fclose(fp); return -4;
+    }
+
+    // Strict bounds validation (Issue #12)
+    static constexpr uint32_t MAX_TENSORS = 65536u;
+    static constexpr uint64_t MAX_META_BYTES = 64ULL << 20;
+    static constexpr uint64_t MAX_STRTAB_BYTES = 64ULL << 20;
+    const uint64_t needed_dir_bytes = static_cast<uint64_t>(hdr.tensor_count) * sizeof(MgtmTensorDescRaw);
+    if (hdr.tensor_count == 0 || hdr.tensor_count > MAX_TENSORS ||
+        hdr.file_size > actual_fsize ||
+        hdr.meta_size > MAX_META_BYTES ||
+        hdr.strtab_size > MAX_STRTAB_BYTES ||
+        hdr.dir_size < needed_dir_bytes ||
+        !mgtm_range_in_file(hdr.meta_offset, hdr.meta_size, actual_fsize) ||
+        !mgtm_range_in_file(hdr.dir_offset, hdr.dir_size, actual_fsize) ||
+        !mgtm_range_in_file(hdr.strtab_offset, hdr.strtab_size, actual_fsize) ||
+        !mgtm_range_in_file(hdr.vram_offset, hdr.vram_size, actual_fsize) ||
+        !mgtm_range_in_file(hdr.host_offset, hdr.host_size, actual_fsize)) {
+        std::fprintf(stderr,
+            "[MGTM-LOAD] Corrupt header bounds (tensors=%u, fsize=%llu, actual=%llu)\n",
+            hdr.tensor_count, (unsigned long long)hdr.file_size, (unsigned long long)actual_fsize);
+        std::fclose(fp); return -16;
+    }
 
     std::vector<MgtmTensorDescRaw> descs(hdr.tensor_count);
     mgtm_fseek64(fp, (int64_t)hdr.dir_offset, SEEK_SET);
@@ -1301,8 +1594,60 @@ MGTM_API int32_t magatama_model_load(
 
     std::vector<char> strtab(hdr.strtab_size);
     mgtm_fseek64(fp, (int64_t)hdr.strtab_offset, SEEK_SET);
-    if (std::fread(strtab.data(), 1, hdr.strtab_size, fp) != hdr.strtab_size) {
+    if (hdr.strtab_size > 0 && std::fread(strtab.data(), 1, hdr.strtab_size, fp) != hdr.strtab_size) {
         std::fclose(fp); return -6;
+    }
+
+    // Fast header_meta_sha256 verification (<0.5ms; Issue #43). Skip only if all-zero or MAGATAMA_SKIP_SHA=1.
+    {
+        bool has_hdr_sha = false;
+        for (int i = 0; i < 32; ++i) { if (hdr.header_sha256[i] != 0) { has_hdr_sha = true; break; } }
+        const char* skip_sha = std::getenv("MAGATAMA_SKIP_SHA");
+        if (has_hdr_sha && !(skip_sha && skip_sha[0] == '1')) {
+            std::vector<uint8_t> meta_buf((size_t)hdr.meta_size);
+            if (hdr.meta_size > 0) {
+                mgtm_fseek64(fp, (int64_t)hdr.meta_offset, SEEK_SET);
+                if (std::fread(meta_buf.data(), 1, (size_t)hdr.meta_size, fp) != (size_t)hdr.meta_size) {
+                    std::fclose(fp); return -17;
+                }
+            }
+            MgtmSha256 sha;
+            sha.init();
+            sha.update(&hdr, 112); // Header prefix [0..112)
+            if (!meta_buf.empty()) sha.update(meta_buf.data(), meta_buf.size());
+            sha.update(descs.data(), needed_dir_bytes);
+            if (!strtab.empty()) sha.update(strtab.data(), strtab.size());
+            uint8_t digest[32];
+            sha.final(digest);
+            if (std::memcmp(digest, hdr.header_sha256, 32) != 0) {
+                std::fprintf(stderr, "[MGTM-LOAD] header_meta_sha256 mismatch (file header/directory corrupted)\n");
+                std::fclose(fp); return -18;
+            }
+        }
+    }
+
+    // Validate every tensor descriptor before touching GPU/host memory (Issue #12)
+    for (size_t i = 0; i < descs.size(); ++i) {
+        const auto& d = descs[i];
+        if (d.ndim == 0 || d.ndim > 4 ||
+            !mgtm_range_in_file(d.name_offset, d.name_len, hdr.strtab_size)) {
+            std::fprintf(stderr, "[MGTM-LOAD] Corrupt tensor descriptor %zu (ndim=%u, name bounds)\n", i, d.ndim);
+            std::fclose(fp); return -19;
+        }
+        const uint64_t span = d.padded_bytes ? std::max(d.padded_bytes, d.data_bytes) : d.data_bytes;
+        if (d.location == 0) {
+            if (d.data_offset < hdr.vram_offset ||
+                !mgtm_range_in_file(d.data_offset - hdr.vram_offset, span, hdr.vram_size)) {
+                std::fprintf(stderr, "[MGTM-LOAD] Tensor %zu out of VRAM slab bounds\n", i);
+                std::fclose(fp); return -19;
+            }
+        } else if (d.location == 1) {
+            if (d.data_offset < hdr.host_offset ||
+                !mgtm_range_in_file(d.data_offset - hdr.host_offset, span, hdr.host_size)) {
+                std::fprintf(stderr, "[MGTM-LOAD] Tensor %zu out of HOST slab bounds\n", i);
+                std::fclose(fp); return -19;
+            }
+        }
     }
 
     auto* m = new Qwen35Model();
@@ -1310,9 +1655,22 @@ MGTM_API int32_t magatama_model_load(
     m->vram_slab_bytes = hdr.vram_size;
     m->host_slab_bytes = hdr.host_size;
 
-    if (cudaSetDevice(0) != cudaSuccess || cudaStreamCreate(&m->stream) != cudaSuccess) {
-        delete m; std::fclose(fp); return -7;
-    }
+    // Unified leak-free cleanup macro for all CUDA calls in load path (Issues #16, #42)
+    auto fail_load = [&](int32_t code, const char* what, cudaError_t err) -> int32_t {
+        if (err != cudaSuccess) {
+            std::fprintf(stderr, "[MGTM-LOAD] %s failed: %s\n", what, cudaGetErrorString(err));
+        }
+        if (fp) { std::fclose(fp); fp = nullptr; }
+        magatama_model_free(m);
+        return code;
+    };
+    #define MGTM_LOAD_CUDA(expr, code, what) do { \
+        cudaError_t _e = (expr); \
+        if (_e != cudaSuccess) return fail_load((code), (what), _e); \
+    } while (0)
+
+    MGTM_LOAD_CUDA(cudaSetDevice(0), -7, "cudaSetDevice(0)");
+    MGTM_LOAD_CUDA(cudaStreamCreate(&m->stream), -7, "cudaStreamCreate");
 
     // Proactive VRAM budget guard (Issue #28): check free GDDR6 before allocating weights + state/KV
     {
@@ -1333,44 +1691,74 @@ MGTM_API int32_t magatama_model_load(
                 const char* strict_env = std::getenv("MAGATAMA_VRAM_GUARD_STRICT");
                 const bool strict = (strict_env && strict_env[0] == '1') || (free_b < hdr.vram_size + margin_b && g_vram_margin_mb.load(std::memory_order_relaxed) > 0);
                 if (strict) {
-                    cudaStreamDestroy(m->stream);
-                    delete m; std::fclose(fp); return -15;
+                    return fail_load(-15, "VRAM budget guard", cudaSuccess);
                 }
             }
         }
     }
 
-    // Allocate single contiguous VRAM slab for all 441 GPU tensors (~2.66 GiB)
-    if (cudaMalloc(&m->d_vram_slab, (size_t)hdr.vram_size) != cudaSuccess) {
-        cudaStreamDestroy(m->stream); delete m; std::fclose(fp); return -8;
-    }
+    // Allocate single contiguous VRAM slab for all GPU tensors (~2.66 GiB)
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_vram_slab, (size_t)hdr.vram_size), -8, "cudaMalloc(d_vram_slab)");
 
-    // Stream VRAM slab from disk via 32 MiB pinned staging buffer
-    const size_t chunk_sz = 32 * 1024 * 1024;
-    uint8_t* stage = nullptr;
-    if (cudaMallocHost(&stage, chunk_sz) != cudaSuccess) {
-        cudaFree(m->d_vram_slab); cudaStreamDestroy(m->stream); delete m; std::fclose(fp); return -9;
+    // Double-buffered async VRAM slab load: overlaps disk fread with PCIe H2D DMA (Issue #40)
+    const size_t chunk_sz = 16 * 1024 * 1024;
+    uint8_t* stage[2] = {nullptr, nullptr};
+    cudaEvent_t ev_stage[2] = {nullptr, nullptr};
+    bool stage_inflight[2] = {false, false};
+    auto cleanup_stage = [&]() {
+        for (int b = 0; b < 2; ++b) {
+            if (ev_stage[b]) cudaEventDestroy(ev_stage[b]);
+            if (stage[b]) cudaFreeHost(stage[b]);
+        }
+    };
+    if (cudaMallocHost(&stage[0], chunk_sz) != cudaSuccess ||
+        cudaMallocHost(&stage[1], chunk_sz) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ev_stage[0], cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ev_stage[1], cudaEventDisableTiming) != cudaSuccess) {
+        cleanup_stage();
+        return fail_load(-9, "staging buffer setup", cudaGetLastError());
     }
     mgtm_fseek64(fp, (int64_t)hdr.vram_offset, SEEK_SET);
     uint64_t copied = 0;
+    int buf_idx = 0;
     while (copied < hdr.vram_size) {
+        if (stage_inflight[buf_idx]) {
+            cudaError_t e = cudaEventSynchronize(ev_stage[buf_idx]);
+            if (e != cudaSuccess) { cleanup_stage(); return fail_load(-11, "cudaEventSynchronize(stage)", e); }
+            stage_inflight[buf_idx] = false;
+        }
         size_t to_read = (size_t)std::min<uint64_t>(chunk_sz, hdr.vram_size - copied);
-        if (std::fread(stage, 1, to_read, fp) != to_read) {
-            cudaFreeHost(stage); cudaFree(m->d_vram_slab); cudaStreamDestroy(m->stream); delete m; std::fclose(fp); return -10;
+        if (std::fread(stage[buf_idx], 1, to_read, fp) != to_read) {
+            cudaStreamSynchronize(m->stream);
+            cleanup_stage();
+            return fail_load(-10, "fread(vram_slab)", cudaSuccess);
         }
-        if (cudaMemcpy(m->d_vram_slab + copied, stage, to_read, cudaMemcpyHostToDevice) != cudaSuccess) {
-            cudaFreeHost(stage); cudaFree(m->d_vram_slab); cudaStreamDestroy(m->stream); delete m; std::fclose(fp); return -11;
-        }
+        cudaError_t e = cudaMemcpyAsync(m->d_vram_slab + copied, stage[buf_idx], to_read, cudaMemcpyHostToDevice, m->stream);
+        if (e != cudaSuccess) { cleanup_stage(); return fail_load(-11, "cudaMemcpyAsync(vram_slab)", e); }
+        e = cudaEventRecord(ev_stage[buf_idx], m->stream);
+        if (e != cudaSuccess) { cleanup_stage(); return fail_load(-11, "cudaEventRecord(stage)", e); }
+        stage_inflight[buf_idx] = true;
         copied += to_read;
+        buf_idx ^= 1;
     }
-    cudaFreeHost(stage);
+    cudaError_t sync_err = cudaStreamSynchronize(m->stream);
+    cleanup_stage();
+    if (sync_err != cudaSuccess) return fail_load(-11, "cudaStreamSynchronize(vram_slab)", sync_err);
 
-    // Map HOST_PINNED slab (embed_tokens Q8_0 ~1.006 GiB) read-only via unified OS mmap (Issue #31)
+    // Map HOST_PINNED slab (embed_tokens Q8_0 ~1.006 GiB) read-only via unified OS mmap (Issues #19, #31, #41)
     std::fclose(fp);
     fp = nullptr;
     if (hdr.host_size > 0) {
-        if (!m->host_mmap.open_slice(mgtm_path, hdr.host_offset, hdr.host_size, true)) {
-            cudaFree(m->d_vram_slab); cudaStreamDestroy(m->stream); delete m; return -12;
+        const char* pe = std::getenv("MAGATAMA_PRELOAD_EMBED");
+        const bool use_bg_preload = (!pe || pe[0] != '0');
+#ifdef _WIN32
+        // Issue #41: Avoid double-prefetch on Windows (use interruptible background thread OR OS PrefetchVirtualMemory, not both)
+        const bool os_prefetch = !use_bg_preload && (pe && pe[0] == '2');
+#else
+        const bool os_prefetch = use_bg_preload;
+#endif
+        if (!m->host_mmap.open_slice(mgtm_path, hdr.host_offset, hdr.host_size, os_prefetch)) {
+            return fail_load(-12, "host_mmap.open_slice", cudaSuccess);
         }
         m->h_host_slab = m->host_mmap.data();
     }
@@ -1464,12 +1852,11 @@ MGTM_API int32_t magatama_model_load(
     size_t ssm_elems = 24ULL * 32 * 128 * 128;
     size_t conv_elems = 24ULL * 8192 * 4;
     size_t kv_elems = 8ULL * 2 * (size_t)max_ctx * 4 * 256;
-    if (cudaMalloc(&m->d_ssm_slab, ssm_elems * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&m->d_conv_slab, conv_elems * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&m->d_kv_slab, kv_elems * sizeof(half)) != cudaSuccess) {
-        magatama_model_free(m); return -14;
-    }
-    m->vram_state_kv_bytes = ssm_elems * sizeof(float) + conv_elems * sizeof(float) + kv_elems * sizeof(half);
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_ssm_slab, ssm_elems * sizeof(float)), -14, "cudaMalloc(d_ssm_slab)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_conv_slab, conv_elems * sizeof(float)), -14, "cudaMalloc(d_conv_slab)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_kv_slab, kv_elems * sizeof(half)), -14, "cudaMalloc(d_kv_slab)");
+    m->kv_slab_bytes = kv_elems * sizeof(half);
+    m->vram_state_kv_bytes = ssm_elems * sizeof(float) + conv_elems * sizeof(float) + m->kv_slab_bytes;
 
     int lin_idx = 0, full_idx = 0;
     size_t kv_per_layer = (size_t)max_ctx * 4 * 256;
@@ -1488,53 +1875,58 @@ MGTM_API int32_t magatama_model_load(
     // Initialize tap_layer_to_slot to -1
     for (int l = 0; l < Qwen35Model::NUM_LAYERS; ++l) m->tap_layer_to_slot[l] = -1;
 
-    // Allocate scratch buffers (sized for MAX_BATCH=16, lm_head chunked by LM_CHUNK=4)
+    // Allocate scratch buffers (sized for MAX_BATCH=16, lm_head chunked by LM_CHUNK=4) with full error checks (Issue #16)
     constexpr size_t MB = Qwen35Model::MAX_BATCH;
     constexpr size_t LC = Qwen35Model::LM_CHUNK;
-    cudaMallocHost(&m->h_embed_pinned, MB * Qwen35Model::HIDDEN * sizeof(float));
-    cudaMallocHost(&m->h_tok_pinned, MB * sizeof(int32_t));
-    cudaMallocHost(&m->h_pos_pinned, sizeof(int32_t));
-    cudaMalloc(&m->d_pos, sizeof(int32_t));
-    cudaMalloc(&m->d_x, MB * Qwen35Model::HIDDEN * sizeof(float));
-    cudaMalloc(&m->d_norm, MB * Qwen35Model::HIDDEN * sizeof(float));
-    cudaMalloc(&m->d_qkv, MB * 8192 * sizeof(float));
-    cudaMalloc(&m->d_z, MB * 4096 * sizeof(float));
-    cudaMalloc(&m->d_k, MB * 1024 * sizeof(float));
-    cudaMalloc(&m->d_v, MB * 1024 * sizeof(float));
-    cudaMalloc(&m->d_a, MB * 32 * sizeof(float));
-    cudaMalloc(&m->d_b, MB * 32 * sizeof(float));
-    cudaMalloc(&m->d_attn_out, MB * 4096 * sizeof(float));
-    cudaMalloc(&m->d_proj, MB * 4096 * sizeof(float));
-    cudaMalloc(&m->d_mlp_gate, MB * Qwen35Model::INTER * sizeof(float));
-    cudaMalloc(&m->d_mlp_up, MB * Qwen35Model::INTER * sizeof(float));
-    cudaMalloc(&m->d_logits, LC * Qwen35Model::VOCAB * sizeof(float));
-    cudaMalloc(&m->d_x_q8, MB * (Qwen35Model::INTER / 16) * sizeof(int4));
-    cudaMalloc(&m->d_x_s, MB * (Qwen35Model::INTER / 64) * sizeof(float));
-    cudaMalloc(&m->d_arg_v, MB * 112 * sizeof(float));
-    cudaMalloc(&m->d_arg_i, MB * 112 * sizeof(int32_t));
-    cudaMalloc(&m->d_next_tok, MB * sizeof(int32_t));
-    cudaMalloc(&m->d_sample_v, (size_t)Qwen35Model::SAMPLE_TOPK_BLOCKS * Qwen35Model::SAMPLE_TOPK_CAP * sizeof(float));
-    cudaMalloc(&m->d_sample_i, (size_t)Qwen35Model::SAMPLE_TOPK_BLOCKS * Qwen35Model::SAMPLE_TOPK_CAP * sizeof(int32_t));
-    cudaMalloc(&m->d_sample_step, sizeof(uint64_t));
-    cudaMallocHost(&m->h_sample_step_pin, sizeof(uint64_t));
+    MGTM_LOAD_CUDA(cudaMallocHost(&m->h_embed_pinned, MB * Qwen35Model::HIDDEN * sizeof(float)), -20, "cudaMallocHost(h_embed_pinned)");
+    MGTM_LOAD_CUDA(cudaMallocHost(&m->h_tok_pinned, MB * sizeof(int32_t)), -20, "cudaMallocHost(h_tok_pinned)");
+    MGTM_LOAD_CUDA(cudaMallocHost(&m->h_pos_pinned, sizeof(int32_t)), -20, "cudaMallocHost(h_pos_pinned)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_pos, sizeof(int32_t)), -20, "cudaMalloc(d_pos)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_x, MB * Qwen35Model::HIDDEN * sizeof(float)), -20, "cudaMalloc(d_x)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_norm, MB * Qwen35Model::HIDDEN * sizeof(float)), -20, "cudaMalloc(d_norm)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_qkv, MB * 8192 * sizeof(float)), -20, "cudaMalloc(d_qkv)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_z, MB * 4096 * sizeof(float)), -20, "cudaMalloc(d_z)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_k, MB * 1024 * sizeof(float)), -20, "cudaMalloc(d_k)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_v, MB * 1024 * sizeof(float)), -20, "cudaMalloc(d_v)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_a, MB * 32 * sizeof(float)), -20, "cudaMalloc(d_a)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_b, MB * 32 * sizeof(float)), -20, "cudaMalloc(d_b)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_attn_out, MB * 4096 * sizeof(float)), -20, "cudaMalloc(d_attn_out)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_proj, MB * 4096 * sizeof(float)), -20, "cudaMalloc(d_proj)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_mlp_gate, MB * Qwen35Model::INTER * sizeof(float)), -20, "cudaMalloc(d_mlp_gate)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_mlp_up, MB * Qwen35Model::INTER * sizeof(float)), -20, "cudaMalloc(d_mlp_up)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_logits, LC * Qwen35Model::VOCAB * sizeof(float)), -20, "cudaMalloc(d_logits)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_x_q8, MB * (Qwen35Model::INTER / 16) * sizeof(int4)), -20, "cudaMalloc(d_x_q8)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_x_s, MB * (Qwen35Model::INTER / 64) * sizeof(float)), -20, "cudaMalloc(d_x_s)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_arg_v, MB * 112 * sizeof(float)), -20, "cudaMalloc(d_arg_v)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_arg_i, MB * 112 * sizeof(int32_t)), -20, "cudaMalloc(d_arg_i)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_arg_v2, MB * 112 * sizeof(float)), -20, "cudaMalloc(d_arg_v2)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_next_tok, MB * sizeof(int32_t)), -20, "cudaMalloc(d_next_tok)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_fa_part_o, (size_t)Qwen35Model::Q_HEADS * Qwen35Model::FA_SPLIT_K * Qwen35Model::HEAD_DIM * sizeof(float)), -20, "cudaMalloc(d_fa_part_o)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_fa_part_ml, (size_t)Qwen35Model::Q_HEADS * Qwen35Model::FA_SPLIT_K * 2 * sizeof(float)), -20, "cudaMalloc(d_fa_part_ml)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_sample_v, (size_t)Qwen35Model::SAMPLE_TOPK_BLOCKS * Qwen35Model::SAMPLE_TOPK_CAP * sizeof(float)), -20, "cudaMalloc(d_sample_v)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_sample_i, (size_t)Qwen35Model::SAMPLE_TOPK_BLOCKS * Qwen35Model::SAMPLE_TOPK_CAP * sizeof(int32_t)), -20, "cudaMalloc(d_sample_i)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_sample_step, sizeof(uint64_t)), -20, "cudaMalloc(d_sample_step)");
+    MGTM_LOAD_CUDA(cudaMallocHost(&m->h_sample_step_pin, sizeof(uint64_t)), -20, "cudaMallocHost(h_sample_step_pin)");
     *(m->h_sample_step_pin) = 0;
-    cudaMemsetAsync(m->d_sample_step, 0, sizeof(uint64_t), m->stream);
-    cudaEventCreate(&m->ev0);
-    cudaEventCreate(&m->ev1);
-    cudaStreamCreateWithFlags(&m->copy_stream, cudaStreamNonBlocking);
-    cudaStreamCreateWithFlags(&m->snap_stream, cudaStreamNonBlocking);
-    cudaEventCreateWithFlags(&m->ev_snapshot_start, cudaEventDisableTiming);
-    cudaEventCreateWithFlags(&m->ev_snapshot_done, cudaEventDisableTiming);
-    cudaMalloc(&m->d_replay_n, sizeof(int32_t));
-    cudaMallocHost(&m->h_replay_n_pin, sizeof(int32_t));
-    cudaMalloc(&m->d_dn_ptrs, 4 * sizeof(float*));
-    cudaMallocHost(&m->h_dn_ptrs_pin, 4 * sizeof(float*));
+    MGTM_LOAD_CUDA(cudaMemsetAsync(m->d_sample_step, 0, sizeof(uint64_t), m->stream), -20, "cudaMemsetAsync(d_sample_step)");
+    MGTM_LOAD_CUDA(cudaEventCreate(&m->ev0), -21, "cudaEventCreate(ev0)");
+    MGTM_LOAD_CUDA(cudaEventCreate(&m->ev1), -21, "cudaEventCreate(ev1)");
+    MGTM_LOAD_CUDA(cudaStreamCreateWithFlags(&m->copy_stream, cudaStreamNonBlocking), -21, "cudaStreamCreate(copy_stream)");
+    MGTM_LOAD_CUDA(cudaStreamCreateWithFlags(&m->snap_stream, cudaStreamNonBlocking), -21, "cudaStreamCreate(snap_stream)");
+    MGTM_LOAD_CUDA(cudaEventCreateWithFlags(&m->ev_snapshot_start, cudaEventDisableTiming), -21, "cudaEventCreate(ev_snapshot_start)");
+    MGTM_LOAD_CUDA(cudaEventCreateWithFlags(&m->ev_snapshot_done, cudaEventDisableTiming), -21, "cudaEventCreate(ev_snapshot_done)");
+    MGTM_LOAD_CUDA(cudaEventCreateWithFlags(&m->ev_replay_n_done, cudaEventDisableTiming), -21, "cudaEventCreate(ev_replay_n_done)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_replay_n, sizeof(int32_t)), -20, "cudaMalloc(d_replay_n)");
+    MGTM_LOAD_CUDA(cudaMallocHost(&m->h_replay_n_pin, sizeof(int32_t)), -20, "cudaMallocHost(h_replay_n_pin)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_dn_ptrs, 4 * sizeof(float*)), -20, "cudaMalloc(d_dn_ptrs)");
+    MGTM_LOAD_CUDA(cudaMallocHost(&m->h_dn_ptrs_pin, 4 * sizeof(float*)), -20, "cudaMallocHost(h_dn_ptrs_pin)");
     for (int s = 0; s < Qwen35Model::MAX_SWAP_LAYERS; ++s) {
-        cudaEventCreateWithFlags(&m->ev_target_layer_done[s], cudaEventDisableTiming);
-        cudaEventCreateWithFlags(&m->ev_dflash_layer_ready[s], cudaEventDisableTiming);
-        cudaEventCreateWithFlags(&m->ev_dflash_layer_done[s], cudaEventDisableTiming);
-        cudaEventCreateWithFlags(&m->ev_target_layer_ready[s], cudaEventDisableTiming);
+        MGTM_LOAD_CUDA(cudaEventCreateWithFlags(&m->ev_target_layer_done[s], cudaEventDisableTiming), -21, "cudaEventCreate(ev_target_layer_done)");
+        MGTM_LOAD_CUDA(cudaEventCreateWithFlags(&m->ev_dflash_layer_ready[s], cudaEventDisableTiming), -21, "cudaEventCreate(ev_dflash_layer_ready)");
+        MGTM_LOAD_CUDA(cudaEventCreateWithFlags(&m->ev_dflash_layer_done[s], cudaEventDisableTiming), -21, "cudaEventCreate(ev_dflash_layer_done)");
+        MGTM_LOAD_CUDA(cudaEventCreateWithFlags(&m->ev_target_layer_ready[s], cudaEventDisableTiming), -21, "cudaEventCreate(ev_target_layer_ready)");
     }
+    #undef MGTM_LOAD_CUDA
 
     magatama_model_reset(m);
 
@@ -1591,6 +1983,10 @@ MGTM_API int32_t magatama_model_reset(void* handle) {
     const size_t conv_bytes = 24ULL * 8192 * 4 * sizeof(float);
     cudaMemsetAsync(m->d_ssm_slab, 0, ssm_bytes, m->stream);
     cudaMemsetAsync(m->d_conv_slab, 0, conv_bytes, m->stream);
+    if (m->d_kv_slab && m->kv_slab_bytes > 0) {
+        // Issue #58: Clear Full Attention KV cache so resuming at non-zero pos never reads stale KV
+        cudaMemsetAsync(m->d_kv_slab, 0, m->kv_slab_bytes, m->stream);
+    }
     if (m->dn_pingpong_active && m->d_ssm_backup && m->d_conv_backup) {
         cudaMemsetAsync(m->d_ssm_backup, 0, ssm_bytes, m->stream);
         cudaMemsetAsync(m->d_conv_backup, 0, conv_bytes, m->stream);
@@ -1662,6 +2058,7 @@ MGTM_API void magatama_model_free(void* handle) {
     if (m->snap_stream) cudaStreamDestroy(m->snap_stream);
     if (m->ev_snapshot_start) cudaEventDestroy(m->ev_snapshot_start);
     if (m->ev_snapshot_done) cudaEventDestroy(m->ev_snapshot_done);
+    if (m->ev_replay_n_done) cudaEventDestroy(m->ev_replay_n_done);
     if (m->d_replay_n) cudaFree(m->d_replay_n);
     if (m->h_replay_n_pin) cudaFreeHost(m->h_replay_n_pin);
     if (m->d_dn_ptrs) cudaFree(m->d_dn_ptrs);
@@ -1714,7 +2111,10 @@ MGTM_API void magatama_model_free(void* handle) {
     if (m->d_x_s) cudaFree(m->d_x_s);
     if (m->d_arg_v) cudaFree(m->d_arg_v);
     if (m->d_arg_i) cudaFree(m->d_arg_i);
+    if (m->d_arg_v2) cudaFree(m->d_arg_v2);
     if (m->d_next_tok) cudaFree(m->d_next_tok);
+    if (m->d_fa_part_o) cudaFree(m->d_fa_part_o);
+    if (m->d_fa_part_ml) cudaFree(m->d_fa_part_ml);
     if (m->d_sample_v) cudaFree(m->d_sample_v);
     if (m->d_sample_i) cudaFree(m->d_sample_i);
     if (m->d_sample_step) cudaFree(m->d_sample_step);
@@ -1853,10 +2253,21 @@ static void record_forward_kernels(magatama::Qwen35Model* m, bool compute_logits
                 m->d_qkv, m->d_k, m->d_v, L.q_norm, L.k_norm, L.k_cache, L.v_cache, m->d_pos
             );
             int g_o = (L.o_proj.dtype == 10) ? 64 : 128;
-            full_attn_decode_kernel<<<16, 32, 0, m->stream>>>(
-                m->d_qkv, L.k_cache, L.v_cache,
-                reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_o, m->d_pos
-            );
+            if (m->max_ctx >= 2048 && m->d_fa_part_o && m->d_fa_part_ml) {
+                // Issue #53: FlashDecoding Split-KV (256 blocks across all SMs for 64K-256K scaling)
+                full_attn_decode_splitk_kernel<<<dim3(16, Qwen35Model::FA_SPLIT_K), 32, 0, m->stream>>>(
+                    m->d_qkv, L.k_cache, L.v_cache, m->d_fa_part_o, m->d_fa_part_ml, m->d_pos
+                );
+                full_attn_decode_combine_kernel<<<16, 32, 0, m->stream>>>(
+                    m->d_qkv, m->d_fa_part_o, m->d_fa_part_ml, Qwen35Model::FA_SPLIT_K,
+                    reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_o
+                );
+            } else {
+                full_attn_decode_kernel<<<16, 32, 0, m->stream>>>(
+                    m->d_qkv, L.k_cache, L.v_cache,
+                    reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_o, m->d_pos
+                );
+            }
             launch_linear_prequant(m, L.o_proj, m->d_proj);
         }
 
@@ -1896,16 +2307,27 @@ MGTM_API int32_t magatama_model_step(
 
     const bool want_logits = (compute_logits != 0);
     cudaGraphExec_t& exec_ref = want_logits ? m->graph_logits_exec : m->graph_nologits_exec;
+    bool& failed_ref = want_logits ? m->graph_logits_failed : m->graph_nologits_failed;
 
-    // Lazy-capture CUDA Graph on first use (eliminates ~300 WDDM launches/tok)
-    if (!exec_ref) {
+    // Lazy-capture CUDA Graph on first use (eliminates ~300 WDDM launches/tok).
+    // Issues #16, #37: If capture or instantiation fails, record once and fall back cleanly instead of retrying every token.
+    if (!exec_ref && !failed_ref) {
         cudaGraph_t graph = nullptr;
-        if (cudaStreamBeginCapture(m->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+        cudaError_t ce = cudaStreamBeginCapture(m->stream, cudaStreamCaptureModeThreadLocal);
+        if (ce == cudaSuccess) {
             record_forward_kernels(m, want_logits);
-            if (cudaStreamEndCapture(m->stream, &graph) == cudaSuccess && graph) {
-                cudaGraphInstantiate(&exec_ref, graph, nullptr, nullptr, 0);
+            ce = cudaStreamEndCapture(m->stream, &graph);
+            if (ce == cudaSuccess && graph) {
+                ce = cudaGraphInstantiate(&exec_ref, graph, nullptr, nullptr, 0);
                 cudaGraphDestroy(graph);
             }
+        }
+        if (ce != cudaSuccess || !exec_ref) {
+            failed_ref = true;
+            std::fprintf(stderr,
+                "[MGTM-GRAPH] CUDA Graph capture/instantiate failed (logits=%d): %s — falling back to direct launches\n",
+                want_logits ? 1 : 0, cudaGetErrorString(ce));
+            cudaGetLastError(); // clear sticky error from failed capture
         }
     }
 
@@ -1944,6 +2366,12 @@ MGTM_API int32_t magatama_model_step(
     } else {
         record_forward_kernels(m, want_logits);
     }
+    // Issue #15: Check kernel launch / graph launch errors
+    cudaError_t launch_err = cudaGetLastError();
+    if (launch_err != cudaSuccess) {
+        std::fprintf(stderr, "[MGTM-STEP] CUDA launch error: %s\n", cudaGetErrorString(launch_err));
+        return -10;
+    }
 
     if (m->dn_pingpong_active) {
         if (m->dn_spec_armed) {
@@ -1956,7 +2384,11 @@ MGTM_API int32_t magatama_model_step(
     }
 
     cudaEventRecord(m->ev1, m->stream);
-    cudaEventSynchronize(m->ev1);
+    cudaError_t sync_err = cudaEventSynchronize(m->ev1);
+    if (sync_err != cudaSuccess) {
+        std::fprintf(stderr, "[MGTM-STEP] CUDA sync error: %s\n", cudaGetErrorString(sync_err));
+        return -11;
+    }
     float ms = 0.0f;
     cudaEventElapsedTime(&ms, m->ev0, m->ev1);
 
@@ -2047,14 +2479,21 @@ static void emit_deltanet_replay_body(magatama::Qwen35Model* m) {
 }
 
 static void ensure_rollback_graph_captured(magatama::Qwen35Model* m) {
-    if (!m || m->rollback_graph_exec || !m->d_dn_qkv_save || !m->d_dn_ab_save) return;
+    if (!m || m->rollback_graph_exec || m->rollback_graph_failed || !m->d_dn_qkv_save || !m->d_dn_ab_save) return;
     cudaGraph_t graph = nullptr;
-    if (cudaStreamBeginCapture(m->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+    cudaError_t ce = cudaStreamBeginCapture(m->stream, cudaStreamCaptureModeThreadLocal);
+    if (ce == cudaSuccess) {
         emit_deltanet_replay_body(m);
-        if (cudaStreamEndCapture(m->stream, &graph) == cudaSuccess && graph) {
-            cudaGraphInstantiate(&m->rollback_graph_exec, graph, nullptr, nullptr, 0);
+        ce = cudaStreamEndCapture(m->stream, &graph);
+        if (ce == cudaSuccess && graph) {
+            ce = cudaGraphInstantiate(&m->rollback_graph_exec, graph, nullptr, nullptr, 0);
             cudaGraphDestroy(graph);
         }
+    }
+    if (ce != cudaSuccess || !m->rollback_graph_exec) {
+        m->rollback_graph_failed = true;
+        std::fprintf(stderr, "[MGTM-GRAPH] Rollback graph capture failed: %s — falling back to direct replay\n", cudaGetErrorString(ce));
+        cudaGetLastError();
     }
 }
 
@@ -2149,8 +2588,17 @@ MGTM_API int32_t magatama_model_rollback_deltanet(void* handle, int32_t accepted
         int in_bank = m->dn_snapshot_bank;
         int out_bank = m->dn_has_shadow ? m->dn_active_bank : (1 - in_bank);
         sync_dn_ptrs_async(m, in_bank, out_bank);
+        // Issue #38: Ensure prior H2D of h_replay_n_pin has completed before overwriting pinned slot
+        if (m->replay_n_inflight && m->ev_replay_n_done) {
+            cudaEventSynchronize(m->ev_replay_n_done);
+            m->replay_n_inflight = false;
+        }
         *(m->h_replay_n_pin) = accepted_tokens;
         cudaMemcpyAsync(m->d_replay_n, m->h_replay_n_pin, sizeof(int32_t), cudaMemcpyHostToDevice, m->stream);
+        if (m->ev_replay_n_done) {
+            cudaEventRecord(m->ev_replay_n_done, m->stream);
+            m->replay_n_inflight = true;
+        }
         if (m->rollback_graph_exec) {
             cudaGraphLaunch(m->rollback_graph_exec, m->stream);
         } else {
@@ -2159,7 +2607,7 @@ MGTM_API int32_t magatama_model_rollback_deltanet(void* handle, int32_t accepted
         m->dn_active_bank = out_bank;
         m->dn_has_shadow = false;
         m->dn_spec_armed = false;
-        return 0;
+        return (cudaGetLastError() == cudaSuccess) ? 0 : -10;
     }
 
     if (accepted_tokens > 0) {
@@ -2174,8 +2622,17 @@ MGTM_API int32_t magatama_model_rollback_deltanet(void* handle, int32_t accepted
 
     if (accepted_tokens > 0) {
         sync_dn_ptrs_async(m, 0, 0);
+        // Issue #38: Ensure prior H2D of h_replay_n_pin has completed before overwriting pinned slot
+        if (m->replay_n_inflight && m->ev_replay_n_done) {
+            cudaEventSynchronize(m->ev_replay_n_done);
+            m->replay_n_inflight = false;
+        }
         *(m->h_replay_n_pin) = accepted_tokens;
         cudaMemcpyAsync(m->d_replay_n, m->h_replay_n_pin, sizeof(int32_t), cudaMemcpyHostToDevice, m->stream);
+        if (m->ev_replay_n_done) {
+            cudaEventRecord(m->ev_replay_n_done, m->stream);
+            m->replay_n_inflight = true;
+        }
         if (m->rollback_graph_exec) {
             cudaGraphLaunch(m->rollback_graph_exec, m->stream);
         } else {
@@ -2183,7 +2640,7 @@ MGTM_API int32_t magatama_model_rollback_deltanet(void* handle, int32_t accepted
         }
     }
     // No cudaStreamSynchronize: next draft/verify runs on m->stream and snapshot_kick_async waits via ev_snapshot_start!
-    return 0;
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -10;
 }
 
 MGTM_API int32_t magatama_model_is_deltanet_pingpong(void* handle) {
@@ -2202,18 +2659,27 @@ MGTM_API int32_t magatama_model_set_tap_layers(
     if (!handle) return -1;
     auto* m = static_cast<Qwen35Model*>(handle);
     if (num_taps < 0 || num_taps > Qwen35Model::MAX_TAPS) return -2;
-    for (int l = 0; l < Qwen35Model::NUM_LAYERS; ++l) m->tap_layer_to_slot[l] = -1;
-    m->num_taps = num_taps;
+    if (num_taps > 0 && !layer_ids) return -1;
+
+    // Issue #58: Validate all inputs into temporary staging before mutating model state
+    int32_t tmp_layers[Qwen35Model::MAX_TAPS] = {};
+    int32_t tmp_slot[Qwen35Model::NUM_LAYERS];
+    for (int l = 0; l < Qwen35Model::NUM_LAYERS; ++l) tmp_slot[l] = -1;
     for (int i = 0; i < num_taps; ++i) {
         int lid = layer_ids[i];
         if (lid < 0 || lid >= Qwen35Model::NUM_LAYERS) return -3;
-        m->tap_layers[i] = lid;
-        m->tap_layer_to_slot[lid] = i;
+        tmp_layers[i] = lid;
+        tmp_slot[lid] = i;
     }
     if (num_taps > 0 && !m->d_tap_buf) {
         size_t bytes = (size_t)Qwen35Model::MAX_TAPS * Qwen35Model::MAX_BATCH * Qwen35Model::HIDDEN * sizeof(float);
         if (cudaMalloc(&m->d_tap_buf, bytes) != cudaSuccess) return -4;
     }
+
+    // Commit atomically after all validation and allocation succeeded
+    for (int l = 0; l < Qwen35Model::NUM_LAYERS; ++l) m->tap_layer_to_slot[l] = tmp_slot[l];
+    for (int i = 0; i < num_taps; ++i) m->tap_layers[i] = tmp_layers[i];
+    m->num_taps = num_taps;
     // Invalidate cached batch CUDA Graphs since tap layer mapping changed
     swap_destroy_batch_graphs(m);
     return 0;
@@ -2272,6 +2738,25 @@ static inline void launch_linear_prequant_m_argmax(
         launch_gemm_dp4a_v4_argmax<QuantFmt::Q3_DP4A>(ql.view, x_q8, x_s, m->d_arg_v, m->d_arg_i, out_tok, M, ql.N, ql.K, m->stream);
     } else {
         launch_gemm_dp4a_v4_argmax<QuantFmt::Q4_DP4A>(ql.view, x_q8, x_s, m->d_arg_v, m->d_arg_i, out_tok, M, ql.N, ql.K, m->stream);
+    }
+}
+
+static inline void launch_linear_prequant_m_argmax_top2(
+    magatama::Qwen35Model* m,
+    const magatama::QuantLinear& ql,
+    const int4* x_q8,
+    const float* x_s,
+    int32_t* out_tok,
+    float* out_margin,
+    int M
+) {
+    using namespace magatama;
+    if (ql.dtype == 10) {
+        launch_gemm_dp4a_v4_argmax_top2<QuantFmt::Q2_DP4A>(ql.view, x_q8, x_s, m->d_arg_v, m->d_arg_i, m->d_arg_v2, out_tok, out_margin, M, ql.N, ql.K, m->stream);
+    } else if (ql.dtype == 11) {
+        launch_gemm_dp4a_v4_argmax_top2<QuantFmt::Q3_DP4A>(ql.view, x_q8, x_s, m->d_arg_v, m->d_arg_i, m->d_arg_v2, out_tok, out_margin, M, ql.N, ql.K, m->stream);
+    } else {
+        launch_gemm_dp4a_v4_argmax_top2<QuantFmt::Q4_DP4A>(ql.view, x_q8, x_s, m->d_arg_v, m->d_arg_i, m->d_arg_v2, out_tok, out_margin, M, ql.N, ql.K, m->stream);
     }
 }
 
@@ -2383,17 +2868,27 @@ static void ensure_batch_graph_captured(
 
     if (m->swap_k <= 0) {
         cudaGraphExec_t& exec_ref = m->batch_graph_exec[m_idx][wl_i][ht_i][sd_i];
-        if (!exec_ref) {
+        bool& failed_ref = m->batch_graph_failed[m_idx][wl_i][ht_i][sd_i];
+        if (!exec_ref && !failed_ref) {
             cudaGraph_t graph = nullptr;
-            if (cudaStreamBeginCapture(m->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+            cudaError_t ce = cudaStreamBeginCapture(m->stream, cudaStreamCaptureModeThreadLocal);
+            if (ce == cudaSuccess) {
                 record_forward_batch_range(m, 0, Qwen35Model::NUM_LAYERS, M, want_logits, save_dn);
-                if (cudaStreamEndCapture(m->stream, &graph) == cudaSuccess && graph) {
-                    cudaGraphInstantiate(&exec_ref, graph, nullptr, nullptr, 0);
+                ce = cudaStreamEndCapture(m->stream, &graph);
+                if (ce == cudaSuccess && graph) {
+                    ce = cudaGraphInstantiate(&exec_ref, graph, nullptr, nullptr, 0);
                     cudaGraphDestroy(graph);
                 }
             }
+            if (ce != cudaSuccess || !exec_ref) {
+                failed_ref = true;
+                std::fprintf(stderr,
+                    "[MGTM-GRAPH] Batch CUDA Graph capture failed (M=%d, logits=%d): %s — falling back to direct launches\n",
+                    M, wl_i, cudaGetErrorString(ce));
+                cudaGetLastError();
+            }
         }
-    } else {
+    } else if (!m->batch_swap_graph_failed) {
         const int sb = m->swap_base;
         const int se = sb + m->swap_k;
         if (sb > 0) {
@@ -2654,8 +3149,19 @@ MGTM_API int32_t magatama_model_step_batch(
         }
     }
 
+    // Issue #15: Check kernel / graph launch errors in batch step
+    cudaError_t launch_err = cudaGetLastError();
+    if (launch_err != cudaSuccess) {
+        std::fprintf(stderr, "[MGTM-STEP-BATCH] CUDA launch error (M=%d): %s\n", M, cudaGetErrorString(launch_err));
+        return -10;
+    }
+
     cudaEventRecord(m->ev1, m->stream);
-    cudaEventSynchronize(m->ev1);
+    cudaError_t sync_err = cudaEventSynchronize(m->ev1);
+    if (sync_err != cudaSuccess) {
+        std::fprintf(stderr, "[MGTM-STEP-BATCH] CUDA sync error (M=%d): %s\n", M, cudaGetErrorString(sync_err));
+        return -11;
+    }
     float ms = 0.0f;
     cudaEventElapsedTime(&ms, m->ev0, m->ev1);
 
