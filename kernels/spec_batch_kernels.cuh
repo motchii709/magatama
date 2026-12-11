@@ -276,14 +276,16 @@ void deltanet_ssm_replay_only_kernel(
     const int j      = tid & 127;   // col 0..127
     const int p      = tid >> 7;    // row-quarter 0..3
     const int i_base = p * 32;
-    const int kh     = h >> 1;
 
     __shared__ float sk[128];
     __shared__ float s_vpart[4][128];
     __shared__ float sbuf[4];
+    __shared__ float s_meta[2]; // [0]=exp_A, [1]=dt_bias (saves 2 regs/thread on sm_61)
 
-    const float exp_A = expf(A_log[h]);
-    const float dtb   = dt_bias[h];
+    if (tid == 0) {
+        s_meta[0] = expf(A_log[h]);
+        s_meta[1] = dt_bias[h];
+    }
 
     float sr[32];
     {
@@ -293,12 +295,13 @@ void deltanet_ssm_replay_only_kernel(
             sr[r] = Sh_in[(i_base + r) * 128 + j];
         }
     }
+    __syncthreads();
 
     for (int t = 0; t < accepted; ++t) {
         const float* qkv_t = qkv + (size_t)t * 8192;
         float kv = 0.0f;
         if (p == 0) {
-            kv = qkv_t[2048 + kh * 128 + j];
+            kv = qkv_t[2048 + (h >> 1) * 128 + j];
             float k2 = warp_reduce_sum(kv * kv);
             if ((j & 31) == 0) sbuf[j >> 5] = k2;
         }
@@ -309,9 +312,9 @@ void deltanet_ssm_replay_only_kernel(
         }
         __syncthreads();
 
-        float ab = a[t * 32 + h] + dtb;
+        float ab = a[t * 32 + h] + s_meta[1];
         float sp = (ab > 20.0f) ? ab : log1pf(expf(ab));
-        float alpha = expf(-exp_A * sp);
+        float alpha = expf(-s_meta[0] * sp);
         float beta  = 1.0f / (1.0f + expf(-b[t * 32 + h]));
 
         float v_part = 0.0f;
