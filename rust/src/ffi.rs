@@ -183,6 +183,7 @@ impl CudaBackend {
         Ok(info)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn run_bench(
         &self,
         device_id: i32,
@@ -242,8 +243,10 @@ mod tests {
 
     #[test]
     fn test_device_info_name_without_nul_does_not_oob() {
-        let mut info = MgtmDeviceInfo::default();
-        info.name = [b'A' as c_char; 128];
+        let info = MgtmDeviceInfo {
+            name: [b'A' as c_char; 128],
+            ..Default::default()
+        };
         let s = info.name_str();
         assert_eq!(s.len(), 128);
         assert!(s.chars().all(|c| c == 'A'));

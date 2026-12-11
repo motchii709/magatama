@@ -1,7 +1,6 @@
 import argparse, ctypes, os, sys, time
 from pathlib import Path
 import numpy as np
-from tokenizers import Tokenizer
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _DEFAULT_DLL = _REPO_ROOT / "build" / ("magatama_cuda.dll" if os.name == "nt" else "libmagatama_cuda.so")
@@ -11,6 +10,8 @@ ap.add_argument("--dll", type=Path, default=_DEFAULT_DLL, help="Path to magatama
 ap.add_argument("--model", type=Path, default=os.environ.get("MAGATAMA_MODEL", ""), help="Path to .mgtm model file")
 ap.add_argument("--tokenizer", type=Path, default=os.environ.get("MAGATAMA_TOKENIZER", ""), help="Path to tokenizer.json")
 args = ap.parse_args()
+
+from tokenizers import Tokenizer
 
 if not str(args.model) or not args.model.is_file():
     sys.exit("[ERROR] Provide --model <path> (or set MAGATAMA_MODEL)")
