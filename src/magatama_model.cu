@@ -1817,7 +1817,7 @@ static void record_forward_batch_range(
         launch_linear_prequant_m(m, L.up_proj, m->d_x_q8, m->d_x_s, m->d_mlp_up, M);
 
         int g_dn = (L.down_proj.dtype == 10) ? 64 : 128;
-        swiglu_quant_q8_batch_kernel<<<dim3(Qwen35Model::INTER / g_dn, M), g_dn, 0, m->stream>>>(
+        swiglu_quant_q8_batch_kernel<<<dim3(Qwen35Model::INTER / 1024, M), 256, 0, m->stream>>>(
             m->d_mlp_gate, m->d_mlp_up, reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_dn
         );
         launch_linear_prequant_m(m, L.down_proj, m->d_x_q8, m->d_x_s, m->d_proj, M);

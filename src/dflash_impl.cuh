@@ -705,7 +705,7 @@ static inline void dflash_emit_draft_layer(
     launch_linear_prequant_m(target, L.up_proj, target->d_x_q8, target->d_x_s, target->d_mlp_up, block_size);
 
     const int g_dn = (L.down_proj.dtype == 10) ? 64 : 128;
-    swiglu_quant_q8_batch_kernel<<<dim3(DFlashDrafter::INTER / g_dn, block_size), g_dn, 0, stream>>>(
+    swiglu_quant_q8_batch_kernel<<<dim3(DFlashDrafter::INTER / 1024, block_size), 256, 0, stream>>>(
         target->d_mlp_gate, target->d_mlp_up,
         reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s, g_dn
     );

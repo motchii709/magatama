@@ -56,8 +56,8 @@ __global__ void dflash_concat8_quant_kernel(
 }
 
 // Batched [optional residual_add] + standard Qwen3 RMSNorm (y = x * inv_rms * w, NO +1)
-// + optional FP32 output + group-wise Q8 quantization (G = 64 or 128).
-// 2-pass loop (no local float[16] array) -> 0 bytes stack frame, 0 bytes register spill.
+// + optional FP32 output + barrier-free group-wise Q8 quantization (G = 64 or 128).
+// Single-pass float4/half2/char4 vectorized (dim = 4096, 2 syncthreads total, 0 bytes spill).
 // Grid: M blocks, Block: 256 threads.
 template <int G>
 __global__ void dflash_rmsnorm_std_quant_batch_kernel(
@@ -71,22 +71,35 @@ __global__ void dflash_rmsnorm_std_quant_batch_kernel(
     float eps                           // 1e-6f
 ) {
     __shared__ float ssum[8];
-    __shared__ float smax[4][4];
 
-    const int m     = blockIdx.x;
-    const int tid   = threadIdx.x; // 0..255
-    const size_t off   = (size_t)m * (size_t)dim;
+    const int m      = blockIdx.x;
+    const int tid    = threadIdx.x; // 0..255
+    const size_t off4  = (size_t)m * (size_t)(dim >> 2);
     const size_t s_off = (size_t)m * (size_t)(dim / G);
 
-    // Pass 1: optional residual add (in-place to x) + sum of squares
+    float4*       x4 = reinterpret_cast<float4*>(x) + off4;
+    const float4* y4 = add_y ? (reinterpret_cast<const float4*>(add_y) + off4) : nullptr;
+    float4*       o4 = out_fp32 ? (reinterpret_cast<float4*>(out_fp32) + off4) : nullptr;
+    char4*        q4 = reinterpret_cast<char4*>(x_q8) + off4;
+    const half2*  w2 = reinterpret_cast<const half2*>(w);
+
+    // Pass 1: single-pass float4 load + optional residual add + sum of squares (dim == 4096 -> 4 float4/thread)
+    float4 vals[4];
     float sq = 0.0f;
-    for (int i = tid; i < dim; i += 256) {
-        float v = x[off + i];
-        if (add_y) {
-            v += add_y[off + i];
-            x[off + i] = v;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        int idx4 = k * 256 + tid;
+        float4 v = x4[idx4];
+        if (y4) {
+            float4 a = y4[idx4];
+            v.x += a.x; v.y += a.y; v.z += a.z; v.w += a.w;
+            x4[idx4] = v;
         }
-        sq = fmaf(v, v, sq);
+        vals[k] = v;
+        sq = fmaf(v.x, v.x, sq);
+        sq = fmaf(v.y, v.y, sq);
+        sq = fmaf(v.z, v.z, sq);
+        sq = fmaf(v.w, v.w, sq);
     }
     sq = warp_reduce_sum(sq);
     if ((tid & 31) == 0) ssum[tid >> 5] = sq;
@@ -99,34 +112,50 @@ __global__ void dflash_rmsnorm_std_quant_batch_kernel(
     __syncthreads();
     const float inv_rms = ssum[0];
 
-    // Pass 2: standard RMSNorm (* w) + group-wise Q8 quantization
-    constexpr int WARPS_PER_GRP = G / 32;
-    const int grp_in_blk  = tid / G;
-    const int lane_in_grp = tid % G;
-    const int warp_in_grp = lane_in_grp >> 5;
+    // Pass 2: standard RMSNorm (* w, NO +1) + barrier-free warp/half-warp Q8 quantization
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        int idx4 = k * 256 + tid;
+        float2 w01 = __half22float2(__ldg(w2 + idx4 * 2 + 0));
+        float2 w23 = __half22float2(__ldg(w2 + idx4 * 2 + 1));
+        float4 v = vals[k];
+        v.x = v.x * inv_rms * w01.x;
+        v.y = v.y * inv_rms * w01.y;
+        v.z = v.z * inv_rms * w23.x;
+        v.w = v.w * inv_rms * w23.y;
+        if (o4) o4[idx4] = v;
 
-    for (int base = 0; base < dim; base += 256) {
-        int i = base + tid;
-        float val = x[off + i] * inv_rms * __half2float(__ldg(w + i));
-        if (out_fp32) out_fp32[off + i] = val;
-
-        float amax = warp_reduce_max(fabsf(val));
-        if ((lane_in_grp & 31) == 0) smax[grp_in_blk][warp_in_grp] = amax;
-        __syncthreads();
-        if (lane_in_grp == 0) {
-            float mx = smax[grp_in_blk][0];
-            #pragma unroll
-            for (int k = 1; k < WARPS_PER_GRP; ++k) mx = fmaxf(mx, smax[grp_in_blk][k]);
-            float sc = fmaxf(mx / 127.0f, 1e-8f);
-            smax[grp_in_blk][0] = sc;
-            x_s[s_off + (base / G) + grp_in_blk] = sc;
+        float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        if constexpr (G == 128) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            float sc = fmaxf(amax / 127.0f, 1e-8f);
+            if ((tid & 31) == 0) x_s[s_off + k * 8 + (tid >> 5)] = sc;
+            float inv_sc = 1.0f / sc;
+            char4 out_q;
+            out_q.x = (signed char)max(-127, min(127, __float2int_rn(v.x * inv_sc)));
+            out_q.y = (signed char)max(-127, min(127, __float2int_rn(v.y * inv_sc)));
+            out_q.z = (signed char)max(-127, min(127, __float2int_rn(v.z * inv_sc)));
+            out_q.w = (signed char)max(-127, min(127, __float2int_rn(v.w * inv_sc)));
+            q4[idx4] = out_q;
+        } else {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            float sc = fmaxf(amax / 127.0f, 1e-8f);
+            if ((tid & 15) == 0) x_s[s_off + k * 16 + (tid >> 4)] = sc;
+            float inv_sc = 1.0f / sc;
+            char4 out_q;
+            out_q.x = (signed char)max(-127, min(127, __float2int_rn(v.x * inv_sc)));
+            out_q.y = (signed char)max(-127, min(127, __float2int_rn(v.y * inv_sc)));
+            out_q.z = (signed char)max(-127, min(127, __float2int_rn(v.z * inv_sc)));
+            out_q.w = (signed char)max(-127, min(127, __float2int_rn(v.w * inv_sc)));
+            q4[idx4] = out_q;
         }
-        __syncthreads();
-        float sc = smax[grp_in_blk][0];
-        int q = __float2int_rn(val / sc);
-        q = max(-127, min(127, q));
-        x_q8[off + i] = (int8_t)q;
-        __syncthreads();
     }
 }
 
@@ -264,7 +293,8 @@ __global__ void dflash_noncausal_attn_quant_kernel(
     const int kh = qh >> 2;    // 32:8 GQA (4:1)
     const int ng = 4096 / group_size;
 
-    __shared__ float ssum[4];
+    __shared__ float ssum[2][4];
+    __shared__ float smax[4];
     const float q_d   = q_buf[(size_t)m * 4096ULL + (size_t)qh * 128ULL + (size_t)d];
     const float scale = 0.08838834764831845f; // 1 / sqrt(128)
 
@@ -276,19 +306,14 @@ __global__ void dflash_noncausal_attn_quant_kernel(
     float acc   = 0.0f;
 
     for (int t = t_start; t < total_kv_len; ++t) {
+        const int buf = t & 1;
         const size_t off = ((size_t)t * 8ULL + (size_t)kh) * 128ULL + (size_t)d;
         const float k_d  = __half2float(__ldg(k_cache + off));
         float dot = warp_reduce_sum(q_d * k_d);
-        if ((d & 31) == 0) ssum[d >> 5] = dot;
-        __syncthreads();
-        if (d < 32) {
-            float s = (d < 4) ? ssum[d] : 0.0f;
-            s = warp_reduce_sum(s);
-            if (d == 0) ssum[0] = s * scale;
-        }
+        if ((d & 31) == 0) ssum[buf][d >> 5] = dot;
         __syncthreads();
 
-        const float score   = ssum[0];
+        const float score   = ((ssum[buf][0] + ssum[buf][1]) + (ssum[buf][2] + ssum[buf][3])) * scale;
         const float m_new   = fmaxf(m_max, score);
         const float exp_old = expf(m_max - m_new);
         const float exp_new = expf(score - m_new);
@@ -297,23 +322,22 @@ __global__ void dflash_noncausal_attn_quant_kernel(
         acc   = acc * exp_old + exp_new * v_d;
         l_sum = l_sum * exp_old + exp_new;
         m_max = m_new;
-        __syncthreads();
     }
 
     const float out_val = acc / l_sum;
 
     // Fused Q8 quantization (group_size = 128 or 64)
     float amax = warp_reduce_max(fabsf(out_val));
-    if ((d & 31) == 0) ssum[d >> 5] = amax;
+    if ((d & 31) == 0) smax[d >> 5] = amax;
     __syncthreads();
     float sc;
     if (group_size == 128) {
-        float mx = fmaxf(fmaxf(ssum[0], ssum[1]), fmaxf(ssum[2], ssum[3]));
+        float mx = fmaxf(fmaxf(smax[0], smax[1]), fmaxf(smax[2], smax[3]));
         sc = fmaxf(mx / 127.0f, 1e-8f);
         if (d == 0) x_s[(size_t)m * ng + (size_t)qh] = sc;
     } else {
         int sub = d >> 6;
-        float mx = fmaxf(ssum[sub * 2], ssum[sub * 2 + 1]);
+        float mx = fmaxf(smax[sub * 2], smax[sub * 2 + 1]);
         sc = fmaxf(mx / 127.0f, 1e-8f);
         if ((d & 63) == 0) x_s[(size_t)m * ng + (size_t)qh * 2 + (size_t)sub] = sc;
     }

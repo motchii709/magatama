@@ -111,29 +111,54 @@ __global__ void swiglu_quant_q8_batch_kernel(
     float* __restrict__ x_s,        // [M, 12288 / G]
     int G
 ) {
-    const int g = blockIdx.x;
-    const int m = blockIdx.y;
-    const int tid = threadIdx.x; // 0..G-1
-    const int idx = m * 12288 + g * G + tid;
-    const float gv = gate[idx];
-    const float v = (gv / (1.0f + expf(-gv))) * up[idx];
+    // Grid: dim3(12, M), Block: 256 threads (float4 -> 1024 elems/block, 0 smem, 0 syncthreads!)
+    const int blk   = blockIdx.x;
+    const int m     = blockIdx.y;
+    const int tid   = threadIdx.x; // 0..255
+    const int idx4  = m * 3072 + blk * 256 + tid;
 
-    __shared__ float smax[4];
-    float amax = warp_reduce_max(fabsf(v));
-    if ((tid & 31) == 0) smax[tid >> 5] = amax;
-    __syncthreads();
-    if (tid < 32) {
-        int nwarps = G >> 5;
-        float mx = (tid < nwarps) ? smax[tid] : 0.0f;
-        mx = warp_reduce_max(mx);
-        if (tid == 0) smax[0] = fmaxf(mx / 127.0f, 1e-8f);
+    const float4 g4 = reinterpret_cast<const float4*>(gate)[idx4];
+    const float4 u4 = reinterpret_cast<const float4*>(up)[idx4];
+
+    float4 v;
+    v.x = (g4.x / (1.0f + expf(-g4.x))) * u4.x;
+    v.y = (g4.y / (1.0f + expf(-g4.y))) * u4.y;
+    v.z = (g4.z / (1.0f + expf(-g4.z))) * u4.z;
+    v.w = (g4.w / (1.0f + expf(-g4.w))) * u4.w;
+
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    if (G == 128) {
+        // 32 threads x 4 elems = 128 elems = 1 warp (0 syncthreads)
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        float sc = fmaxf(amax / 127.0f, 1e-8f);
+        if ((tid & 31) == 0) x_s[m * 96 + blk * 8 + (tid >> 5)] = sc;
+        float inv_sc = 1.0f / sc;
+        char4 out_q;
+        out_q.x = (signed char)max(-127, min(127, __float2int_rn(v.x * inv_sc)));
+        out_q.y = (signed char)max(-127, min(127, __float2int_rn(v.y * inv_sc)));
+        out_q.z = (signed char)max(-127, min(127, __float2int_rn(v.z * inv_sc)));
+        out_q.w = (signed char)max(-127, min(127, __float2int_rn(v.w * inv_sc)));
+        reinterpret_cast<char4*>(x_q8)[idx4] = out_q;
+    } else {
+        // G == 64: 16 threads x 4 elems = 64 elems = half-warp (0 syncthreads)
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        float sc = fmaxf(amax / 127.0f, 1e-8f);
+        if ((tid & 15) == 0) x_s[m * 192 + blk * 16 + (tid >> 4)] = sc;
+        float inv_sc = 1.0f / sc;
+        char4 out_q;
+        out_q.x = (signed char)max(-127, min(127, __float2int_rn(v.x * inv_sc)));
+        out_q.y = (signed char)max(-127, min(127, __float2int_rn(v.y * inv_sc)));
+        out_q.z = (signed char)max(-127, min(127, __float2int_rn(v.z * inv_sc)));
+        out_q.w = (signed char)max(-127, min(127, __float2int_rn(v.w * inv_sc)));
+        reinterpret_cast<char4*>(x_q8)[idx4] = out_q;
     }
-    __syncthreads();
-    float sc = smax[0];
-    if (tid == 0) x_s[m * (12288 / G) + g] = sc;
-    int q = __float2int_rn(v / sc);
-    q = max(-127, min(127, q));
-    x_q8[idx] = (int8_t)q;
 }
 
 __global__ void fp16_matvec_ab_batch_kernel(
@@ -516,7 +541,8 @@ __global__ void full_attn_decode_batch_kernel(
     const int kh = qh >> 2;
     const int ng = 4096 / group_size;
 
-    __shared__ float ssum[8];
+    __shared__ float ssum[2][8];
+    __shared__ float smax[8];
     const float* qg = q_and_gate + (size_t)m * 8192 + qh * 512;
     const float q_d = qg[d];
     const float gate_d = qg[256 + d];
@@ -527,19 +553,16 @@ __global__ void full_attn_decode_batch_kernel(
     float acc = 0.0f;
 
     for (int t = 0; t < seq_len; ++t) {
+        const int buf = t & 1;
         size_t off = ((size_t)t * 4 + kh) * 256 + d;
         float k_d = __half2float(__ldg(k_cache + off));
         float dot = warp_reduce_sum(q_d * k_d);
-        if ((d & 31) == 0) ssum[d >> 5] = dot;
-        __syncthreads();
-        if (d < 32) {
-            float s = (d < 8) ? ssum[d] : 0.0f;
-            s = warp_reduce_sum(s);
-            if (d == 0) ssum[0] = s * scale;
-        }
+        if ((d & 31) == 0) ssum[buf][d >> 5] = dot;
         __syncthreads();
 
-        float score = ssum[0];
+        float s = ((ssum[buf][0] + ssum[buf][1]) + (ssum[buf][2] + ssum[buf][3]))
+                + ((ssum[buf][4] + ssum[buf][5]) + (ssum[buf][6] + ssum[buf][7]));
+        float score = s * scale;
         float m_new = fmaxf(m_max, score);
         float exp_old = expf(m_max - m_new);
         float exp_new = expf(score - m_new);
@@ -548,23 +571,22 @@ __global__ void full_attn_decode_batch_kernel(
         acc = acc * exp_old + exp_new * v_d;
         l_sum = l_sum * exp_old + exp_new;
         m_max = m_new;
-        __syncthreads();
     }
 
     float out_val = (acc / l_sum) * (1.0f / (1.0f + expf(-gate_d)));
     float amax = warp_reduce_max(fabsf(out_val));
-    if ((d & 31) == 0) ssum[d >> 5] = amax;
+    if ((d & 31) == 0) smax[d >> 5] = amax;
     __syncthreads();
     float sc;
     if (group_size == 128) {
         int sub = d >> 7;
-        float mx = fmaxf(fmaxf(ssum[sub * 4 + 0], ssum[sub * 4 + 1]),
-                         fmaxf(ssum[sub * 4 + 2], ssum[sub * 4 + 3]));
+        float mx = fmaxf(fmaxf(smax[sub * 4 + 0], smax[sub * 4 + 1]),
+                         fmaxf(smax[sub * 4 + 2], smax[sub * 4 + 3]));
         sc = fmaxf(mx / 127.0f, 1e-8f);
         if ((d & 127) == 0) x_s[m * ng + qh * 2 + sub] = sc;
     } else {
         int sub = d >> 6;
-        float mx = fmaxf(ssum[sub * 2 + 0], ssum[sub * 2 + 1]);
+        float mx = fmaxf(smax[sub * 2 + 0], smax[sub * 2 + 1]);
         sc = fmaxf(mx / 127.0f, 1e-8f);
         if ((d & 63) == 0) x_s[m * ng + qh * 4 + sub] = sc;
     }
