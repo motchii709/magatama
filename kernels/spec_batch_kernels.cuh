@@ -508,8 +508,10 @@ __global__ void full_attn_qknorm_rope_cache_batch_kernel(
     const float* __restrict__ v_buf, // [M, 4, 256]
     const half* __restrict__ q_norm_w,
     const half* __restrict__ k_norm_w,
-    half* __restrict__ k_cache,
-    half* __restrict__ v_cache,
+    int8_t* __restrict__ k_cache,    // [max_ctx, 4, 256] Q8 (group=64)
+    int8_t* __restrict__ v_cache,    // [max_ctx, 4, 256] Q8 (group=64)
+    half* __restrict__ k_scale,      // [max_ctx, 4, 4]
+    half* __restrict__ v_scale,      // [max_ctx, 4, 4]
     const int32_t* __restrict__ d_pos
 ) {
     const int b = blockIdx.x;
@@ -551,11 +553,41 @@ __global__ void full_attn_qknorm_rope_cache_batch_kernel(
 
     if (is_q) {
         vec[d] = normed;
-    } else {
-        int kh = b - 16;
-        size_t off = ((size_t)pos * 4 + kh) * 256 + d;
-        k_cache[off] = __float2half(normed);
-        v_cache[off] = __float2half(v_buf[(size_t)m * 1024 + kh * 256 + d]);
+        return;
+    }
+
+    // Per-group (64 dims) symmetric INT8 quantization for K and V
+    const int kh = b - 16;
+    const float kv = normed;
+    const float vv = v_buf[(size_t)m * 1024 + kh * 256 + d];
+    float ak = fabsf(kv);
+    float av = fabsf(vv);
+    #pragma unroll
+    for (int off_s = 16; off_s > 0; off_s >>= 1) {
+        ak = fmaxf(ak, __shfl_xor_sync(0xffffffffu, ak, off_s));
+        av = fmaxf(av, __shfl_xor_sync(0xffffffffu, av, off_s));
+    }
+    __syncthreads();
+    if ((d & 31) == 0) {
+        const int w = d >> 5;
+        srot[w]     = ak;
+        srot[8 + w] = av;
+    }
+    __syncthreads();
+    const int g = d >> 6; // 0..3
+    const float g_ak = fmaxf(srot[g * 2],     srot[g * 2 + 1]);
+    const float g_av = fmaxf(srot[8 + g * 2], srot[8 + g * 2 + 1]);
+    const float k_sc = fmaxf(g_ak / 127.0f, 1e-8f);
+    const float v_sc = fmaxf(g_av / 127.0f, 1e-8f);
+    const size_t off = ((size_t)pos * 4 + kh) * 256 + d;
+    int qk = __float2int_rn(kv / k_sc);
+    int qv = __float2int_rn(vv / v_sc);
+    k_cache[off] = static_cast<int8_t>(max(-127, min(127, qk)));
+    v_cache[off] = static_cast<int8_t>(max(-127, min(127, qv)));
+    if ((d & 63) == 0) {
+        const size_t sc_off = ((size_t)pos * 4 + kh) * 4 + g;
+        k_scale[sc_off] = __float2half(k_sc);
+        v_scale[sc_off] = __float2half(v_sc);
     }
 }
 
@@ -567,18 +599,30 @@ __device__ __forceinline__ float2 mgtm_unpack_half2_u32(uint32_t bits) {
     return __half22float2(h2);
 }
 
+__device__ __forceinline__ float4 mgtm_unpack_s8x4_f4(uint32_t bits) {
+    int32_t w = static_cast<int32_t>(bits);
+    return make_float4(
+        static_cast<float>((w << 24) >> 24),
+        static_cast<float>((w << 16) >> 24),
+        static_cast<float>((w <<  8) >> 24),
+        static_cast<float>( w        >> 24)
+    );
+}
+
 __device__ __forceinline__ int8_t mgtm_quant_q8_elem(float v, float inv_sc) {
     int q = __float2int_rn(v * inv_sc);
     q = max(-127, min(127, q));
     return static_cast<int8_t>(q);
 }
 
-// Vectorized 128-bit (float4/uint4 = 8 halfs/lane) Full Attention batched decode
+// Vectorized 64-bit (uint2 = 8 int8s/lane) Q8_64 Full Attention batched decode
 // Grid: dim3(16, M), Block: 32 threads (1 warp -> 0 __syncthreads() in KV loop)
 __global__ void full_attn_decode_batch_kernel(
     const float* __restrict__ q_and_gate, // [M, 16, 2, 256]
-    const half* __restrict__ k_cache,     // [max_ctx, 4, 256] (512B aligned per head)
-    const half* __restrict__ v_cache,     // [max_ctx, 4, 256] (512B aligned per head)
+    const int8_t* __restrict__ k_cache,   // [max_ctx, 4, 256] Q8 (256B aligned per head)
+    const int8_t* __restrict__ v_cache,   // [max_ctx, 4, 256] Q8 (256B aligned per head)
+    const half* __restrict__ k_scale,     // [max_ctx, 4, 4]
+    const half* __restrict__ v_scale,     // [max_ctx, 4, 4]
     int8_t* __restrict__ x_q8,            // [M, 4096]
     float* __restrict__ x_s,              // [M, 4096 / group_size]
     int group_size,
@@ -588,6 +632,7 @@ __global__ void full_attn_decode_batch_kernel(
     const int m = blockIdx.y;
     const int seq_len = (*d_pos) + m + 1;
     const int lane = threadIdx.x; // 0..31 -> 8 contiguous dims per lane
+    const int grp = lane >> 3;    // 0..3 (group of 64 dims)
     const int kh = qh >> 2;
     const int ng = 4096 / group_size;
 
@@ -603,14 +648,14 @@ __global__ void full_attn_decode_batch_kernel(
 
     for (int t = 0; t < seq_len; ++t) {
         const size_t base = ((size_t)t * 4 + kh) * 256;
-        const uint4 ku = __ldg(reinterpret_cast<const uint4*>(k_cache + base) + lane);
-        const float2 k0 = mgtm_unpack_half2_u32(ku.x);
-        const float2 k1 = mgtm_unpack_half2_u32(ku.y);
-        const float2 k2 = mgtm_unpack_half2_u32(ku.z);
-        const float2 k3 = mgtm_unpack_half2_u32(ku.w);
+        const size_t sc_off = ((size_t)t * 4 + kh) * 4 + grp;
+        const uint2 ku = __ldg(reinterpret_cast<const uint2*>(k_cache + base) + lane);
+        const float k_sc = __half2float(__ldg(k_scale + sc_off));
+        const float4 k0 = mgtm_unpack_s8x4_f4(ku.x);
+        const float4 k1 = mgtm_unpack_s8x4_f4(ku.y);
 
-        float dot = qv0.x * k0.x + qv0.y * k0.y + qv0.z * k1.x + qv0.w * k1.y
-                  + qv1.x * k2.x + qv1.y * k2.y + qv1.z * k3.x + qv1.w * k3.y;
+        float dot = (qv0.x * k0.x + qv0.y * k0.y + qv0.z * k0.z + qv0.w * k0.w
+                   + qv1.x * k1.x + qv1.y * k1.y + qv1.z * k1.z + qv1.w * k1.w) * k_sc;
         dot = warp_reduce_sum(dot);
         float score = __shfl_sync(0xffffffffu, dot, 0) * scale;
 
@@ -618,20 +663,20 @@ __global__ void full_attn_decode_batch_kernel(
         float exp_old = expf(m_max - m_new);
         float exp_new = expf(score - m_new);
 
-        const uint4 vu = __ldg(reinterpret_cast<const uint4*>(v_cache + base) + lane);
-        const float2 v0 = mgtm_unpack_half2_u32(vu.x);
-        const float2 v1 = mgtm_unpack_half2_u32(vu.y);
-        const float2 v2 = mgtm_unpack_half2_u32(vu.z);
-        const float2 v3 = mgtm_unpack_half2_u32(vu.w);
+        const uint2 vu = __ldg(reinterpret_cast<const uint2*>(v_cache + base) + lane);
+        const float v_sc = __half2float(__ldg(v_scale + sc_off));
+        const float ev = exp_new * v_sc;
+        const float4 v0 = mgtm_unpack_s8x4_f4(vu.x);
+        const float4 v1 = mgtm_unpack_s8x4_f4(vu.y);
 
-        a0 = a0 * exp_old + exp_new * v0.x;
-        a1 = a1 * exp_old + exp_new * v0.y;
-        a2 = a2 * exp_old + exp_new * v1.x;
-        a3 = a3 * exp_old + exp_new * v1.y;
-        a4 = a4 * exp_old + exp_new * v2.x;
-        a5 = a5 * exp_old + exp_new * v2.y;
-        a6 = a6 * exp_old + exp_new * v3.x;
-        a7 = a7 * exp_old + exp_new * v3.y;
+        a0 = a0 * exp_old + ev * v0.x;
+        a1 = a1 * exp_old + ev * v0.y;
+        a2 = a2 * exp_old + ev * v0.z;
+        a3 = a3 * exp_old + ev * v0.w;
+        a4 = a4 * exp_old + ev * v1.x;
+        a5 = a5 * exp_old + ev * v1.y;
+        a6 = a6 * exp_old + ev * v1.z;
+        a7 = a7 * exp_old + ev * v1.w;
         l_sum = l_sum * exp_old + exp_new;
         m_max = m_new;
     }

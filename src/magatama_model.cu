@@ -104,10 +104,12 @@ struct Qwen35Layer {
     QuantLinear down_proj;
 
     // Runtime states (GPU)
-    float* ssm_state  = nullptr; // [32 * 128 * 128] FP32
-    float* conv_state = nullptr; // [8192 * 4] FP32
-    half*  k_cache    = nullptr; // [max_ctx * 4 * 256] FP16
-    half*  v_cache    = nullptr; // [max_ctx * 4 * 256] FP16
+    float*  ssm_state  = nullptr; // [32 * 128 * 128] FP32
+    float*  conv_state = nullptr; // [8192 * 4] FP32
+    int8_t* k_cache    = nullptr; // [max_ctx * 4 * 256] Q8 (group=64)
+    int8_t* v_cache    = nullptr; // [max_ctx * 4 * 256] Q8 (group=64)
+    half*   k_scale    = nullptr; // [max_ctx * 4 * 4] FP16 scales
+    half*   v_scale    = nullptr; // [max_ctx * 4 * 4] FP16 scales
 };
 
 struct Qwen35Model {
@@ -143,10 +145,12 @@ struct Qwen35Model {
     Qwen35Layer layers[NUM_LAYERS];
 
     // Runtime state slabs
-    float* d_ssm_slab = nullptr;
-    float* d_conv_slab = nullptr;
-    half*  d_kv_slab = nullptr;
-    size_t kv_slab_bytes = 0;
+    float*  d_ssm_slab = nullptr;
+    float*  d_conv_slab = nullptr;
+    int8_t* d_kv_slab = nullptr;
+    half*   d_kv_scale_slab = nullptr;
+    size_t  kv_slab_bytes = 0;
+    size_t  kv_scale_slab_bytes = 0;
     uint64_t vram_state_kv_bytes = 0;
 
     // Lazy speculative rollback snapshots (allocated on first snapshot_state or warmup)
@@ -895,7 +899,7 @@ __global__ void deltanet_gated_norm_quant_kernel(
     x_q8[h * 128 + j] = (int8_t)q;
 }
 
-// Full Attention Q/K Gemma RMSNorm + Partial RoPE (rotary_dim=64, theta=1e7) + KV cache store
+// Full Attention Q/K Gemma RMSNorm + Partial RoPE (rotary_dim=64, theta=1e7) + Q8_64 KV cache store
 // Grid: 20 blocks (0..15 = Q heads, 16..19 = K/V heads), Block: 256 threads
 __global__ void full_attn_qknorm_rope_cache_kernel(
     float* __restrict__ q_and_gate,  // [16, 2, 256]
@@ -903,8 +907,10 @@ __global__ void full_attn_qknorm_rope_cache_kernel(
     const float* __restrict__ v_buf, // [4, 256]
     const half* __restrict__ q_norm_w,
     const half* __restrict__ k_norm_w,
-    half* __restrict__ k_cache,      // [max_ctx, 4, 256]
-    half* __restrict__ v_cache,      // [max_ctx, 4, 256]
+    int8_t* __restrict__ k_cache,    // [max_ctx, 4, 256] Q8 (group=64)
+    int8_t* __restrict__ v_cache,    // [max_ctx, 4, 256] Q8 (group=64)
+    half* __restrict__ k_scale,      // [max_ctx, 4, 4]
+    half* __restrict__ v_scale,      // [max_ctx, 4, 4]
     const int32_t* __restrict__ d_pos
 ) {
     const int pos = *d_pos;
@@ -945,20 +951,50 @@ __global__ void full_attn_qknorm_rope_cache_kernel(
 
     if (is_q) {
         vec[d] = normed;
-    } else {
-        int kh = b - 16;
-        size_t off = ((size_t)pos * 4 + kh) * 256 + d;
-        k_cache[off] = __float2half(normed);
-        v_cache[off] = __float2half(v_buf[kh * 256 + d]);
+        return;
+    }
+
+    // Per-group (64 dims) symmetric INT8 quantization for K and V
+    const int kh = b - 16;
+    const float kv = normed;
+    const float vv = v_buf[kh * 256 + d];
+    float ak = fabsf(kv);
+    float av = fabsf(vv);
+    #pragma unroll
+    for (int off_s = 16; off_s > 0; off_s >>= 1) {
+        ak = fmaxf(ak, __shfl_xor_sync(0xffffffffu, ak, off_s));
+        av = fmaxf(av, __shfl_xor_sync(0xffffffffu, av, off_s));
+    }
+    __syncthreads();
+    if ((d & 31) == 0) {
+        const int w = d >> 5;
+        srot[w]     = ak;
+        srot[8 + w] = av;
+    }
+    __syncthreads();
+    const int g = d >> 6; // 0..3
+    const float g_ak = fmaxf(srot[g * 2],     srot[g * 2 + 1]);
+    const float g_av = fmaxf(srot[8 + g * 2], srot[8 + g * 2 + 1]);
+    const float k_sc = fmaxf(g_ak / 127.0f, 1e-8f);
+    const float v_sc = fmaxf(g_av / 127.0f, 1e-8f);
+    const size_t off = ((size_t)pos * 4 + kh) * 256 + d;
+    k_cache[off] = mgtm_quant_q8_elem(kv, 1.0f / k_sc);
+    v_cache[off] = mgtm_quant_q8_elem(vv, 1.0f / v_sc);
+    if ((d & 63) == 0) {
+        const size_t sc_off = ((size_t)pos * 4 + kh) * 4 + g;
+        k_scale[sc_off] = __float2half(k_sc);
+        v_scale[sc_off] = __float2half(v_sc);
     }
 }
 
-// Vectorized 128-bit (float4/uint4 = 8 halfs/lane) Full Attention online-softmax decode (GQA 16:4) + sigmoid(gate)
+// Vectorized 64-bit (uint2 = 8 int8s/lane) Q8_64 Full Attention online-softmax decode (GQA 16:4) + sigmoid(gate)
 // Grid: 16 blocks (qh = 0..15), Block: 32 threads (1 warp -> 0 __syncthreads() in KV loop)
 __global__ void full_attn_decode_kernel(
     const float* __restrict__ q_and_gate, // [16, 2, 256]
-    const half* __restrict__ k_cache,     // [max_ctx, 4, 256] (512B aligned per head)
-    const half* __restrict__ v_cache,     // [max_ctx, 4, 256] (512B aligned per head)
+    const int8_t* __restrict__ k_cache,   // [max_ctx, 4, 256] Q8 (256B aligned per head)
+    const int8_t* __restrict__ v_cache,   // [max_ctx, 4, 256] Q8 (256B aligned per head)
+    const half* __restrict__ k_scale,     // [max_ctx, 4, 4]
+    const half* __restrict__ v_scale,     // [max_ctx, 4, 4]
     int8_t* __restrict__ x_q8,            // [4096]
     float* __restrict__ x_s,              // [4096 / group_size]
     int group_size,                       // 64 or 128
@@ -967,6 +1003,7 @@ __global__ void full_attn_decode_kernel(
     const int seq_len = (*d_pos) + 1;
     const int qh = blockIdx.x;
     const int lane = threadIdx.x; // 0..31 -> 8 contiguous dims per lane
+    const int grp = lane >> 3;    // 0..3 (group of 64 dims)
     const int kh = qh >> 2;       // GQA 16:4
 
     const float4* qg4 = reinterpret_cast<const float4*>(q_and_gate + qh * 512);
@@ -981,14 +1018,14 @@ __global__ void full_attn_decode_kernel(
 
     for (int t = 0; t < seq_len; ++t) {
         const size_t base = ((size_t)t * 4 + kh) * 256;
-        const uint4 ku = __ldg(reinterpret_cast<const uint4*>(k_cache + base) + lane);
-        const float2 k0 = mgtm_unpack_half2_u32(ku.x);
-        const float2 k1 = mgtm_unpack_half2_u32(ku.y);
-        const float2 k2 = mgtm_unpack_half2_u32(ku.z);
-        const float2 k3 = mgtm_unpack_half2_u32(ku.w);
+        const size_t sc_off = ((size_t)t * 4 + kh) * 4 + grp;
+        const uint2 ku = __ldg(reinterpret_cast<const uint2*>(k_cache + base) + lane);
+        const float k_sc = __half2float(__ldg(k_scale + sc_off));
+        const float4 k0 = mgtm_unpack_s8x4_f4(ku.x);
+        const float4 k1 = mgtm_unpack_s8x4_f4(ku.y);
 
-        float dot = qv0.x * k0.x + qv0.y * k0.y + qv0.z * k1.x + qv0.w * k1.y
-                  + qv1.x * k2.x + qv1.y * k2.y + qv1.z * k3.x + qv1.w * k3.y;
+        float dot = (qv0.x * k0.x + qv0.y * k0.y + qv0.z * k0.z + qv0.w * k0.w
+                   + qv1.x * k1.x + qv1.y * k1.y + qv1.z * k1.z + qv1.w * k1.w) * k_sc;
         dot = warp_reduce_sum(dot);
         float score = __shfl_sync(0xffffffffu, dot, 0) * scale;
 
@@ -996,20 +1033,20 @@ __global__ void full_attn_decode_kernel(
         float exp_old = expf(m_max - m_new);
         float exp_new = expf(score - m_new);
 
-        const uint4 vu = __ldg(reinterpret_cast<const uint4*>(v_cache + base) + lane);
-        const float2 v0 = mgtm_unpack_half2_u32(vu.x);
-        const float2 v1 = mgtm_unpack_half2_u32(vu.y);
-        const float2 v2 = mgtm_unpack_half2_u32(vu.z);
-        const float2 v3 = mgtm_unpack_half2_u32(vu.w);
+        const uint2 vu = __ldg(reinterpret_cast<const uint2*>(v_cache + base) + lane);
+        const float v_sc = __half2float(__ldg(v_scale + sc_off));
+        const float ev = exp_new * v_sc;
+        const float4 v0 = mgtm_unpack_s8x4_f4(vu.x);
+        const float4 v1 = mgtm_unpack_s8x4_f4(vu.y);
 
-        a0 = a0 * exp_old + exp_new * v0.x;
-        a1 = a1 * exp_old + exp_new * v0.y;
-        a2 = a2 * exp_old + exp_new * v1.x;
-        a3 = a3 * exp_old + exp_new * v1.y;
-        a4 = a4 * exp_old + exp_new * v2.x;
-        a5 = a5 * exp_old + exp_new * v2.y;
-        a6 = a6 * exp_old + exp_new * v3.x;
-        a7 = a7 * exp_old + exp_new * v3.y;
+        a0 = a0 * exp_old + ev * v0.x;
+        a1 = a1 * exp_old + ev * v0.y;
+        a2 = a2 * exp_old + ev * v0.z;
+        a3 = a3 * exp_old + ev * v0.w;
+        a4 = a4 * exp_old + ev * v1.x;
+        a5 = a5 * exp_old + ev * v1.y;
+        a6 = a6 * exp_old + ev * v1.z;
+        a7 = a7 * exp_old + ev * v1.w;
         l_sum = l_sum * exp_old + exp_new;
         m_max = m_new;
     }
@@ -1060,12 +1097,14 @@ __global__ void full_attn_decode_kernel(
 
 // FlashDecoding Split-KV Stage 1 (Issue #53):
 // Parallelizes long-context KV scan across FA_SPLIT_K=16 blocks per head (256 blocks total)
-// using 128-bit uint4/half2 loads and 0 __syncthreads().
+// using 64-bit uint2 Q8_64 loads and 0 __syncthreads().
 // Grid: dim3(16, FA_SPLIT_K), Block: 32 threads
 __global__ void full_attn_decode_splitk_kernel(
     const float* __restrict__ q_and_gate, // [16, 2, 256]
-    const half* __restrict__ k_cache,     // [max_ctx, 4, 256]
-    const half* __restrict__ v_cache,     // [max_ctx, 4, 256]
+    const int8_t* __restrict__ k_cache,   // [max_ctx, 4, 256] Q8
+    const int8_t* __restrict__ v_cache,   // [max_ctx, 4, 256] Q8
+    const half* __restrict__ k_scale,     // [max_ctx, 4, 4]
+    const half* __restrict__ v_scale,     // [max_ctx, 4, 4]
     float* __restrict__ part_o,           // [16 * FA_SPLIT_K, 256]
     float* __restrict__ part_ml,          // [16 * FA_SPLIT_K, 2]
     const int32_t* __restrict__ d_pos
@@ -1075,6 +1114,7 @@ __global__ void full_attn_decode_splitk_kernel(
     const int sp   = blockIdx.y;
     const int nsp  = gridDim.y;
     const int lane = threadIdx.x;
+    const int grp  = lane >> 3;
     const int kh   = qh >> 2;
     const int slot = qh * nsp + sp;
 
@@ -1109,14 +1149,14 @@ __global__ void full_attn_decode_splitk_kernel(
 
     for (int t = t_start; t < t_end; ++t) {
         const size_t base = ((size_t)t * 4 + kh) * 256;
-        const uint4 ku = __ldg(reinterpret_cast<const uint4*>(k_cache + base) + lane);
-        const float2 k0 = mgtm_unpack_half2_u32(ku.x);
-        const float2 k1 = mgtm_unpack_half2_u32(ku.y);
-        const float2 k2 = mgtm_unpack_half2_u32(ku.z);
-        const float2 k3 = mgtm_unpack_half2_u32(ku.w);
+        const size_t sc_off = ((size_t)t * 4 + kh) * 4 + grp;
+        const uint2 ku = __ldg(reinterpret_cast<const uint2*>(k_cache + base) + lane);
+        const float k_sc = __half2float(__ldg(k_scale + sc_off));
+        const float4 k0 = mgtm_unpack_s8x4_f4(ku.x);
+        const float4 k1 = mgtm_unpack_s8x4_f4(ku.y);
 
-        float dot = qv0.x * k0.x + qv0.y * k0.y + qv0.z * k1.x + qv0.w * k1.y
-                  + qv1.x * k2.x + qv1.y * k2.y + qv1.z * k3.x + qv1.w * k3.y;
+        float dot = (qv0.x * k0.x + qv0.y * k0.y + qv0.z * k0.z + qv0.w * k0.w
+                   + qv1.x * k1.x + qv1.y * k1.y + qv1.z * k1.z + qv1.w * k1.w) * k_sc;
         dot = warp_reduce_sum(dot);
         float score = __shfl_sync(0xffffffffu, dot, 0) * scale;
 
@@ -1124,20 +1164,20 @@ __global__ void full_attn_decode_splitk_kernel(
         float exp_old = expf(m_max - m_new);
         float exp_new = expf(score - m_new);
 
-        const uint4 vu = __ldg(reinterpret_cast<const uint4*>(v_cache + base) + lane);
-        const float2 v0 = mgtm_unpack_half2_u32(vu.x);
-        const float2 v1 = mgtm_unpack_half2_u32(vu.y);
-        const float2 v2 = mgtm_unpack_half2_u32(vu.z);
-        const float2 v3 = mgtm_unpack_half2_u32(vu.w);
+        const uint2 vu = __ldg(reinterpret_cast<const uint2*>(v_cache + base) + lane);
+        const float v_sc = __half2float(__ldg(v_scale + sc_off));
+        const float ev = exp_new * v_sc;
+        const float4 v0 = mgtm_unpack_s8x4_f4(vu.x);
+        const float4 v1 = mgtm_unpack_s8x4_f4(vu.y);
 
-        a0 = a0 * exp_old + exp_new * v0.x;
-        a1 = a1 * exp_old + exp_new * v0.y;
-        a2 = a2 * exp_old + exp_new * v1.x;
-        a3 = a3 * exp_old + exp_new * v1.y;
-        a4 = a4 * exp_old + exp_new * v2.x;
-        a5 = a5 * exp_old + exp_new * v2.y;
-        a6 = a6 * exp_old + exp_new * v3.x;
-        a7 = a7 * exp_old + exp_new * v3.y;
+        a0 = a0 * exp_old + ev * v0.x;
+        a1 = a1 * exp_old + ev * v0.y;
+        a2 = a2 * exp_old + ev * v0.z;
+        a3 = a3 * exp_old + ev * v0.w;
+        a4 = a4 * exp_old + ev * v1.x;
+        a5 = a5 * exp_old + ev * v1.y;
+        a6 = a6 * exp_old + ev * v1.z;
+        a7 = a7 * exp_old + ev * v1.w;
         l_sum = l_sum * exp_old + exp_new;
         m_max = m_new;
     }
@@ -1912,7 +1952,7 @@ MGTM_API int32_t magatama_model_load_on_device(
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
             const uint64_t ssm_b  = 24ULL * 32 * 128 * 128 * sizeof(float);
             const uint64_t conv_b = 24ULL * 8192 * 4 * sizeof(float);
-            const uint64_t kv_b   = 8ULL * 2 * (uint64_t)max_ctx * 4 * 256 * sizeof(half);
+            const uint64_t kv_b   = 8ULL * 2 * (uint64_t)max_ctx * 4 * (256 * sizeof(int8_t) + 4 * sizeof(half));
             const uint64_t scratch_est = 32ULL << 20;
             const uint64_t req_b = hdr.vram_size + ssm_b + conv_b + kv_b + scratch_est;
             const int32_t margin_mb = resolve_vram_margin_mb();
@@ -2082,22 +2122,27 @@ MGTM_API int32_t magatama_model_load_on_device(
         }
     }
 
-    // Allocate runtime states (24 DeltaNet layers + 8 FullAttn KV caches)
+    // Allocate runtime states (24 DeltaNet layers + 8 FullAttn Q8_64 KV caches)
     size_t ssm_elems = 24ULL * 32 * 128 * 128;
     size_t conv_elems = 24ULL * 8192 * 4;
     size_t kv_elems = 8ULL * 2 * (size_t)max_ctx * 4 * 256;
-    size_t kv_bytes = kv_elems * sizeof(half);
+    size_t kv_bytes = kv_elems * sizeof(int8_t);
+    size_t kv_scale_elems = 8ULL * 2 * (size_t)max_ctx * 4 * 4;
+    size_t kv_scale_bytes = kv_scale_elems * sizeof(half);
     MGTM_LOAD_CUDA(cudaMalloc(&m->d_ssm_slab, ssm_elems * sizeof(float)), -14, "cudaMalloc(d_ssm_slab)");
     MGTM_LOAD_CUDA(cudaMalloc(&m->d_conv_slab, conv_elems * sizeof(float)), -14, "cudaMalloc(d_conv_slab)");
     {
         cudaError_t kv_err = cudaMalloc(&m->d_kv_slab, kv_bytes);
+        if (kv_err == cudaSuccess) {
+            kv_err = cudaMalloc(&m->d_kv_scale_slab, kv_scale_bytes);
+        }
         if (kv_err != cudaSuccess) {
             size_t free_b = 0, total_b = 0;
             cudaMemGetInfo(&free_b, &total_b);
             std::fprintf(stderr,
-                "[MGTM-LOAD] cudaMalloc(d_kv_slab) failed (%s): FP16 KV for max_ctx=%d requires %.1f MiB (32 KiB/tok), free VRAM=%.1f MiB / %.1f MiB. Lower --max-ctx to fit available VRAM.\n",
+                "[MGTM-LOAD] cudaMalloc(d_kv_slab) failed (%s): Q8_64 KV for max_ctx=%d requires %.1f MiB (16.5 KiB/tok), free VRAM=%.1f MiB / %.1f MiB. Lower --max-ctx to fit available VRAM.\n",
                 cudaGetErrorString(kv_err), max_ctx,
-                (double)kv_bytes / 1048576.0,
+                (double)(kv_bytes + kv_scale_bytes) / 1048576.0,
                 (double)free_b / 1048576.0,
                 (double)total_b / 1048576.0);
             magatama_model_free(m);
@@ -2105,14 +2150,18 @@ MGTM_API int32_t magatama_model_load_on_device(
         }
     }
     m->kv_slab_bytes = kv_bytes;
-    m->vram_state_kv_bytes = ssm_elems * sizeof(float) + conv_elems * sizeof(float) + m->kv_slab_bytes;
+    m->kv_scale_slab_bytes = kv_scale_bytes;
+    m->vram_state_kv_bytes = ssm_elems * sizeof(float) + conv_elems * sizeof(float) + m->kv_slab_bytes + m->kv_scale_slab_bytes;
 
     int lin_idx = 0, full_idx = 0;
     size_t kv_per_layer = (size_t)max_ctx * 4 * 256;
+    size_t kv_scale_per_layer = (size_t)max_ctx * 4 * 4;
     for (int l = 0; l < Qwen35Model::NUM_LAYERS; ++l) {
         if (m->layers[l].is_full_attn) {
             m->layers[l].k_cache = m->d_kv_slab + (size_t)(full_idx * 2) * kv_per_layer;
             m->layers[l].v_cache = m->d_kv_slab + (size_t)(full_idx * 2 + 1) * kv_per_layer;
+            m->layers[l].k_scale = m->d_kv_scale_slab + (size_t)(full_idx * 2) * kv_scale_per_layer;
+            m->layers[l].v_scale = m->d_kv_scale_slab + (size_t)(full_idx * 2 + 1) * kv_scale_per_layer;
             full_idx++;
         } else {
             m->layers[l].ssm_state  = m->d_ssm_slab  + (size_t)lin_idx * 32 * 128 * 128;
@@ -2256,6 +2305,9 @@ MGTM_API int32_t magatama_model_reset(void* handle) {
         // Issue #58: Clear Full Attention KV cache so resuming at non-zero pos never reads stale KV
         cudaMemsetAsync(m->d_kv_slab, 0, m->kv_slab_bytes, m->stream);
     }
+    if (m->d_kv_scale_slab && m->kv_scale_slab_bytes > 0) {
+        cudaMemsetAsync(m->d_kv_scale_slab, 0, m->kv_scale_slab_bytes, m->stream);
+    }
     if (m->dn_pingpong_active && m->d_ssm_backup && m->d_conv_backup) {
         cudaMemsetAsync(m->d_ssm_backup, 0, ssm_bytes, m->stream);
         cudaMemsetAsync(m->d_conv_backup, 0, conv_bytes, m->stream);
@@ -2342,6 +2394,7 @@ MGTM_API void magatama_model_free(void* handle) {
     if (m->d_ssm_slab) cudaFree(m->d_ssm_slab);
     if (m->d_conv_slab) cudaFree(m->d_conv_slab);
     if (m->d_kv_slab) cudaFree(m->d_kv_slab);
+    if (m->d_kv_scale_slab) cudaFree(m->d_kv_scale_slab);
     if (m->d_ssm_backup) {
         if (m->backup_on_host) cudaFreeHost(m->d_ssm_backup);
         else cudaFree(m->d_ssm_backup);
@@ -2531,13 +2584,13 @@ static void record_forward_kernels(magatama::Qwen35Model* m, bool compute_logits
             launch_linear_prequant(m, L.v_proj, m->d_v);
 
             full_attn_qknorm_rope_cache_kernel<<<20, 256, 0, m->stream>>>(
-                m->d_qkv, m->d_k, m->d_v, L.q_norm, L.k_norm, L.k_cache, L.v_cache, m->d_pos
+                m->d_qkv, m->d_k, m->d_v, L.q_norm, L.k_norm, L.k_cache, L.v_cache, L.k_scale, L.v_scale, m->d_pos
             );
             int g_o = (L.o_proj.dtype == 10) ? 64 : 128;
             if (m->max_ctx >= 8192 && m->d_fa_part_o && m->d_fa_part_ml) {
                 // Issue #53: FlashDecoding Split-KV (256 blocks across all SMs for 8K-256K scaling)
                 full_attn_decode_splitk_kernel<<<dim3(16, Qwen35Model::FA_SPLIT_K), 32, 0, m->stream>>>(
-                    m->d_qkv, L.k_cache, L.v_cache, m->d_fa_part_o, m->d_fa_part_ml, m->d_pos
+                    m->d_qkv, L.k_cache, L.v_cache, L.k_scale, L.v_scale, m->d_fa_part_o, m->d_fa_part_ml, m->d_pos
                 );
                 full_attn_decode_combine_kernel<<<16, 32, 0, m->stream>>>(
                     m->d_qkv, m->d_fa_part_o, m->d_fa_part_ml, Qwen35Model::FA_SPLIT_K,
@@ -2545,7 +2598,7 @@ static void record_forward_kernels(magatama::Qwen35Model* m, bool compute_logits
                 );
             } else {
                 full_attn_decode_kernel<<<16, 32, 0, m->stream>>>(
-                    m->d_qkv, L.k_cache, L.v_cache,
+                    m->d_qkv, L.k_cache, L.v_cache, L.k_scale, L.v_scale,
                     reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_o, m->d_pos
                 );
             }
@@ -3114,11 +3167,11 @@ static void record_forward_batch_range(
             }
             launch_linear_prequant_m(m, L.v_proj, m->d_x_q8, m->d_x_s, m->d_v, M);
             full_attn_qknorm_rope_cache_batch_kernel<<<dim3(20, M), 256, 0, m->stream>>>(
-                m->d_qkv, m->d_k, m->d_v, L.q_norm, L.k_norm, L.k_cache, L.v_cache, m->d_pos
+                m->d_qkv, m->d_k, m->d_v, L.q_norm, L.k_norm, L.k_cache, L.v_cache, L.k_scale, L.v_scale, m->d_pos
             );
             int g_o = (L.o_proj.dtype == 10) ? 64 : 128;
             full_attn_decode_batch_kernel<<<dim3(16, M), 32, 0, m->stream>>>(
-                m->d_qkv, L.k_cache, L.v_cache,
+                m->d_qkv, L.k_cache, L.v_cache, L.k_scale, L.v_scale,
                 reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_o, m->d_pos
             );
             launch_linear_prequant_m(m, L.o_proj, m->d_x_q8, m->d_x_s, m->d_proj, M);

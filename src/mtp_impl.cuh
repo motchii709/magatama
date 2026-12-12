@@ -36,10 +36,13 @@ struct MtpDrafter {
     QuantLinear down_proj;                       // [4096, 12288]
     const half* norm                  = nullptr; // [4096]
 
-    // 1-layer KV cache ([2, max_ctx, 4, 256] FP16 = 8 MiB @ max_ctx=2048)
-    half* d_kv_slab = nullptr;
-    half* d_k_cache = nullptr;
-    half* d_v_cache = nullptr;
+    // 1-layer Q8_64 KV cache ([2, max_ctx, 4, 256] INT8 + scales = 4.125 MiB @ max_ctx=2048)
+    int8_t* d_kv_slab = nullptr;
+    int8_t* d_k_cache = nullptr;
+    int8_t* d_v_cache = nullptr;
+    half*   d_kv_scale_slab = nullptr;
+    half*   d_k_scale = nullptr;
+    half*   d_v_scale = nullptr;
 
     // Tiny dedicated scratch (~32 KiB; all large buffers reused from target)
     float* d_mtp_emb         = nullptr; // [4096]
@@ -120,6 +123,7 @@ MGTM_API void magatama_mtp_free(void* mtp_handle) {
     if (mtp->ev1) cudaEventDestroy(mtp->ev1);
     if (mtp->d_vram_slab) cudaFree(mtp->d_vram_slab);
     if (mtp->d_kv_slab) cudaFree(mtp->d_kv_slab);
+    if (mtp->d_kv_scale_slab) cudaFree(mtp->d_kv_scale_slab);
     if (mtp->d_mtp_emb) cudaFree(mtp->d_mtp_emb);
     if (mtp->d_mtp_x) cudaFree(mtp->d_mtp_x);
     if (mtp->d_arg_v2) cudaFree(mtp->d_arg_v2);
@@ -354,7 +358,9 @@ MGTM_API int32_t magatama_mtp_load(
     }
 
     size_t kv_per_side = (size_t)max_ctx * Qwen35Model::KV_HEADS * Qwen35Model::HEAD_DIM;
-    if (cudaMalloc(&mtp->d_kv_slab, 2ULL * kv_per_side * sizeof(half)) != cudaSuccess ||
+    size_t kv_scale_per_side = (size_t)max_ctx * Qwen35Model::KV_HEADS * 4;
+    if (cudaMalloc(&mtp->d_kv_slab, 2ULL * kv_per_side * sizeof(int8_t)) != cudaSuccess ||
+        cudaMalloc(&mtp->d_kv_scale_slab, 2ULL * kv_scale_per_side * sizeof(half)) != cudaSuccess ||
         cudaMalloc(&mtp->d_mtp_emb, Qwen35Model::HIDDEN * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&mtp->d_mtp_x, Qwen35Model::HIDDEN * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&mtp->d_arg_v2, 32 * sizeof(float)) != cudaSuccess ||
@@ -369,6 +375,8 @@ MGTM_API int32_t magatama_mtp_load(
     }
     mtp->d_k_cache = mtp->d_kv_slab;
     mtp->d_v_cache = mtp->d_kv_slab + kv_per_side;
+    mtp->d_k_scale = mtp->d_kv_scale_slab;
+    mtp->d_v_scale = mtp->d_kv_scale_slab + kv_scale_per_side;
 
     *out_mtp_handle = mtp;
     return 0;
@@ -445,6 +453,7 @@ MGTM_API int32_t magatama_mtp_draft(
             target->d_qkv, target->d_k, target->d_v,
             mtp->q_norm, mtp->k_norm,
             mtp->d_k_cache, mtp->d_v_cache,
+            mtp->d_k_scale, mtp->d_v_scale,
             mtp->d_pos_pair
         );
         // Issue #79: use 8K Split-KV FlashDecoding for long contexts (matching target decode),
@@ -452,6 +461,7 @@ MGTM_API int32_t magatama_mtp_draft(
         if (mtp->max_ctx >= 8192 && target->d_fa_part_o && target->d_fa_part_ml) {
             full_attn_decode_splitk_kernel<<<dim3(16, Qwen35Model::FA_SPLIT_K), 32, 0, stream>>>(
                 target->d_qkv, mtp->d_k_cache, mtp->d_v_cache,
+                mtp->d_k_scale, mtp->d_v_scale,
                 target->d_fa_part_o, target->d_fa_part_ml,
                 mtp->d_pos_pair + 1
             );
@@ -462,6 +472,7 @@ MGTM_API int32_t magatama_mtp_draft(
         } else {
             full_attn_decode_kernel<<<16, 32, 0, stream>>>(
                 target->d_qkv, mtp->d_k_cache, mtp->d_v_cache,
+                mtp->d_k_scale, mtp->d_v_scale,
                 reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s,
                 g_o, mtp->d_pos_pair + 1
             );

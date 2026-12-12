@@ -200,7 +200,7 @@ __global__ void argmax_top2_stage2_kernel(
     }
 }
 
-// MTP Full-Attention Q/K Gemma RMSNorm + Partial RoPE (rotary_dim=64, theta=1e7) + KV cache store.
+// MTP Full-Attention Q/K Gemma RMSNorm + Partial RoPE (rotary_dim=64, theta=1e7) + Q8_64 KV cache store.
 // Decouples true sequence rope_pos from contiguous MTP KV cache_pos (since MTP skips prefill).
 // Grid: 20 blocks (0..15 = Q heads, 16..19 = K/V heads), Block: 256 threads.
 __global__ void full_attn_qknorm_rope_cache_mtp_kernel(
@@ -209,8 +209,10 @@ __global__ void full_attn_qknorm_rope_cache_mtp_kernel(
     const float* __restrict__ v_buf,      // [4, 256]
     const half*  __restrict__ q_norm_w,   // [256]
     const half*  __restrict__ k_norm_w,   // [256]
-    half*        __restrict__ k_cache,    // [max_ctx, 4, 256]
-    half*        __restrict__ v_cache,    // [max_ctx, 4, 256]
+    int8_t*      __restrict__ k_cache,    // [max_ctx, 4, 256] Q8 (group=64)
+    int8_t*      __restrict__ v_cache,    // [max_ctx, 4, 256] Q8 (group=64)
+    half*        __restrict__ k_scale,    // [max_ctx, 4, 4]
+    half*        __restrict__ v_scale,    // [max_ctx, 4, 4]
     const int32_t* __restrict__ d_pos_pair // [2]: {rope_pos, cache_pos}
 ) {
     const int rope_pos  = d_pos_pair[0];
@@ -252,11 +254,41 @@ __global__ void full_attn_qknorm_rope_cache_mtp_kernel(
 
     if (is_q) {
         vec[d] = normed;
-    } else {
-        int kh = b - 16;
-        size_t off = ((size_t)cache_pos * 4 + kh) * 256 + d;
-        k_cache[off] = __float2half(normed);
-        v_cache[off] = __float2half(v_buf[kh * 256 + d]);
+        return;
+    }
+
+    // Per-group (64 dims) symmetric INT8 quantization for MTP K and V
+    const int kh = b - 16;
+    const float kv = normed;
+    const float vv = v_buf[kh * 256 + d];
+    float ak = fabsf(kv);
+    float av = fabsf(vv);
+    #pragma unroll
+    for (int off_s = 16; off_s > 0; off_s >>= 1) {
+        ak = fmaxf(ak, __shfl_xor_sync(0xffffffffu, ak, off_s));
+        av = fmaxf(av, __shfl_xor_sync(0xffffffffu, av, off_s));
+    }
+    __syncthreads();
+    if ((d & 31) == 0) {
+        const int w = d >> 5;
+        srot[w]     = ak;
+        srot[8 + w] = av;
+    }
+    __syncthreads();
+    const int g = d >> 6; // 0..3
+    const float g_ak = fmaxf(srot[g * 2],     srot[g * 2 + 1]);
+    const float g_av = fmaxf(srot[8 + g * 2], srot[8 + g * 2 + 1]);
+    const float k_sc = fmaxf(g_ak / 127.0f, 1e-8f);
+    const float v_sc = fmaxf(g_av / 127.0f, 1e-8f);
+    const size_t off = ((size_t)cache_pos * 4 + kh) * 256 + d;
+    int qk = __float2int_rn(kv / k_sc);
+    int qv = __float2int_rn(vv / v_sc);
+    k_cache[off] = static_cast<int8_t>(max(-127, min(127, qk)));
+    v_cache[off] = static_cast<int8_t>(max(-127, min(127, qv)));
+    if ((d & 63) == 0) {
+        const size_t sc_off = ((size_t)cache_pos * 4 + kh) * 4 + g;
+        k_scale[sc_off] = __float2half(k_sc);
+        v_scale[sc_off] = __float2half(v_sc);
     }
 }
 
