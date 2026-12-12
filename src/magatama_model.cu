@@ -2694,8 +2694,8 @@ static int32_t ensure_dn_backup_allocated(magatama::Qwen35Model* m) {
         const char* pp_env = std::getenv("MAGATAMA_DN_PINGPONG");
         const bool force_off = (pp_env && pp_env[0] == '0');
         const bool force_on  = (pp_env && pp_env[0] == '1');
-        // Enable 0ms VRAM Ping-Pong on any GPU (including 4GB GTX 1650) when >= 96 MiB VRAM headroom remains
-        const bool keep_in_vram = !force_off && (force_on || (free_b >= ssm_bytes + conv_bytes + (96ULL << 20)));
+        // Issue #70: Enable 0ms VRAM Ping-Pong on 4GB GPUs (GTX 1650) when >= 32 MiB VRAM headroom remains
+        const bool keep_in_vram = !force_off && (force_on || (free_b >= ssm_bytes + conv_bytes + (32ULL << 20)));
         if (keep_in_vram &&
             cudaMalloc(&m->d_ssm_backup, ssm_bytes) == cudaSuccess &&
             cudaMalloc(&m->d_conv_backup, conv_bytes) == cudaSuccess) {
@@ -2723,7 +2723,7 @@ static int32_t ensure_dn_backup_allocated(magatama::Qwen35Model* m) {
         const size_t ab_save_bytes  = 24ULL * 2 * Qwen35Model::MAX_BATCH * 32 * sizeof(float); // 96 KiB
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
-        const bool keep_in_vram = (free_b >= qkv_save_bytes + ab_save_bytes + (96ULL << 20));
+        const bool keep_in_vram = (free_b >= qkv_save_bytes + ab_save_bytes + (16ULL << 20));
         if (keep_in_vram &&
             cudaMalloc(&m->d_dn_qkv_save, qkv_save_bytes) == cudaSuccess &&
             cudaMalloc(&m->d_dn_ab_save, ab_save_bytes) == cudaSuccess) {
@@ -2746,13 +2746,16 @@ static int32_t ensure_dn_backup_allocated(magatama::Qwen35Model* m) {
 
 static void emit_deltanet_replay_body(magatama::Qwen35Model* m) {
     using namespace magatama;
+    // Issue #70: With VRAM Ping-Pong active, m=0 is checkpointed directly into dn_snapshot_bank
+    // during batch verify, so partial replay starts at t=1 (skipping m=0).
+    const size_t t_skip = m->dn_pingpong_active ? 1ULL : 0ULL;
     int lin_idx = 0;
     for (int l = 0; l < Qwen35Model::NUM_LAYERS; ++l) {
         const auto& L = m->layers[l];
         if (L.is_full_attn) continue;
-        const float* raw_qkv = m->d_dn_qkv_save + (size_t)lin_idx * Qwen35Model::MAX_BATCH * 8192;
-        const float* a_save  = m->d_dn_ab_save  + (size_t)(lin_idx * 2)     * Qwen35Model::MAX_BATCH * 32;
-        const float* b_save  = m->d_dn_ab_save  + (size_t)(lin_idx * 2 + 1) * Qwen35Model::MAX_BATCH * 32;
+        const float* raw_qkv = m->d_dn_qkv_save + ((size_t)lin_idx * Qwen35Model::MAX_BATCH + t_skip) * 8192;
+        const float* a_save  = m->d_dn_ab_save  + ((size_t)(lin_idx * 2)     * Qwen35Model::MAX_BATCH + t_skip) * 32;
+        const float* b_save  = m->d_dn_ab_save  + ((size_t)(lin_idx * 2 + 1) * Qwen35Model::MAX_BATCH + t_skip) * 32;
         deltanet_conv_silu_replay_kernel<<<8192 / 256, 256, 0, m->stream>>>(
             raw_qkv, m->d_qkv, L.conv1d_w, m->d_dn_ptrs, lin_idx, 8192, m->d_replay_n
         );
@@ -2858,8 +2861,10 @@ MGTM_API int32_t magatama_model_rollback_deltanet(void* handle, int32_t accepted
     if (accepted_tokens < 0 || accepted_tokens > Qwen35Model::MAX_BATCH) return -3;
 
     if (m->dn_pingpong_active) {
-        if (accepted_tokens == 0) {
-            // 0ms full rollback via bank pointer flip (zero memcpy, zero kernel launch!)
+        if (accepted_tokens <= 1) {
+            // Issue #70: 0ms zero-replay rollback via bank pointer flip!
+            // During batch verify (M > 1), post-m0 state was checkpointed directly into dn_snapshot_bank,
+            // so accepted_tokens == 1 (all draft tokens rejected, t0 committed) needs ZERO replay kernels!
             if (m->dn_has_shadow) {
                 m->dn_active_bank = m->dn_snapshot_bank;
                 m->dn_has_shadow = false;
@@ -2867,8 +2872,8 @@ MGTM_API int32_t magatama_model_rollback_deltanet(void* handle, int32_t accepted
             m->dn_spec_armed = false;
             return 0;
         }
-        // Partial acceptance (1 <= accepted_tokens < M):
-        // Replay ONLY accepted_tokens directly from untouched dn_snapshot_bank -> out_bank (ZERO 51 MiB memcpy!)
+        // Partial acceptance (2 <= accepted_tokens < M):
+        // Replay ONLY (accepted_tokens - 1) tokens starting at t=1 from post-m0 checkpoint in dn_snapshot_bank!
         ensure_rollback_graph_captured(m);
         int in_bank = m->dn_snapshot_bank;
         int out_bank = m->dn_has_shadow ? m->dn_active_bank : (1 - in_bank);
@@ -2878,7 +2883,7 @@ MGTM_API int32_t magatama_model_rollback_deltanet(void* handle, int32_t accepted
             cudaEventSynchronize(m->ev_replay_n_done);
             m->replay_n_inflight = false;
         }
-        *(m->h_replay_n_pin) = accepted_tokens;
+        *(m->h_replay_n_pin) = accepted_tokens - 1;
         cudaMemcpyAsync(m->d_replay_n, m->h_replay_n_pin, sizeof(int32_t), cudaMemcpyHostToDevice, m->stream);
         if (m->ev_replay_n_done) {
             cudaEventRecord(m->ev_replay_n_done, m->stream);

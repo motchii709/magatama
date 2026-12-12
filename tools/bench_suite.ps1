@@ -220,8 +220,9 @@ try {
                     $argsList.Add($mode)
                 }
 
-                $needsMtp    = ($mode -eq "mtp" -or $mode -eq "dfly")
-                $needsDflash = ($mode -eq "dflash" -or $mode -eq "dspark" -or $mode -eq "dfly")
+                $hasMtpFile  = (-not [string]::IsNullOrWhiteSpace($Mtp) -and (Test-Path -LiteralPath $Mtp))
+                $needsMtp    = ($mode -eq "mtp" -or $mode -eq "dfly" -or ($mode -eq "dspark" -and $hasMtpFile))
+                $needsDflash = ($mode -eq "dflash" -or $mode -eq "dfly" -or ($mode -eq "dspark" -and -not $hasMtpFile))
 
                 if (-not $skipReason -and $needsMtp) {
                     if (-not (Test-Path -LiteralPath $Mtp)) {

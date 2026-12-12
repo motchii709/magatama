@@ -209,8 +209,9 @@ __global__ void deltanet_conv_silu_batch_kernel(
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
     const size_t layer_off = (size_t)lin_idx * ((size_t)channels * 4);
-    const float* st_in  = d_dn_ptrs[2] + layer_off + (size_t)c * 4;
+    float*       st_in  = d_dn_ptrs[2] + layer_off + (size_t)c * 4;
     float*       st_out = d_dn_ptrs[3] + layer_off + (size_t)c * 4;
+    const bool ckpt_m0  = (M > 1 && st_in != st_out);
     float s0 = st_in[0], s1 = st_in[1], s2 = st_in[2], s3 = st_in[3];
     const half* cw = conv_w + c * 4;
     const float w0 = __half2float(__ldg(cw + 0));
@@ -223,6 +224,10 @@ __global__ void deltanet_conv_silu_batch_kernel(
         if (raw_qkv_save) raw_qkv_save[t * channels + c] = s3;
         float v = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
         qkv[t * channels + c] = v / (1.0f + expf(-v));
+        if (t == 0 && ckpt_m0) {
+            // Issue #70: Zero-replay per-position checkpointing (m=0 is always accepted)
+            st_in[0] = s0; st_in[1] = s1; st_in[2] = s2; st_in[3] = s3;
+        }
     }
     st_out[0] = s0; st_out[1] = s1; st_out[2] = s2; st_out[3] = s3;
 }
@@ -436,6 +441,14 @@ void deltanet_recurrence_gated_norm_batch_kernel(
         for (int r = 0; r < 32; ++r) {
             sr[r]  = fmaf(sk[i_base + r], delta, alpha * sr[r]);
             o_part = fmaf(sr[r], sq[i_base + r], o_part);
+        }
+        if (t == 0 && M > 1 && d_dn_ptrs[0] != d_dn_ptrs[1]) {
+            // Issue #70: Zero-replay per-position checkpointing (save post-m0 SSM state into in_bank)
+            float* Sh_ckpt = d_dn_ptrs[0] + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
+            #pragma unroll
+            for (int r = 0; r < 32; ++r) {
+                Sh_ckpt[(i_base + r) * 128 + j] = sr[r];
+            }
         }
         s_opart[p][j] = o_part;
         __syncthreads();

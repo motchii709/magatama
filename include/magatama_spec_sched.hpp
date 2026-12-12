@@ -198,13 +198,13 @@ struct DrafterCallbacks {
 
 struct VerifyLatencyTable {
     // Real measured GTX 1650 target verify latencies (milliseconds, signed int8x4 L1-MR + fused argmax + CUDA Graph)
-    // Calibrated against README measured timings (Issue #35)
-    double t_m1  = 21.43;
-    double t_m2  = 28.00;
-    double t_m4  = 39.73;
-    double t_m8  = 71.81;
-    double t_m16 = 124.45;
-    double deltanet_rollback_ms = 0.60; // Measured DeltaNet-only rollback (0ms with VRAM ping-pong)
+    // Calibrated against GTX 1650 sm_75 measured timings (Issue #70)
+    double t_m1  = 19.86;
+    double t_m2  = 21.62;
+    double t_m4  = 26.13;
+    double t_m8  = 50.46;
+    double t_m16 = 98.00;
+    double deltanet_rollback_ms = 0.05; // Zero-replay VRAM ping-pong m=0 checkpointing (Issue #70)
 
     double get(int32_t m) const noexcept {
         switch (m) {
@@ -251,7 +251,7 @@ struct DSparkConfig {
     // Empirical acceptance rate EMA & blending with margin-derived probability
     double ema_alpha = 0.15;
     double ema_blend_weight = 0.30;
-    double init_accept_rate = 0.70;
+    double init_accept_rate = 0.45;
 
     // Early-stop AR drafting when cumulative survival probability drops below this threshold
     double early_stop_survival = 0.15;
@@ -270,7 +270,7 @@ struct DSparkConfig {
 struct DFlyConfig {
     double ema_alpha = 0.20;
     double switch_hysteresis = 1.05;          // Require >= 5% higher score to switch
-    uint64_t explore_interval = 16;           // Probe inactive drafter every N rounds (0 = off)
+    uint64_t explore_interval = 32;           // Probe inactive drafter every N rounds (0 = off)
     int32_t long_ctx_threshold = 4096;        // Context pos where parallel DFlash gets a bonus
     double long_ctx_dflash_bonus = 1.06;      // Multiplier for DFlash at long context
     double high_accept_dflash_threshold = 2.5; // Recent avg accepted drafts favoring DFlash
@@ -282,8 +282,8 @@ struct DFlyConfig {
 
 struct SpecConfig {
     SpecMode mode = SpecMode::DSPARK;
-    int32_t mtp_m = 4;        // Fixed M for SpecMode::MTP (valid: 2, 4, 8)
-    int32_t dflash_m = 8;     // Fixed M for SpecMode::DFLASH (valid: 2, 4, 8, 16)
+    int32_t mtp_m = 2;        // Fixed M for SpecMode::MTP (valid: 2, 4, 8; M=2 minimizes AR draft overhead)
+    int32_t dflash_m = 4;     // Fixed M for SpecMode::DFLASH (valid: 2, 4, 8, 16)
     int32_t max_ctx = 65536;  // Target context ceiling
     int32_t eos_token = -1;   // < 0 disables EOS stopping
     DSparkConfig dspark;
@@ -660,12 +660,10 @@ public:
             }
         } else if (cfg_.mode == SpecMode::DSPARK) {
             used_dynamic_m = true;
-            if (dflash_.valid() && mtp_.valid()) {
-                active_drafter = (cfg_.dspark.max_m >= 8) ? &dflash_ : &mtp_;
+            if (mtp_.valid()) {
+                active_drafter = &mtp_;
             } else if (dflash_.valid()) {
                 active_drafter = &dflash_;
-            } else if (mtp_.valid()) {
-                active_drafter = &mtp_;
             }
         } else if (cfg_.mode == SpecMode::DFLY) {
             used_dynamic_m = true;
@@ -685,7 +683,19 @@ public:
         int32_t draft_max_m = chosen_m;
         if (used_dynamic_m) {
             const int32_t dspark_cap = snap_valid_m(cfg_.dspark.max_m, max_allowed_m);
-            draft_max_m = snap_valid_m((std::min)(dspark_cap, active_drafter->max_k + 1), 16);
+            // Issue #70: Adapt draft block size to empirical acceptance rate so DFlash doesn't burn
+            // bs=16 (~25ms) when DSpark immediately prunes verify width down to M=2/4, and MTP
+            // doesn't burn extra AR draft steps when acceptance is below 65%.
+            int32_t adaptive_cap = dspark_cap;
+            if (active_drafter->is_autoregressive) {
+                adaptive_cap = (ema_accept_rate_ >= 0.70) ? 4 : 2;
+            } else {
+                if (ema_accept_rate_ >= 0.78) adaptive_cap = 16;
+                else if (ema_accept_rate_ >= 0.55) adaptive_cap = 8;
+                else adaptive_cap = 4;
+            }
+            const int32_t eff_cap = (std::min)({dspark_cap, adaptive_cap, active_drafter->max_k + 1});
+            draft_max_m = snap_valid_m(eff_cap, 16);
         }
         const int32_t req_k = (std::max)(0, (std::min)(draft_max_m - 1, active_drafter->max_k));
 
@@ -1152,23 +1162,26 @@ private:
 
         ++dfly_rounds_;
 
-        // Warm-up: give both drafters at least 1 round before comparing
-        if (mtp_tracker_.rounds == 0) {
+        // Warm-up: give both drafters 2 rounds (round 0 absorbs graph capture/cold-start,
+        // round 1 seeds steady-state tps_ema cleanly before comparing)
+        if (mtp_tracker_.rounds < 2) {
             dfly_active_ = DrafterKind::MTP;
             return &mtp_;
         }
-        if (dflash_tracker_.rounds == 0) {
+        if (dflash_tracker_.rounds < 2) {
             dfly_active_ = DrafterKind::DFLASH;
             return &dflash_;
         }
 
-        // Periodic exploration probe to catch regime changes (code <-> prose)
+        // Periodic exploration probe to catch regime changes (code <-> prose),
+        // without mutating dfly_active_ and skipped if the inactive drafter is >20% slower.
         if (cfg_.dfly.explore_interval > 0
             && (dfly_rounds_ % cfg_.dfly.explore_interval) == 0) {
-            dfly_active_ = (dfly_active_ == DrafterKind::MTP)
-                ? DrafterKind::DFLASH
-                : DrafterKind::MTP;
-            return (dfly_active_ == DrafterKind::MTP) ? &mtp_ : &dflash_;
+            const double active_tps   = (dfly_active_ == DrafterKind::MTP) ? mtp_tracker_.tps_ema    : dflash_tracker_.tps_ema;
+            const double inactive_tps = (dfly_active_ == DrafterKind::MTP) ? dflash_tracker_.tps_ema : mtp_tracker_.tps_ema;
+            if (inactive_tps >= active_tps * 0.80) {
+                return (dfly_active_ == DrafterKind::MTP) ? &dflash_ : &mtp_;
+            }
         }
 
         // Compute context-, acceptance-, and confidence-adjusted effective tok/s scores
@@ -1294,7 +1307,7 @@ private:
             }
 
             const double a = (std::max)(0.01, (std::min)(1.0, cfg_.dfly.ema_alpha));
-            if (tracker->rounds == 0) {
+            if (tracker->rounds <= 1) {
                 tracker->tps_ema    = round_tps;
                 tracker->accept_ema = static_cast<double>(rep.n_accepted);
                 tracker->conf_ema   = mean_prob;
@@ -1321,7 +1334,7 @@ private:
     bool    unrecoverable_ = false;
 
     // Online DSpark & DFly estimators
-    double         ema_accept_rate_         = 0.70;
+    double         ema_accept_rate_         = 0.45;
     double         ema_ar_draft_ms_per_tok_ = 1.20;
     double         ema_block_draft_ms_      = 3.50;
     DrafterTracker mtp_tracker_;

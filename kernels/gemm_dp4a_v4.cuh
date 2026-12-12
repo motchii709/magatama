@@ -500,7 +500,7 @@ inline void launch_gemm_dp4a_v4(
             );
             break;
         }
-        case 2:  launch_l1(std::integral_constant<int,2>{}, std::integral_constant<int,8>{}); break;
+        case 2:  launch_l1_mr(std::integral_constant<int,2>{}, std::integral_constant<int,2>{},  std::integral_constant<int,8>{}); break;
         case 4:  launch_smem_mr(std::integral_constant<int,4>{}, std::integral_constant<int,4>{},  std::integral_constant<int,8>{}); break;
         case 8:  launch_l1_mr(std::integral_constant<int,4>{}, std::integral_constant<int,8>{},  std::integral_constant<int,4>{}); break;
         case 16: launch_l1_mr(std::integral_constant<int,4>{}, std::integral_constant<int,16>{}, std::integral_constant<int,2>{}); break;

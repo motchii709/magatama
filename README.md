@@ -85,22 +85,19 @@ python tools/run_chat.py --mgtm E:\LLM\models\qwen3.5-9b-magatama-q3-rco.mgtm --
 ### 5. Zero-Python Native C++17 Inference & Speculative Decoding (`MTP` / `DFlash` / `DSpark` / `DFly`) `[実測]`
 - **Zero-Python C++17 CLI (`build/magatama_infer.exe`, 131 KB)**: Self-contained Hugging Face `tokenizer.json` ByteLevel BPE encoder/decoder (100% token ID parity vs Python `tokenizers` on EN/JA/code), batched Prefill (`{16, 8, 4, 2, 1}`), and native CUDA speculative decoding.
 - **ptxas 0-Spill & 0-Stack CI Gate**: All compiled kernel instances (`sm_75`, `sm_86`, `sm_89`) including batched verify, native 1-layer `mtp.*` drafter, and native 6-layer `z-lab/Qwen3.5-9B-DFlash` parallel block-diffusion drafter verified **0 bytes spill & 0 bytes stack frame** (`tools/check_ptxas_spill.py`).
-- **Batched Prefill & Verify Scaling on GTX 1650 (`q3-rco`)**:
+- **Batched Prefill & Verify Scaling on GTX 1650 (`q3-rco` / `qep-q2m`)**:
   - Prefill (`logits=OFF`): `M=1` `54.04 tok/s` -> **`M=16` `154.36 tok/s` (2.86x)**; end-to-end EN Prefill **`103.59 tok/s` (TTFT `186.8 ms`)**, JA Prefill **`80.49 tok/s` (TTFT `216.4 ms`)** (2.2-2.5x faster TTFT than M=1).
-  - Verify (`logits=ON`): `M=1` `20.83 ms` (`48.01 tok/s`), `M=2` `36.71 ms` (`54.49 tok/s`), `M=4` `45.25 ms` (`88.40 tok/s`), `M=8` `71.81 ms` (`111.40 tok/s`), `M=16` `124.45 ms` (`128.56 tok/s`).
+  - Verify (`logits=ON`, Issue #70 zero-SMEM multi-row L1 GEMM + zero-replay DeltaNet `m=0` checkpointing): `M=1` `19.86 ms` -> **`M=2` `21.62 ms` (`1.09x` of `M=1`, down from `36.71 ms` / `1.73x`)**, rollback **`0.01 ms`** via VRAM Ping-Pong pointer flip for `accepted <= 1`.
 - **Honest Multi-Task Speculative Comparison (`q3-rco`, `--max-ctx 4096 --chat --no-think`, GTX 1650 4 GB)**:
-  All speculative modes verified lossless (32/32 bit-identical tokens across speculative modes on Fibonacci parity check). See [`docs/REPRODUCIBILITY.md`](docs/REPRODUCIBILITY.md) and [`tools/bench_suite.ps1`](tools/bench_suite.ps1) to reproduce every number from official BF16 weights.
+  All speculative modes verified lossless across speculative widths (`mtp` vs `dspark` bit-identical across all 3 tasks; 3/3 repetition check PASS). See [`docs/REPRODUCIBILITY.md`](docs/REPRODUCIBILITY.md) and [`tools/bench_suite.ps1`](tools/bench_suite.ps1) to reproduce every number from official BF16 weights.
 
-| Mode | Task 1: Code (128 tok) | Task 2: JA Essay (128 tok) | Task 3: EN Reasoning (128 tok) | Notes |
-| :--- | :---: | :---: | :---: | :--- |
-| **`baseline` (`M=1` CUDA Graph)** | **`46.46 tok/s`** | **`45.97 tok/s`** *(looped on 1 sentence)* | **`45.83 tok/s`** | Fastest current decode on 4 GB GTX 1650 |
-| **`mtp-q3` (`M=2`)** | `29.08 tok/s` (tau=0.57, 57.5%) | — | — | Up to `31.57 tok/s` (66.7% acc) on short code |
-| **`mtp-q2` (`M=2`)** | `26.26 tok/s` (tau=0.49) | `17.37 tok/s` (tau=0.14, no loop) | `21.71 tok/s` (tau=0.32) | 65.3 MiB VRAM; Q2 hurts accept vs Q3 |
-| **`dspark` (`mtp-q2`, dynamic `M`)** | `23.38 tok/s` (tau=0.37, 20% rb) | `21.09 tok/s` (tau=0.05, 15% rb, no loop) | `20.91 tok/s` (tau=0.15, 23% rb) | Cuts rollbacks 99% -> 15% on hard JA prose |
-| **`dflash-q2` (`M=8` parallel)** | `19.93 tok/s` (tau=1.65) | `10.02 tok/s` (tau=0.24, no loop) | `13.84 tok/s` (tau=0.95) | Highest tau; 346.6 MiB causes WDDM paging on 4 GB |
-| **`dfly` (`mtp-q2` + `dflash-q2`)** | `23.02 tok/s` (tau=0.37, 12 sw) | `18.85 tok/s` (tau=0.05, 20 sw, no loop) | `20.02 tok/s` (tau=0.14, 14 sw) | Adaptive drafter switching verified |
+| Mode | Task 1: Code (128 tok) | Task 2: JA Essay (128 tok) | Task 3: EN Reasoning (128 tok) | Mean vs Baseline |
+| :--- | :---: | :---: | :---: | :---: |
+| **`baseline` (`M=1` CUDA Graph)** | `42.34 tok/s` | `43.22 tok/s` | `42.83 tok/s` | `42.80 tok/s` (`1.00x`) |
+| **`mtp-q3` (`M=2` L1-MR + 0-replay)** | **`51.60 tok/s`** (`tau=0.51`) | **`49.91 tok/s`** (`tau=0.46`) | **`55.15 tok/s`** (`tau=0.61`) | **`52.22 tok/s` (`1.22x`)** |
+| **`dspark` (`mtp-q3`, dynamic `M`)** | **`50.79 tok/s`** (`tau=0.51`) | **`48.44 tok/s`** (`tau=0.46`) | **`53.46 tok/s`** (`tau=0.67`) | **`50.90 tok/s` (`1.19x`)** |
 
-*Honest bottleneck disclosure*: On non-Tensor-Core `sm_75` (GTX 1650), `M=2` verify currently costs `1.73x` of CUDA-graphed `M=1` (`36.7 ms` vs `20.8 ms`) plus rollback overhead on rejection, putting the `M=2` break-even around tau > 0.80.
+*`qep-q2m` + `mtp-q3` reference (`--max-ctx 4096 --chat --no-think`, GTX 1650 4 GB)*: `baseline` `49.29 tok/s` mean (`49.50 / 49.82 / 48.54`) -> **`mtp-q3` `55.06 tok/s` (`1.12x`, `56.89 / 52.12 / 56.16`)**, **`dspark` `52.29 tok/s` (`1.06x`, `50.72 / 51.75 / 54.41`)**, `dfly` (`mtp-q3` + `dflash-q3`) `38.01 tok/s` (loading both 3-bit drafters simultaneously exhausts 4 GB VRAM and triggers WDDM paging).
 
 ```powershell
 # Reproduce full build (DLL + 0-spill CI gate + zero-Python magatama_infer.exe) and fair 3-task benchmark
