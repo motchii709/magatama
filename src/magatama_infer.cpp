@@ -1047,6 +1047,7 @@ int main(int argc, char** argv) {
     std::string mode_str    = "baseline";
     std::string mtp_path    = getenv_str("MAGATAMA_MTP");
     std::string dflash_path = getenv_str("MAGATAMA_DFLASH");
+    std::string eagle3_path = getenv_str("MAGATAMA_EAGLE3");
     int32_t verify_m   = 0;
     int32_t max_tokens = 128;
     int32_t max_ctx    = 4096;
@@ -1085,6 +1086,8 @@ int main(int argc, char** argv) {
             mtp_path = args[++i];
         } else if (a == "--dflash" && i + 1 < args.size()) {
             dflash_path = args[++i];
+        } else if (a == "--eagle3" && i + 1 < args.size()) {
+            eagle3_path = args[++i];
         } else if (a == "--verify-m" && i + 1 < args.size()) {
             const std::string& val = args[++i];
             char* endp = nullptr; errno = 0;
@@ -1200,8 +1203,9 @@ int main(int argc, char** argv) {
     else if (mode_str == "dspark")   spec_mode = magatama::SpecMode::DSPARK;
     else if (mode_str == "dfly")     spec_mode = magatama::SpecMode::DFLY;
     else if (mode_str == "suffix")   spec_mode = magatama::SpecMode::SUFFIX;
+    else if (mode_str == "eagle3")   spec_mode = magatama::SpecMode::EAGLE3;
     else {
-        std::fprintf(stderr, "[ERROR] Unknown --mode: %s (expected baseline|mtp|dflash|dspark|dfly)\n", mode_str.c_str());
+        std::fprintf(stderr, "[ERROR] Unknown --mode: %s (expected baseline|mtp|dflash|dspark|dfly|suffix|eagle3)\n", mode_str.c_str());
         return 1;
     }
 
@@ -1315,19 +1319,28 @@ int main(int argc, char** argv) {
     // Load native speculative drafter(s) according to --mode
     void* mtp_handle    = nullptr;
     void* dflash_handle = nullptr;
+    void* eagle3_handle = nullptr;
     auto cleanup_all = [&]() {
+        if (eagle3_handle) { magatama_eagle3_free(eagle3_handle); eagle3_handle = nullptr; }
         if (dflash_handle) { magatama_dflash_free(dflash_handle); dflash_handle = nullptr; }
         if (mtp_handle)    { magatama_mtp_free(mtp_handle);       mtp_handle    = nullptr; }
         if (handle)        { magatama_model_free(handle);         handle        = nullptr; }
     };
 
+    const bool want_eagle3 = (spec_mode == magatama::SpecMode::EAGLE3)
+                          || (spec_mode == magatama::SpecMode::DSPARK && !eagle3_path.empty());
     const bool want_mtp = (spec_mode == magatama::SpecMode::MTP)
                        || (spec_mode == magatama::SpecMode::DFLY)
-                       || (spec_mode == magatama::SpecMode::DSPARK && (!mtp_path.empty() || dflash_path.empty()));
+                       || (spec_mode == magatama::SpecMode::DSPARK && !want_eagle3 && (!mtp_path.empty() || dflash_path.empty()));
     const bool want_dflash = (spec_mode == magatama::SpecMode::DFLASH)
                           || (spec_mode == magatama::SpecMode::DFLY)
-                          || (spec_mode == magatama::SpecMode::DSPARK && !dflash_path.empty());
+                          || (spec_mode == magatama::SpecMode::DSPARK && !want_eagle3 && !dflash_path.empty());
 
+    if (want_eagle3 && eagle3_path.empty()) {
+        std::fprintf(stderr, "[ERROR] --mode %s requires --eagle3 <path> (or MAGATAMA_EAGLE3 env var)\n", mode_str.c_str());
+        cleanup_all();
+        return 1;
+    }
     if (want_mtp && mtp_path.empty()) {
         std::fprintf(stderr, "[ERROR] --mode %s requires --mtp <path> (or MAGATAMA_MTP env var)\n", mode_str.c_str());
         cleanup_all();
@@ -1339,6 +1352,23 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (want_eagle3) {
+        auto t_e0 = Clock::now();
+        rc = magatama_eagle3_load(handle, eagle3_path.c_str(), max_ctx, &eagle3_handle);
+        double e_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_e0).count();
+        if (rc != 0 || !eagle3_handle) {
+            std::fprintf(stderr, "[ERROR] magatama_eagle3_load failed (%s, rc=%d)\n", eagle3_path.c_str(), rc);
+            cleanup_all();
+            return 1;
+        }
+        int32_t e_taps[3] = {2, 16, 29};
+        int32_t e_h = 0, e_v = 0;
+        uint64_t e_bytes = 0;
+        magatama_eagle3_get_info(eagle3_handle, e_taps, &e_h, &e_v, &e_bytes);
+        std::printf("[LOADED] EAGLE-3 drafter=%s (H=%d, draft_vocab=%d, taps=[%d,%d,%d], VRAM=%.1f MiB, %.1f ms)\n",
+                    eagle3_path.c_str(), e_h, e_v, e_taps[0], e_taps[1], e_taps[2],
+                    (double)e_bytes / 1048576.0, e_ms);
+    }
     if (want_mtp) {
         auto t_m0 = Clock::now();
         rc = magatama_mtp_load(handle, mtp_path.c_str(), max_ctx, &mtp_handle);
@@ -1363,7 +1393,11 @@ int main(int argc, char** argv) {
     }
 
     // Configure target hidden-state tap layers BEFORE prefill
-    if (mtp_handle && dflash_handle) {
+    if (eagle3_handle) {
+        int32_t e_taps[3] = {2, 16, 29};
+        magatama_eagle3_get_info(eagle3_handle, e_taps, nullptr, nullptr, nullptr);
+        rc = magatama_model_set_tap_layers(handle, e_taps, 3);
+    } else if (mtp_handle && dflash_handle) {
         static const int32_t kTaps9[9] = {1, 5, 9, 13, 17, 21, 25, 29, 31};
         rc = magatama_model_set_tap_layers(handle, kTaps9, 9);
     } else if (dflash_handle) {
@@ -1770,9 +1804,10 @@ int main(int argc, char** argv) {
             void* target = nullptr;
             void* mtp    = nullptr;
             void* dflash = nullptr;
+            void* eagle3 = nullptr;
             int32_t max_ctx = 4096;
             int32_t mtp_saved_kv_pos = 0;
-        } rt{handle, mtp_handle, dflash_handle, max_ctx, 0};
+        } rt{handle, mtp_handle, dflash_handle, eagle3_handle, max_ctx, 0};
 
         magatama::TargetCallbacks target_cb;
         target_cb.handle = handle;
@@ -1789,7 +1824,31 @@ int main(int argc, char** argv) {
         target_cb.rollback_deltanet = magatama_model_rollback_deltanet;
 
         magatama::DrafterCallbacks mtp_cb;
-        if (mtp_handle) {
+        if (eagle3_handle) {
+            mtp_cb.kind = magatama::DrafterKind::MTP;
+            mtp_cb.user_data = &rt;
+            mtp_cb.max_k = 7;
+            mtp_cb.is_autoregressive = true;
+            mtp_cb.draft_block = [](void* ud, const magatama::DraftRequest& req, magatama::DraftOutput* out) -> int32_t {
+                auto* r = static_cast<SpecRuntime*>(ud);
+                r->mtp_saved_kv_pos = magatama_eagle3_get_kv_pos(r->eagle3);
+                float dms = 0.0f;
+                int32_t err = magatama_eagle3_draft(
+                    r->target, r->eagle3,
+                    req.last_token, req.pos, req.tap_row_idx, req.max_draft_tokens,
+                    out->tokens, out->margins, &dms
+                );
+                if (err != 0) return err;
+                out->count = req.max_draft_tokens;
+                out->has_margins = true;
+                out->draft_ms = dms;
+                return 0;
+            };
+            mtp_cb.on_commit = [](void* ud, int32_t, int32_t n_emitted, int32_t, int32_t, int32_t, int32_t) {
+                auto* r = static_cast<SpecRuntime*>(ud);
+                magatama_eagle3_sync_kv_pos(r->eagle3, r->mtp_saved_kv_pos + n_emitted);
+            };
+        } else if (mtp_handle) {
             mtp_cb.kind = magatama::DrafterKind::MTP;
             mtp_cb.user_data = &rt;
             mtp_cb.max_k = 7;
@@ -1864,6 +1923,7 @@ int main(int argc, char** argv) {
         cfg.eos_token = primary_eos_id;
         if (verify_m > 0) {
             cfg.mtp_m    = verify_m;
+            cfg.eagle3_m = verify_m;
             cfg.dflash_m = verify_m;
         }
 

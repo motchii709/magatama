@@ -237,6 +237,36 @@ MGTM_API int32_t magatama_dflash_warmup(
     int32_t has_margins
 );
 
+// Native CUDA EAGLE-3 Compatible Drafter (3-layer hidden tap + Top-K draft vocab + d2t)
+MGTM_API int32_t magatama_eagle3_load(
+    void* target_handle,
+    const char* eagle3_mgtm_path,
+    int32_t max_ctx,
+    void** out_eagle3_handle
+);
+MGTM_API void magatama_eagle3_free(void* eagle3_handle);
+MGTM_API int32_t magatama_eagle3_reset(void* eagle3_handle);
+MGTM_API int32_t magatama_eagle3_sync_kv_pos(void* eagle3_handle, int32_t kv_len);
+MGTM_API int32_t magatama_eagle3_get_kv_pos(void* eagle3_handle);
+MGTM_API int32_t magatama_eagle3_get_info(
+    void* eagle3_handle,
+    int32_t* out_tap_layers_3,
+    int32_t* out_draft_hidden,
+    int32_t* out_draft_vocab,
+    uint64_t* out_vram_bytes
+);
+MGTM_API int32_t magatama_eagle3_draft(
+    void* target_handle,
+    void* eagle3_handle,
+    int32_t last_token,
+    int32_t pos,
+    int32_t tap_row_idx,
+    int32_t num_drafts,
+    int32_t* out_draft_tokens,
+    float* out_draft_margins,
+    float* out_draft_ms
+);
+
 #ifdef __cplusplus
 }
 #endif

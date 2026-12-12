@@ -1,0 +1,669 @@
+// Native CUDA EAGLE-3 Compatible Drafter implementation (included by src/magatama_model.cu).
+// Supports standard HuggingFace / SpecForge EAGLE-3 checkpoints (3-layer hidden tap + 1-layer
+// midlayer + Top-K Draft Vocab lm_head + d2t mapping) as well as compact custom heads
+// (e.g. draft_hidden=1024/2048, draft_vocab=16384/32000) with Q8_64 KV cache & CUDA Graphs.
+
+#pragma once
+
+#include "../kernels/eagle3_kernels.cuh"
+
+namespace magatama {
+
+struct Eagle3Drafter {
+    int device_id = 0;
+    int max_ctx = 4096;
+    int kv_len = 0;
+
+    // Architecture parameters (parsed from .mgtm meta_json + tensor shapes)
+    int target_hidden = Qwen35Model::HIDDEN;
+    int draft_hidden = Qwen35Model::HIDDEN;
+    int num_q_heads = 16;
+    int num_kv_heads = 4;
+    int head_dim = 128;
+    int inter_size = 4096;
+    int draft_vocab_size = 0; // 0 => share target lm_head (requires draft_hidden == target_hidden)
+    int rotary_dim = 128;
+    float rope_theta = 10000000.0f;
+    float rms_eps = 1e-6f;
+    int gemma_norm = 0;
+    int32_t tap_layers[3] = { 2, 16, 29 };
+
+    uint8_t* d_vram_slab = nullptr;
+    uint64_t vram_slab_bytes = 0;
+
+    // Weights inside d_vram_slab
+    QuantLinear fc;                              // [draft_hidden, 3 * target_hidden]
+    QuantLinear embed_proj;                      // optional [draft_hidden, target_hidden]
+    const half* input_layernorm = nullptr;       // [draft_hidden]
+    const half* hidden_norm = nullptr;           // [draft_hidden]
+    QuantLinear q_proj;                          // [num_q_heads * head_dim, 2 * draft_hidden]
+    QuantLinear k_proj;                          // [num_kv_heads * head_dim, 2 * draft_hidden]
+    QuantLinear v_proj;                          // [num_kv_heads * head_dim, 2 * draft_hidden]
+    QuantLinear o_proj;                          // [draft_hidden, num_q_heads * head_dim]
+    const half* q_norm = nullptr;                // optional [head_dim]
+    const half* k_norm = nullptr;                // optional [head_dim]
+    const half* post_attn_layernorm = nullptr;   // [draft_hidden]
+    QuantLinear gate_proj;                       // [inter_size, draft_hidden]
+    QuantLinear up_proj;                         // [inter_size, draft_hidden]
+    QuantLinear down_proj;                       // [draft_hidden, inter_size]
+    const half* norm = nullptr;                  // [draft_hidden]
+    QuantLinear lm_head;                         // optional [draft_vocab_size, draft_hidden]
+    const int32_t* d_d2t = nullptr;              // optional [draft_vocab_size]
+
+    // 1-layer Q8_64 KV cache
+    int8_t* d_kv_slab = nullptr;
+    int8_t* d_k_cache = nullptr;
+    int8_t* d_v_cache = nullptr;
+    half*   d_kv_scale_slab = nullptr;
+    half*   d_k_scale = nullptr;
+    half*   d_v_scale = nullptr;
+
+    // Small dedicated scratch (~48 KiB)
+    float*   d_emb_raw = nullptr;      // [target_hidden]
+    float*   d_emb     = nullptr;      // [draft_hidden]
+    float*   d_hid     = nullptr;      // [draft_hidden]
+    float*   d_out_margin = nullptr;   // [1]
+    float*   h_margin_pin = nullptr;   // [1]
+    int32_t* d_pos_pair = nullptr;     // [2]: {rope_pos, cache_pos}
+    int32_t* h_pos_pair_pin = nullptr; // [2]
+
+    // Cached CUDA Graphs for 1-step EAGLE-3 draft: [0]=no margin, [1]=with margin
+    cudaGraphExec_t graph_exec[2] = { nullptr, nullptr };
+    bool            graph_failed[2] = { false, false };
+
+    cudaEvent_t ev0 = nullptr;
+    cudaEvent_t ev1 = nullptr;
+};
+
+static inline bool e3_parse_json_int(const std::string& js, const char* key, int& out_val) {
+    std::string pat = std::string("\"") + key + "\"";
+    size_t p = js.find(pat);
+    if (p == std::string::npos) return false;
+    p = js.find(':', p + pat.size());
+    if (p == std::string::npos) return false;
+    ++p;
+    while (p < js.size() && (js[p] == ' ' || js[p] == '\t')) ++p;
+    char* endp = nullptr;
+    long v = std::strtol(js.c_str() + p, &endp, 10);
+    if (endp == js.c_str() + p) return false;
+    out_val = static_cast<int>(v);
+    return true;
+}
+
+static inline bool e3_parse_json_float(const std::string& js, const char* key, float& out_val) {
+    std::string pat = std::string("\"") + key + "\"";
+    size_t p = js.find(pat);
+    if (p == std::string::npos) return false;
+    p = js.find(':', p + pat.size());
+    if (p == std::string::npos) return false;
+    ++p;
+    while (p < js.size() && (js[p] == ' ' || js[p] == '\t')) ++p;
+    char* endp = nullptr;
+    float v = std::strtof(js.c_str() + p, &endp);
+    if (endp == js.c_str() + p) return false;
+    out_val = v;
+    return true;
+}
+
+static inline bool e3_parse_json_bool(const std::string& js, const char* key, int& out_val) {
+    std::string pat = std::string("\"") + key + "\"";
+    size_t p = js.find(pat);
+    if (p == std::string::npos) return false;
+    p = js.find(':', p + pat.size());
+    if (p == std::string::npos) return false;
+    ++p;
+    while (p < js.size() && (js[p] == ' ' || js[p] == '\t')) ++p;
+    if (js.compare(p, 4, "true") == 0) { out_val = 1; return true; }
+    if (js.compare(p, 5, "false") == 0) { out_val = 0; return true; }
+    return false;
+}
+
+static inline void e3_parse_tap_layers(const std::string& js, int32_t out_taps[3]) {
+    const std::string pat = "\"tap_layers\"";
+    size_t p = js.find(pat);
+    if (p == std::string::npos) return;
+    p = js.find('[', p + pat.size());
+    if (p == std::string::npos) return;
+    ++p;
+    int idx = 0;
+    while (p < js.size() && js[p] != ']' && idx < 3) {
+        while (p < js.size() && (js[p] == ' ' || js[p] == ',' || js[p] == '\t')) ++p;
+        char* endp = nullptr;
+        long v = std::strtol(js.c_str() + p, &endp, 10);
+        if (endp == js.c_str() + p) break;
+        out_taps[idx++] = static_cast<int32_t>(v);
+        p = static_cast<size_t>(endp - js.c_str());
+    }
+}
+
+static inline void launch_e3_concat3_quant(
+    Qwen35Model* target, const float* h0, const float* h1, const float* h2, int G
+) {
+    if (G == 64) {
+        eagle3_concat3_quant_kernel<64><<<1, 256, 0, target->stream>>>(
+            h0, h1, h2, reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s, Qwen35Model::HIDDEN
+        );
+    } else {
+        eagle3_concat3_quant_kernel<128><<<1, 256, 0, target->stream>>>(
+            h0, h1, h2, reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s, Qwen35Model::HIDDEN
+        );
+    }
+}
+
+static inline void launch_e3_dual_norm_concat_quant(
+    Qwen35Model* target, const Eagle3Drafter* e3,
+    const float* d_emb, const float* d_hid, int G
+) {
+    if (G == 64) {
+        eagle3_dual_norm_concat_quant_kernel<64><<<1, 256, 0, target->stream>>>(
+            d_emb, d_hid, e3->input_layernorm, e3->hidden_norm,
+            reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s,
+            e3->draft_hidden, e3->rms_eps, e3->gemma_norm
+        );
+    } else {
+        eagle3_dual_norm_concat_quant_kernel<128><<<1, 256, 0, target->stream>>>(
+            d_emb, d_hid, e3->input_layernorm, e3->hidden_norm,
+            reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s,
+            e3->draft_hidden, e3->rms_eps, e3->gemma_norm
+        );
+    }
+}
+
+static inline void launch_e3_rmsnorm_quant(
+    Qwen35Model* target, const Eagle3Drafter* e3,
+    float* d_x, const float* add_src, const half* w, float* y_fp32, int G
+) {
+    if (G == 64) {
+        eagle3_rmsnorm_quant_kernel<64><<<1, 256, 0, target->stream>>>(
+            d_x, add_src, w, y_fp32,
+            reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s,
+            e3->draft_hidden, e3->rms_eps, e3->gemma_norm
+        );
+    } else {
+        eagle3_rmsnorm_quant_kernel<128><<<1, 256, 0, target->stream>>>(
+            d_x, add_src, w, y_fp32,
+            reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s,
+            e3->draft_hidden, e3->rms_eps, e3->gemma_norm
+        );
+    }
+}
+
+} // namespace magatama
+
+extern "C" {
+
+MGTM_API void magatama_eagle3_free(void* eagle3_handle) {
+    using namespace magatama;
+    if (!eagle3_handle) return;
+    auto* e3 = static_cast<Eagle3Drafter*>(eagle3_handle);
+    cudaSetDevice(e3->device_id);
+    for (int i = 0; i < 2; ++i) {
+        if (e3->graph_exec[i]) cudaGraphExecDestroy(e3->graph_exec[i]);
+    }
+    if (e3->ev0) cudaEventDestroy(e3->ev0);
+    if (e3->ev1) cudaEventDestroy(e3->ev1);
+    if (e3->d_vram_slab) cudaFree(e3->d_vram_slab);
+    if (e3->d_kv_slab) cudaFree(e3->d_kv_slab);
+    if (e3->d_kv_scale_slab) cudaFree(e3->d_kv_scale_slab);
+    if (e3->d_emb_raw) cudaFree(e3->d_emb_raw);
+    if (e3->d_emb) cudaFree(e3->d_emb);
+    if (e3->d_hid) cudaFree(e3->d_hid);
+    if (e3->d_out_margin) cudaFree(e3->d_out_margin);
+    if (e3->h_margin_pin) cudaFreeHost(e3->h_margin_pin);
+    if (e3->d_pos_pair) cudaFree(e3->d_pos_pair);
+    if (e3->h_pos_pair_pin) cudaFreeHost(e3->h_pos_pair_pin);
+    delete e3;
+}
+
+MGTM_API int32_t magatama_eagle3_reset(void* eagle3_handle) {
+    using namespace magatama;
+    if (!eagle3_handle) return -1;
+    auto* e3 = static_cast<Eagle3Drafter*>(eagle3_handle);
+    e3->kv_len = 0;
+    return 0;
+}
+
+MGTM_API int32_t magatama_eagle3_sync_kv_pos(void* eagle3_handle, int32_t kv_len) {
+    using namespace magatama;
+    if (!eagle3_handle) return -1;
+    auto* e3 = static_cast<Eagle3Drafter*>(eagle3_handle);
+    if (kv_len < 0) kv_len = 0;
+    if (kv_len > e3->max_ctx) kv_len = e3->max_ctx;
+    e3->kv_len = kv_len;
+    return 0;
+}
+
+MGTM_API int32_t magatama_eagle3_get_kv_pos(void* eagle3_handle) {
+    using namespace magatama;
+    if (!eagle3_handle) return -1;
+    return static_cast<Eagle3Drafter*>(eagle3_handle)->kv_len;
+}
+
+MGTM_API int32_t magatama_eagle3_get_info(
+    void* eagle3_handle,
+    int32_t* out_tap_layers_3,
+    int32_t* out_draft_hidden,
+    int32_t* out_draft_vocab,
+    uint64_t* out_vram_bytes
+) {
+    using namespace magatama;
+    if (!eagle3_handle) return -1;
+    auto* e3 = static_cast<Eagle3Drafter*>(eagle3_handle);
+    if (out_tap_layers_3) {
+        out_tap_layers_3[0] = e3->tap_layers[0];
+        out_tap_layers_3[1] = e3->tap_layers[1];
+        out_tap_layers_3[2] = e3->tap_layers[2];
+    }
+    if (out_draft_hidden) *out_draft_hidden = e3->draft_hidden;
+    if (out_draft_vocab)  *out_draft_vocab  = e3->draft_vocab_size;
+    if (out_vram_bytes)   *out_vram_bytes   = e3->vram_slab_bytes;
+    return 0;
+}
+
+MGTM_API int32_t magatama_eagle3_load(
+    void* target_handle,
+    const char* eagle3_mgtm_path,
+    int32_t max_ctx,
+    void** out_eagle3_handle
+) {
+    using namespace magatama;
+    if (!target_handle || !eagle3_mgtm_path || !out_eagle3_handle) return -1;
+    if (max_ctx <= 0) return -2;
+
+    auto* target = static_cast<Qwen35Model*>(target_handle);
+    if (max_ctx > target->max_ctx) max_ctx = target->max_ctx;
+
+    FILE* fp = std::fopen(eagle3_mgtm_path, "rb");
+    if (!fp) return -3;
+
+    MgtmHeaderRaw hdr{};
+    if (std::fread(&hdr, sizeof(hdr), 1, fp) != 1) { std::fclose(fp); return -4; }
+    if (std::memcmp(hdr.magic, "MGTM\0\0\0\0", 8) != 0 || hdr.version != 1) {
+        std::fclose(fp);
+        return -5;
+    }
+    if (hdr.tensor_count == 0 || hdr.tensor_count > 512) { std::fclose(fp); return -6; }
+
+    // Read meta_json
+    std::string meta_json;
+    if (hdr.meta_size > 0 && hdr.meta_size <= 65536) {
+        meta_json.resize(static_cast<size_t>(hdr.meta_size));
+        if (mgtm_fseek64(fp, hdr.meta_offset, SEEK_SET) != 0 ||
+            std::fread(&meta_json[0], 1, meta_json.size(), fp) != meta_json.size()) {
+            std::fclose(fp);
+            return -7;
+        }
+    }
+
+    std::vector<MgtmTensorDescRaw> descs(hdr.tensor_count);
+    if (mgtm_fseek64(fp, hdr.dir_offset, SEEK_SET) != 0 ||
+        std::fread(descs.data(), sizeof(MgtmTensorDescRaw), hdr.tensor_count, fp) != hdr.tensor_count) {
+        std::fclose(fp);
+        return -7;
+    }
+
+    std::vector<char> strtab(hdr.strtab_size + 1, 0);
+    if (mgtm_fseek64(fp, hdr.strtab_offset, SEEK_SET) != 0 ||
+        std::fread(strtab.data(), 1, hdr.strtab_size, fp) != hdr.strtab_size) {
+        std::fclose(fp);
+        return -8;
+    }
+
+    auto* e3 = new Eagle3Drafter();
+    e3->device_id = target->device_id;
+    e3->max_ctx = max_ctx;
+    e3->vram_slab_bytes = hdr.vram_size;
+
+    // Parse optional architecture metadata
+    e3_parse_json_int(meta_json, "head_dim", e3->head_dim);
+    e3_parse_json_int(meta_json, "rotary_dim", e3->rotary_dim);
+    e3_parse_json_float(meta_json, "rope_theta", e3->rope_theta);
+    e3_parse_json_float(meta_json, "rms_eps", e3->rms_eps);
+    e3_parse_json_bool(meta_json, "gemma_norm", e3->gemma_norm);
+    e3_parse_tap_layers(meta_json, e3->tap_layers);
+
+    cudaSetDevice(e3->device_id);
+    if (cudaMalloc(&e3->d_vram_slab, static_cast<size_t>(hdr.vram_size)) != cudaSuccess) {
+        std::fclose(fp);
+        delete e3;
+        return -9;
+    }
+
+    // Stream VRAM slab from disk -> GPU
+    const size_t chunk_sz = 16 * 1024 * 1024;
+    void* h_stage = nullptr;
+    if (cudaMallocHost(&h_stage, chunk_sz) != cudaSuccess) {
+        std::fclose(fp);
+        magatama_eagle3_free(e3);
+        return -10;
+    }
+    if (mgtm_fseek64(fp, hdr.vram_offset, SEEK_SET) != 0) {
+        cudaFreeHost(h_stage);
+        std::fclose(fp);
+        magatama_eagle3_free(e3);
+        return -11;
+    }
+    uint64_t rem = hdr.vram_size;
+    uint64_t done = 0;
+    while (rem > 0) {
+        size_t n = static_cast<size_t>(std::min<uint64_t>(rem, chunk_sz));
+        if (std::fread(h_stage, 1, n, fp) != n) {
+            cudaFreeHost(h_stage);
+            std::fclose(fp);
+            magatama_eagle3_free(e3);
+            return -12;
+        }
+        if (cudaMemcpy(e3->d_vram_slab + done, h_stage, n, cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaFreeHost(h_stage);
+            std::fclose(fp);
+            magatama_eagle3_free(e3);
+            return -13;
+        }
+        done += n;
+        rem -= n;
+    }
+    cudaFreeHost(h_stage);
+    std::fclose(fp);
+
+    // Resolve tensors
+    for (uint32_t i = 0; i < hdr.tensor_count; ++i) {
+        const auto& d = descs[i];
+        if (d.name_offset + d.name_len > hdr.strtab_size) continue;
+        std::string name(strtab.data() + d.name_offset, d.name_len);
+        if (d.data_offset < hdr.vram_offset || d.data_offset >= hdr.vram_offset + hdr.vram_size) continue;
+        const uint8_t* ptr = e3->d_vram_slab + (d.data_offset - hdr.vram_offset);
+        int N = static_cast<int>(d.shape[0]);
+        int K = (d.ndim >= 2) ? static_cast<int>(d.shape[1]) : 1;
+
+        if (name == "fc.weight") {
+            e3->fc = make_quant_linear(ptr, d.dtype, N, K);
+            e3->draft_hidden = N;
+            e3->target_hidden = K / 3;
+        } else if (name == "embed_proj.weight") {
+            e3->embed_proj = make_quant_linear(ptr, d.dtype, N, K);
+        } else if (name == "midlayer.input_layernorm.weight") {
+            e3->input_layernorm = reinterpret_cast<const half*>(ptr);
+        } else if (name == "midlayer.hidden_norm.weight") {
+            e3->hidden_norm = reinterpret_cast<const half*>(ptr);
+        } else if (name == "midlayer.self_attn.q_proj.weight") {
+            e3->q_proj = make_quant_linear(ptr, d.dtype, N, K);
+        } else if (name == "midlayer.self_attn.k_proj.weight") {
+            e3->k_proj = make_quant_linear(ptr, d.dtype, N, K);
+        } else if (name == "midlayer.self_attn.v_proj.weight") {
+            e3->v_proj = make_quant_linear(ptr, d.dtype, N, K);
+        } else if (name == "midlayer.self_attn.o_proj.weight") {
+            e3->o_proj = make_quant_linear(ptr, d.dtype, N, K);
+        } else if (name == "midlayer.self_attn.q_norm.weight") {
+            e3->q_norm = reinterpret_cast<const half*>(ptr);
+        } else if (name == "midlayer.self_attn.k_norm.weight") {
+            e3->k_norm = reinterpret_cast<const half*>(ptr);
+        } else if (name == "midlayer.post_attention_layernorm.weight") {
+            e3->post_attn_layernorm = reinterpret_cast<const half*>(ptr);
+        } else if (name == "midlayer.mlp.gate_proj.weight") {
+            e3->gate_proj = make_quant_linear(ptr, d.dtype, N, K);
+            e3->inter_size = N;
+        } else if (name == "midlayer.mlp.up_proj.weight") {
+            e3->up_proj = make_quant_linear(ptr, d.dtype, N, K);
+        } else if (name == "midlayer.mlp.down_proj.weight") {
+            e3->down_proj = make_quant_linear(ptr, d.dtype, N, K);
+        } else if (name == "norm.weight") {
+            e3->norm = reinterpret_cast<const half*>(ptr);
+        } else if (name == "lm_head.weight") {
+            e3->lm_head = make_quant_linear(ptr, d.dtype, N, K);
+            e3->draft_vocab_size = N;
+        } else if (name == "d2t") {
+            e3->d_d2t = reinterpret_cast<const int32_t*>(ptr);
+        }
+    }
+
+    // Validate required tensors & shapes
+    if (e3->fc.dtype == 0 || !e3->input_layernorm || !e3->hidden_norm ||
+        e3->q_proj.dtype == 0 || e3->k_proj.dtype == 0 || e3->v_proj.dtype == 0 || e3->o_proj.dtype == 0 ||
+        !e3->post_attn_layernorm || e3->gate_proj.dtype == 0 || e3->up_proj.dtype == 0 ||
+        e3->down_proj.dtype == 0 || !e3->norm) {
+        magatama_eagle3_free(e3);
+        return -15;
+    }
+    if (e3->target_hidden != Qwen35Model::HIDDEN || (e3->draft_hidden % 256) != 0 ||
+        e3->draft_hidden > Qwen35Model::HIDDEN) {
+        magatama_eagle3_free(e3);
+        return -16;
+    }
+    if (e3->draft_hidden != e3->target_hidden && e3->embed_proj.dtype == 0) {
+        magatama_eagle3_free(e3);
+        return -17;
+    }
+    if (e3->head_dim != 128 && e3->head_dim != 256) {
+        magatama_eagle3_free(e3);
+        return -18;
+    }
+    e3->num_q_heads  = e3->q_proj.N / e3->head_dim;
+    e3->num_kv_heads = e3->k_proj.N / e3->head_dim;
+    if (e3->num_q_heads <= 0 || e3->num_kv_heads <= 0 ||
+        (e3->num_q_heads % e3->num_kv_heads) != 0 ||
+        e3->q_proj.N > 8192 || e3->k_proj.N > 1024 || e3->inter_size > Qwen35Model::INTER) {
+        magatama_eagle3_free(e3);
+        return -19;
+    }
+    if (e3->rotary_dim <= 0 || e3->rotary_dim > e3->head_dim) {
+        e3->rotary_dim = e3->head_dim;
+    }
+    if (e3->draft_vocab_size == 0 && e3->draft_hidden != Qwen35Model::HIDDEN) {
+        // Sharing target lm_head requires draft_hidden == 4096
+        magatama_eagle3_free(e3);
+        return -20;
+    }
+
+    // Allocate 1-layer Q8_64 KV cache & small scratch
+    const size_t kv_per_side = (size_t)max_ctx * e3->num_kv_heads * e3->head_dim;
+    const size_t kv_sc_per_side = (size_t)max_ctx * e3->num_kv_heads * (e3->head_dim / 64);
+    if (cudaMalloc(&e3->d_kv_slab, 2ULL * kv_per_side * sizeof(int8_t)) != cudaSuccess ||
+        cudaMalloc(&e3->d_kv_scale_slab, 2ULL * kv_sc_per_side * sizeof(half)) != cudaSuccess ||
+        cudaMalloc(&e3->d_emb_raw, (size_t)Qwen35Model::HIDDEN * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&e3->d_emb, (size_t)e3->draft_hidden * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&e3->d_hid, (size_t)e3->draft_hidden * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&e3->d_out_margin, sizeof(float)) != cudaSuccess ||
+        cudaMallocHost(&e3->h_margin_pin, sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&e3->d_pos_pair, 2 * sizeof(int32_t)) != cudaSuccess ||
+        cudaMallocHost(&e3->h_pos_pair_pin, 2 * sizeof(int32_t)) != cudaSuccess ||
+        cudaEventCreate(&e3->ev0) != cudaSuccess ||
+        cudaEventCreate(&e3->ev1) != cudaSuccess) {
+        magatama_eagle3_free(e3);
+        return -14;
+    }
+    e3->d_k_cache = e3->d_kv_slab;
+    e3->d_v_cache = e3->d_kv_slab + kv_per_side;
+    e3->d_k_scale = e3->d_kv_scale_slab;
+    e3->d_v_scale = e3->d_kv_scale_slab + kv_sc_per_side;
+
+    *out_eagle3_handle = e3;
+    return 0;
+}
+
+MGTM_API int32_t magatama_eagle3_draft(
+    void* target_handle,
+    void* eagle3_handle,
+    int32_t last_token,
+    int32_t pos,
+    int32_t tap_row_idx,
+    int32_t num_drafts,
+    int32_t* out_draft_tokens,
+    float* out_draft_margins,
+    float* out_draft_ms
+) {
+    using namespace magatama;
+    if (!target_handle || !eagle3_handle || !out_draft_tokens) return -1;
+    if (last_token < 0 || last_token >= Qwen35Model::VOCAB) return -2;
+    if (pos < 0 || num_drafts < 1) return -3;
+
+    auto* target = static_cast<Qwen35Model*>(target_handle);
+    auto* e3     = static_cast<Eagle3Drafter*>(eagle3_handle);
+
+    if (!target->d_tap_buf || target->num_taps < 3) return -4;
+    if (tap_row_idx < 0 || tap_row_idx >= Qwen35Model::MAX_BATCH) return -5;
+    if (e3->kv_len + num_drafts > e3->max_ctx) return -6;
+
+    // Resolve 3-layer hidden tap pointers
+    const float* d_h[3] = { nullptr, nullptr, nullptr };
+    for (int t = 0; t < 3; ++t) {
+        int lid = e3->tap_layers[t];
+        int slot = (lid >= 0 && lid < Qwen35Model::NUM_LAYERS) ? target->tap_layer_to_slot[lid] : -1;
+        if (slot < 0) slot = t;
+        d_h[t] = target->d_tap_buf + ((size_t)slot * Qwen35Model::MAX_BATCH + (size_t)tap_row_idx) * Qwen35Model::HIDDEN;
+    }
+
+    cudaSetDevice(target->device_id);
+    cudaStream_t stream = target->stream;
+    cudaEventRecord(e3->ev0, stream);
+
+    const int g_fc  = (e3->fc.dtype == 10) ? 64 : 128;
+    const int g_ep  = (e3->embed_proj.dtype == 10) ? 64 : 128;
+    const int g_q   = (e3->q_proj.dtype == 10) ? 64 : 128;
+    const int g_o   = (e3->o_proj.dtype == 10) ? 64 : 128;
+    const int g_mlp = (e3->gate_proj.dtype == 10) ? 64 : 128;
+    const int g_dn  = (e3->down_proj.dtype == 10) ? 64 : 128;
+    const QuantLinear& lm = (e3->draft_vocab_size > 0) ? e3->lm_head : target->lm_head;
+    const int vocab_n = (e3->draft_vocab_size > 0) ? e3->draft_vocab_size : Qwen35Model::VOCAB;
+    const int g_lm  = (lm.dtype == 10) ? 64 : 128;
+    const bool want_margins = (out_draft_margins != nullptr);
+    const int gidx = want_margins ? 1 : 0;
+
+    // Step 0 preamble: fuse 3 target hidden taps -> fc -> e3->d_hid [draft_hidden]
+    launch_e3_concat3_quant(target, d_h[0], d_h[1], d_h[2], g_fc);
+    launch_linear_prequant(target, e3->fc, e3->d_hid);
+
+    auto emit_e3_step_body = [&]() {
+        // 1. Optional embed projection (4096 -> draft_hidden)
+        const float* emb_in = e3->d_emb_raw;
+        if (e3->embed_proj.dtype != 0) {
+            quantize_x(target, e3->d_emb_raw, Qwen35Model::HIDDEN, g_ep);
+            launch_linear_prequant(target, e3->embed_proj, e3->d_emb);
+            emb_in = e3->d_emb;
+        }
+
+        // 2. Dual RMSNorm + Concat(norm(emb), norm(hid)) -> [2 * draft_hidden] -> Q/K/V
+        launch_e3_dual_norm_concat_quant(target, e3, emb_in, e3->d_hid, g_q);
+        launch_linear_prequant(target, e3->q_proj, target->d_qkv);
+        launch_linear_prequant(target, e3->k_proj, target->d_k);
+        launch_linear_prequant(target, e3->v_proj, target->d_v);
+
+        // 3. Optional QK-Norm + RoPE + Q8_64 KV store + 1-warp/head online-softmax Attention
+        eagle3_qk_rope_cache_kernel<<<e3->num_q_heads + e3->num_kv_heads, e3->head_dim, 0, stream>>>(
+            target->d_qkv, target->d_k, target->d_v,
+            e3->q_norm, e3->k_norm,
+            e3->d_k_cache, e3->d_v_cache, e3->d_k_scale, e3->d_v_scale,
+            e3->num_q_heads, e3->num_kv_heads, e3->head_dim,
+            e3->rotary_dim, e3->rope_theta, e3->rms_eps, e3->gemma_norm,
+            e3->d_pos_pair
+        );
+        if (e3->head_dim == 128) {
+            eagle3_attn_decode_kernel<128><<<e3->num_q_heads, 32, 0, stream>>>(
+                target->d_qkv, e3->d_k_cache, e3->d_v_cache, e3->d_k_scale, e3->d_v_scale,
+                reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s,
+                e3->num_q_heads, e3->num_kv_heads, g_o, e3->d_pos_pair
+            );
+        } else {
+            eagle3_attn_decode_kernel<256><<<e3->num_q_heads, 32, 0, stream>>>(
+                target->d_qkv, e3->d_k_cache, e3->d_v_cache, e3->d_k_scale, e3->d_v_scale,
+                reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s,
+                e3->num_q_heads, e3->num_kv_heads, g_o, e3->d_pos_pair
+            );
+        }
+        launch_linear_prequant(target, e3->o_proj, target->d_proj);
+
+        // 4. Residual add + Post-Attn RMSNorm + SwiGLU MLP
+        launch_e3_rmsnorm_quant(target, e3, e3->d_hid, target->d_proj, e3->post_attn_layernorm, nullptr, g_mlp);
+        launch_linear_prequant(target, e3->gate_proj, target->d_mlp_gate);
+        launch_linear_prequant(target, e3->up_proj, target->d_mlp_up);
+        eagle3_swiglu_quant_kernel<<<e3->inter_size / 256, 256, 0, stream>>>(
+            target->d_mlp_gate, target->d_mlp_up,
+            reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s, g_dn
+        );
+        launch_linear_prequant(target, e3->down_proj, target->d_proj);
+
+        // 5. Residual add (e3->d_hid updated in-place for next TTT step!) + Final RMSNorm + Fused 1-pass Draft LM Head
+        launch_e3_rmsnorm_quant(target, e3, e3->d_hid, target->d_proj, e3->norm, nullptr, g_lm);
+        if (want_margins) {
+            launch_linear_prequant_m_argmax_top2(
+                target, lm, target->d_x_q8, target->d_x_s,
+                target->d_next_tok, e3->d_out_margin, 1
+            );
+        } else {
+            launch_linear_prequant_m_argmax(
+                target, lm, target->d_x_q8, target->d_x_s,
+                target->d_next_tok, 1
+            );
+        }
+
+        // 6. Map draft vocab ID -> target vocab ID via d2t offset table
+        if (e3->draft_vocab_size > 0 && e3->d_d2t) {
+            eagle3_map_d2t_kernel<<<1, 1, 0, stream>>>(
+                target->d_next_tok, e3->d_d2t, e3->draft_vocab_size, Qwen35Model::VOCAB
+            );
+        }
+        cudaMemcpyAsync(target->h_tok_pinned, target->d_next_tok, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+        if (want_margins) {
+            cudaMemcpyAsync(e3->h_margin_pin, e3->d_out_margin, sizeof(float), cudaMemcpyDeviceToHost, stream);
+        }
+    };
+
+    int32_t cur_tok = last_token;
+    for (int s = 0; s < num_drafts; ++s) {
+        // Host Q8_0 embedding lookup -> pinned -> H2D
+        const int8_t* qrow = target->h_embed_q + (size_t)cur_tok * Qwen35Model::HIDDEN;
+        const uint16_t* srow = target->h_embed_s + (size_t)cur_tok * (Qwen35Model::HIDDEN / 32);
+        for (int g = 0; g < Qwen35Model::HIDDEN / 32; ++g) {
+            float sc = fp16_bits_to_f32(srow[g]);
+            const int base = g * 32;
+            for (int i = 0; i < 32; ++i) {
+                target->h_embed_pinned[base + i] = static_cast<float>(qrow[base + i]) * sc;
+            }
+        }
+        e3->h_pos_pair_pin[0] = pos + s;
+        e3->h_pos_pair_pin[1] = e3->kv_len + s;
+        cudaMemcpyAsync(e3->d_emb_raw, target->h_embed_pinned,
+                        (size_t)Qwen35Model::HIDDEN * sizeof(float), cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(e3->d_pos_pair, e3->h_pos_pair_pin,
+                        2 * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+
+        if (!e3->graph_exec[gidx] && !e3->graph_failed[gidx]) {
+            cudaGraph_t graph = nullptr;
+            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+                emit_e3_step_body();
+                if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph) {
+                    if (cudaGraphInstantiate(&e3->graph_exec[gidx], graph, nullptr, nullptr, 0) != cudaSuccess) {
+                        e3->graph_exec[gidx] = nullptr;
+                        e3->graph_failed[gidx] = true;
+                    }
+                    cudaGraphDestroy(graph);
+                } else {
+                    e3->graph_failed[gidx] = true;
+                }
+            } else {
+                e3->graph_failed[gidx] = true;
+            }
+        }
+        if (e3->graph_exec[gidx]) {
+            cudaGraphLaunch(e3->graph_exec[gidx], stream);
+        } else {
+            emit_e3_step_body();
+        }
+
+        if (cudaStreamSynchronize(stream) != cudaSuccess) return -11;
+        cur_tok = target->h_tok_pinned[0];
+        out_draft_tokens[s] = cur_tok;
+        if (want_margins) out_draft_margins[s] = e3->h_margin_pin[0];
+    }
+
+    e3->kv_len += num_drafts;
+    cudaEventRecord(e3->ev1, stream);
+    cudaEventSynchronize(e3->ev1);
+    if (out_draft_ms) {
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, e3->ev0, e3->ev1);
+        *out_draft_ms = ms;
+    }
+    return 0;
+}
+
+} // extern "C"

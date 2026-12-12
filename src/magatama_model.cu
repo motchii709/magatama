@@ -3533,3 +3533,4 @@ MGTM_API int32_t magatama_model_step_batch(
 
 #include "mtp_impl.cuh"
 #include "dflash_impl.cuh"
+#include "eagle3_impl.cuh"

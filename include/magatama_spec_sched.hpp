@@ -32,7 +32,8 @@ enum class SpecMode : int32_t {
     DFLASH   = 2,
     DSPARK   = 3,
     DFLY     = 4,
-    SUFFIX   = 5
+    SUFFIX   = 5,
+    EAGLE3   = 6
 };
 
 inline const char* spec_mode_name(SpecMode mode) noexcept {
@@ -43,6 +44,7 @@ inline const char* spec_mode_name(SpecMode mode) noexcept {
         case SpecMode::DSPARK:   return "DSPARK";
         case SpecMode::DFLY:     return "DFLY";
         case SpecMode::SUFFIX:   return "SUFFIX";
+        case SpecMode::EAGLE3:   return "EAGLE3";
         default:                 return "UNKNOWN";
     }
 }
@@ -287,6 +289,7 @@ struct DFlyConfig {
 struct SpecConfig {
     SpecMode mode = SpecMode::DSPARK;
     int32_t mtp_m = 2;        // Fixed M for SpecMode::MTP (valid: 2, 4, 8; M=2 minimizes AR draft overhead)
+    int32_t eagle3_m = 4;     // Fixed M for SpecMode::EAGLE3 (valid: 2, 4, 8; fast 32K draft vocab supports M=4/8)
     int32_t dflash_m = 4;     // Fixed M for SpecMode::DFLASH (valid: 2, 4, 8, 16)
     int32_t max_ctx = 65536;  // Target context ceiling
     int32_t eos_token = -1;   // < 0 disables EOS stopping
@@ -660,6 +663,12 @@ public:
                 active_drafter = &mtp_;
                 const int32_t cap = (std::min)({8, max_allowed_m, mtp_.max_k + 1});
                 chosen_m = snap_valid_m(cfg_.mtp_m, cap);
+            }
+        } else if (cfg_.mode == SpecMode::EAGLE3) {
+            if (mtp_.valid()) {
+                active_drafter = &mtp_;
+                const int32_t cap = (std::min)({8, max_allowed_m, mtp_.max_k + 1});
+                chosen_m = snap_valid_m(cfg_.eagle3_m, cap);
             }
         } else if (cfg_.mode == SpecMode::DFLASH) {
             if (dflash_.valid()) {
