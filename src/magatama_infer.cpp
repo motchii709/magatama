@@ -1807,7 +1807,8 @@ int main(int argc, char** argv) {
             void* eagle3 = nullptr;
             int32_t max_ctx = 4096;
             int32_t mtp_saved_kv_pos = 0;
-        } rt{handle, mtp_handle, dflash_handle, eagle3_handle, max_ctx, 0};
+            int32_t last_draft_count = 0;
+        } rt{handle, mtp_handle, dflash_handle, eagle3_handle, max_ctx, 0, 0};
 
         magatama::TargetCallbacks target_cb;
         target_cb.handle = handle;
@@ -1832,6 +1833,7 @@ int main(int argc, char** argv) {
             mtp_cb.draft_block = [](void* ud, const magatama::DraftRequest& req, magatama::DraftOutput* out) -> int32_t {
                 auto* r = static_cast<SpecRuntime*>(ud);
                 r->mtp_saved_kv_pos = magatama_eagle3_get_kv_pos(r->eagle3);
+                r->last_draft_count = req.max_draft_tokens;
                 float dms = 0.0f;
                 int32_t err = magatama_eagle3_draft(
                     r->target, r->eagle3,
@@ -1846,7 +1848,8 @@ int main(int argc, char** argv) {
             };
             mtp_cb.on_commit = [](void* ud, int32_t, int32_t n_emitted, int32_t, int32_t, int32_t, int32_t) {
                 auto* r = static_cast<SpecRuntime*>(ud);
-                magatama_eagle3_sync_kv_pos(r->eagle3, r->mtp_saved_kv_pos + n_emitted);
+                int32_t adv = (n_emitted < r->last_draft_count) ? n_emitted : r->last_draft_count;
+                magatama_eagle3_sync_kv_pos(r->eagle3, r->mtp_saved_kv_pos + adv);
             };
         } else if (mtp_handle) {
             mtp_cb.kind = magatama::DrafterKind::MTP;
@@ -1856,6 +1859,7 @@ int main(int argc, char** argv) {
             mtp_cb.draft_block = [](void* ud, const magatama::DraftRequest& req, magatama::DraftOutput* out) -> int32_t {
                 auto* r = static_cast<SpecRuntime*>(ud);
                 r->mtp_saved_kv_pos = magatama_mtp_get_kv_pos(r->mtp);
+                r->last_draft_count = req.max_draft_tokens;
                 float dms = 0.0f;
                 int32_t err = magatama_mtp_draft(
                     r->target, r->mtp,
@@ -1870,8 +1874,9 @@ int main(int argc, char** argv) {
             };
             mtp_cb.on_commit = [](void* ud, int32_t, int32_t n_emitted, int32_t, int32_t, int32_t, int32_t) {
                 auto* r = static_cast<SpecRuntime*>(ud);
-                // Issue #75: sync MTP KV length by n_emitted (= n_acc + 1 bonus token)
-                magatama_mtp_sync_kv_pos(r->mtp, r->mtp_saved_kv_pos + n_emitted);
+                // Clamp KV advance to written draft slots so full-accept never exposes an unwritten slot
+                int32_t adv = (n_emitted < r->last_draft_count) ? n_emitted : r->last_draft_count;
+                magatama_mtp_sync_kv_pos(r->mtp, r->mtp_saved_kv_pos + adv);
             };
         }
 

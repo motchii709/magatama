@@ -471,6 +471,8 @@ MGTM_API int32_t magatama_eagle3_load(
         magatama_eagle3_free(e3);
         return -14;
     }
+    cudaMemset(e3->d_kv_slab, 0, 2ULL * kv_per_side * sizeof(int8_t));
+    cudaMemset(e3->d_kv_scale_slab, 0, 2ULL * kv_sc_per_side * sizeof(half));
     e3->d_k_cache = e3->d_kv_slab;
     e3->d_v_cache = e3->d_kv_slab + kv_per_side;
     e3->d_k_scale = e3->d_kv_scale_slab;

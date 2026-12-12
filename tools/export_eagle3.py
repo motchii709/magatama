@@ -280,8 +280,15 @@ def convert_hf_eagle3(args) -> None:
     DV = int(raw_tensors["lm_head.weight"].shape[0]) if "lm_head.weight" in raw_tensors else 0
 
     taps = cfg.get("eagle_aux_hidden_state_layer_ids") or [int(x) for x in args.tap_layers.split(",")]
-    rotary_dim = int(cfg.get("rotary_dim", args.rotary_dim if args.rotary_dim > 0 else HD))
-    rope_theta = float(cfg.get("rope_theta", args.rope_theta))
+    rope_params = cfg.get("rope_parameters") or {}
+    prf = cfg.get("partial_rotary_factor", rope_params.get("partial_rotary_factor", 1.0))
+    if args.rotary_dim > 0:
+        rotary_dim = args.rotary_dim
+    elif "rotary_dim" in cfg:
+        rotary_dim = int(cfg["rotary_dim"])
+    else:
+        rotary_dim = int(round(HD * float(prf)))
+    rope_theta = float(cfg.get("rope_theta", rope_params.get("rope_theta", args.rope_theta)))
     rms_eps = float(cfg.get("rms_norm_eps", args.rms_eps))
 
     q_dtype, packer = PACKERS[args.bits]
