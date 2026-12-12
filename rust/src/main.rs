@@ -1,6 +1,6 @@
 use std::env;
 use std::path::PathBuf;
-use std::process;
+use std::process::{self, Command};
 
 use magatama::ffi::{parse_ctx_len, CudaBackend};
 use magatama::mgtm::{dtype_name, location_name, verify_file};
@@ -9,9 +9,83 @@ use magatama::sha256::hex_encode;
 fn usage() {
     eprintln!("Magatama (勾玉) CLI v0.1.0 - Low-VRAM sm_61+ / dp4a Inference Engine");
     eprintln!("Usage:");
+    eprintln!("  magatama run [--infer-bin <path>] [--model <model.mgtm>] [--tokenizer <tokenizer.json>] [infer options...]");
     eprintln!("  magatama verify <model.mgtm> [--fast]");
     eprintln!("  magatama inspect <model.mgtm>");
-    eprintln!("  magatama bench [--lib <magatama_cuda.dll>] [--quant q2|q3|q4] [--batch 1|2|4|8|16] [--ctx 4k|64k|256k] [--iters 100]");
+    eprintln!("  magatama bench [--lib <magatama_cuda.dll>] [--device <N>] [--quant q2|q3|q4] [--batch 1|2|4|8|16] [--ctx 4k|64k|256k] [--iters 100]");
+}
+
+fn default_infer_bin_path() -> PathBuf {
+    let bin_name = if cfg!(windows) {
+        "magatama_infer.exe"
+    } else {
+        "magatama_infer"
+    };
+    if let Ok(env_path) = env::var("MAGATAMA_INFER_BIN") {
+        if !env_path.trim().is_empty() {
+            return PathBuf::from(env_path);
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let beside = dir.join(bin_name);
+            if beside.exists() {
+                return beside;
+            }
+            let build_rel = dir.join("..").join("..").join("..").join("build").join(bin_name);
+            if build_rel.exists() {
+                return build_rel;
+            }
+        }
+    }
+    let cwd_build = PathBuf::from("build").join(bin_name);
+    if cwd_build.exists() {
+        return cwd_build;
+    }
+    PathBuf::from(bin_name)
+}
+
+fn parse_run_opts(args: &[String]) -> Result<(Option<PathBuf>, Vec<String>), String> {
+    let mut infer_bin: Option<PathBuf> = None;
+    let mut pass_args: Vec<String> = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--infer-bin" {
+            if i + 1 >= args.len() {
+                return Err("Missing value for --infer-bin".into());
+            }
+            infer_bin = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+        } else {
+            pass_args.push(args[i].clone());
+            i += 1;
+        }
+    }
+    Ok((infer_bin, pass_args))
+}
+
+fn run_infer(args: &[String]) {
+    let (explicit_bin, pass_args) = match parse_run_opts(args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            usage();
+            process::exit(2);
+        }
+    };
+    let bin = explicit_bin.unwrap_or_else(default_infer_bin_path);
+    match Command::new(&bin).args(&pass_args).status() {
+        Ok(status) => {
+            process::exit(status.code().unwrap_or(1));
+        }
+        Err(e) => {
+            eprintln!(
+                "FAIL: could not launch inference runner '{}': {e}\n  Build it with .\\build.ps1 or specify --infer-bin <path> / MAGATAMA_INFER_BIN.",
+                bin.display()
+            );
+            process::exit(1);
+        }
+    }
 }
 
 fn default_lib_path() -> PathBuf {
@@ -39,6 +113,7 @@ fn default_lib_path() -> PathBuf {
 #[derive(Debug, PartialEq)]
 struct BenchOpts {
     lib_path: PathBuf,
+    device: i32,
     fmt: i32,
     batch: i32,
     ctx_len: i32,
@@ -48,6 +123,7 @@ struct BenchOpts {
 fn parse_bench_opts(args: &[String]) -> Result<BenchOpts, String> {
     let mut opts = BenchOpts {
         lib_path: default_lib_path(),
+        device: 0,
         fmt: 4,
         batch: 16,
         ctx_len: 262_144,
@@ -66,6 +142,16 @@ fn parse_bench_opts(args: &[String]) -> Result<BenchOpts, String> {
         match flag {
             "--lib" => {
                 opts.lib_path = PathBuf::from(next_val(&mut i, "--lib")?);
+            }
+            "--device" => {
+                let v = next_val(&mut i, "--device")?;
+                let d: i32 = v
+                    .parse()
+                    .map_err(|_| format!("Invalid --device: {v} (expected non-negative integer)"))?;
+                if d < 0 {
+                    return Err(format!("Invalid --device: {d} (must be >= 0)"));
+                }
+                opts.device = d;
             }
             "--quant" => {
                 let v = next_val(&mut i, "--quant")?;
@@ -147,14 +233,14 @@ fn run_bench(args: &[String]) {
             process::exit(1);
         }
     };
-    let info = match backend.device_info(0) {
+    let info = match backend.device_info(opts.device) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("FAIL: {e}");
             process::exit(1);
         }
     };
-    let res = match backend.run_bench(0, opts.fmt, opts.batch, 12288, 4096, opts.ctx_len, opts.iters) {
+    let res = match backend.run_bench(opts.device, opts.fmt, opts.batch, 12288, 4096, opts.ctx_len, opts.iters) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("FAIL: {e}");
@@ -207,7 +293,11 @@ fn main() {
     }
 
     match args[1].as_str() {
+        "run" | "infer" => run_infer(&args[2..]),
         "bench" => run_bench(&args[2..]),
+        "-h" | "--help" | "help" => {
+            usage();
+        }
         "verify" | "inspect" => {
             let is_verify = args[1] == "verify";
             let (path, fast) = match parse_path_opts(&args[2..], is_verify) {
@@ -285,16 +375,35 @@ mod tests {
 
     #[test]
     fn test_strict_bench_opts() {
-        let ok = parse_bench_opts(&svec(&["--quant", "q3", "--batch", "8", "--iters", "50"])).unwrap();
+        let ok = parse_bench_opts(&svec(&["--device", "1", "--quant", "q3", "--batch", "8", "--iters", "50"])).unwrap();
+        assert_eq!(ok.device, 1);
         assert_eq!(ok.fmt, 3);
         assert_eq!(ok.batch, 8);
         assert_eq!(ok.iters, 50);
 
+        assert!(parse_bench_opts(&svec(&["--device", "-1"])).is_err());
         assert!(parse_bench_opts(&svec(&["--batch", "3"])).is_err());
         assert!(parse_bench_opts(&svec(&["--batch", "abc"])).is_err());
         assert!(parse_bench_opts(&svec(&["--iters", "0"])).is_err());
         assert!(parse_bench_opts(&svec(&["--quat", "q4"])).is_err());
         assert!(parse_bench_opts(&svec(&["--batch"])).is_err());
+    }
+
+    #[test]
+    fn test_parse_run_opts() {
+        let (bin, pass) = parse_run_opts(&svec(&[
+            "--infer-bin", "custom/magatama_infer.exe",
+            "--model", "a.mgtm",
+            "--device", "0",
+            "--chat",
+        ])).unwrap();
+        assert_eq!(bin, Some(PathBuf::from("custom/magatama_infer.exe")));
+        assert_eq!(pass, svec(&["--model", "a.mgtm", "--device", "0", "--chat"]));
+
+        let (bin2, pass2) = parse_run_opts(&svec(&["--help"])).unwrap();
+        assert_eq!(bin2, None);
+        assert_eq!(pass2, svec(&["--help"]));
+        assert!(parse_run_opts(&svec(&["--infer-bin"])).is_err());
     }
 
     #[test]

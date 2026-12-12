@@ -10,6 +10,7 @@ namespace magatama {
 #include "../kernels/mtp_kernels.cuh"
 
 struct MtpDrafter {
+    int device_id = 0;
     int max_ctx = 2048;
     int kv_len  = 0;
 
@@ -41,11 +42,17 @@ struct MtpDrafter {
     half* d_v_cache = nullptr;
 
     // Tiny dedicated scratch (~32 KiB; all large buffers reused from target)
-    float* d_mtp_emb       = nullptr; // [4096]
-    float* d_mtp_x         = nullptr; // [4096]
-    float* d_arg_v2        = nullptr; // [32]
-    float* d_out_margin    = nullptr; // [1]
-    float* h_margin_pinned = nullptr; // [1]
+    float* d_mtp_emb         = nullptr; // [4096]
+    float* d_mtp_x           = nullptr; // [4096]
+    float* d_arg_v2          = nullptr; // [32]
+    float* d_out_margin      = nullptr; // [1]
+    float* h_margin_pinned   = nullptr; // [1]
+    int32_t* d_pos_pair      = nullptr; // [2]: {rope_pos, cache_pos}
+    int32_t* h_pos_pair_pin  = nullptr; // [2] pinned
+
+    // Cached CUDA Graphs for 1-step MTP draft: [0]=no margin, [1]=with margin (Issue #70)
+    cudaGraphExec_t graph_exec[2] = {nullptr, nullptr};
+    bool            graph_failed[2] = {false, false};
 
     cudaEvent_t ev0 = nullptr;
     cudaEvent_t ev1 = nullptr;
@@ -105,6 +112,10 @@ MGTM_API void magatama_mtp_free(void* mtp_handle) {
     using namespace magatama;
     if (!mtp_handle) return;
     auto* mtp = static_cast<MtpDrafter*>(mtp_handle);
+    cudaSetDevice(mtp->device_id);
+    for (int i = 0; i < 2; ++i) {
+        if (mtp->graph_exec[i]) cudaGraphExecDestroy(mtp->graph_exec[i]);
+    }
     if (mtp->ev0) cudaEventDestroy(mtp->ev0);
     if (mtp->ev1) cudaEventDestroy(mtp->ev1);
     if (mtp->d_vram_slab) cudaFree(mtp->d_vram_slab);
@@ -114,6 +125,8 @@ MGTM_API void magatama_mtp_free(void* mtp_handle) {
     if (mtp->d_arg_v2) cudaFree(mtp->d_arg_v2);
     if (mtp->d_out_margin) cudaFree(mtp->d_out_margin);
     if (mtp->h_margin_pinned) cudaFreeHost(mtp->h_margin_pinned);
+    if (mtp->d_pos_pair) cudaFree(mtp->d_pos_pair);
+    if (mtp->h_pos_pair_pin) cudaFreeHost(mtp->h_pos_pair_pin);
     delete mtp;
 }
 
@@ -210,9 +223,11 @@ MGTM_API int32_t magatama_mtp_load(
     }
 
     auto* mtp = new MtpDrafter();
+    mtp->device_id = target->device_id;
     mtp->max_ctx = max_ctx;
     mtp->kv_len  = 0;
     mtp->vram_slab_bytes = hdr.vram_size;
+    cudaSetDevice(mtp->device_id);
 
     if (cudaMalloc(&mtp->d_vram_slab, (size_t)hdr.vram_size) != cudaSuccess) {
         delete mtp; std::fclose(fp); return -8;
@@ -282,6 +297,8 @@ MGTM_API int32_t magatama_mtp_load(
         cudaMalloc(&mtp->d_arg_v2, 32 * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&mtp->d_out_margin, sizeof(float)) != cudaSuccess ||
         cudaMallocHost(&mtp->h_margin_pinned, sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&mtp->d_pos_pair, 2 * sizeof(int32_t)) != cudaSuccess ||
+        cudaMallocHost(&mtp->h_pos_pair_pin, 2 * sizeof(int32_t)) != cudaSuccess ||
         cudaEventCreate(&mtp->ev0) != cudaSuccess ||
         cudaEventCreate(&mtp->ev1) != cudaSuccess) {
         magatama_mtp_free(mtp);
@@ -323,6 +340,7 @@ MGTM_API int32_t magatama_mtp_draft(
     const float* d_hid0 = target->d_tap_buf
         + ((size_t)slot * Qwen35Model::MAX_BATCH + (size_t)tap_row_idx) * Qwen35Model::HIDDEN;
 
+    cudaSetDevice(target->device_id);
     cudaStream_t stream = target->stream;
     cudaEventRecord(mtp->ev0, stream);
 
@@ -334,34 +352,18 @@ MGTM_API int32_t magatama_mtp_draft(
     const int g_lm  = (target->lm_head.dtype == 10) ? 64 : 128;
     const bool kv_diff = (mtp->k_proj.dtype != mtp->q_proj.dtype) || (mtp->v_proj.dtype != mtp->q_proj.dtype);
     const bool up_diff = (mtp->up_proj.dtype != mtp->gate_proj.dtype);
+    const bool want_margins = (out_draft_margins != nullptr);
+    const int  gidx = want_margins ? 1 : 0;
 
-    int32_t cur_token = last_token;
-    for (int32_t s = 0; s < num_drafts; ++s) {
-        // 1. Dequantize cur_token embedding from target host Q8_0 table -> H2D
-        const int8_t* qrow = target->h_embed_q + (size_t)cur_token * Qwen35Model::HIDDEN;
-        const uint16_t* srow = target->h_embed_s + (size_t)cur_token * (Qwen35Model::HIDDEN / 32);
-        for (int g = 0; g < Qwen35Model::HIDDEN / 32; ++g) {
-            float sc = fp16_bits_to_f32(srow[g]);
-            const int base = g * 32;
-            for (int i = 0; i < 32; ++i) {
-                target->h_embed_pinned[base + i] = (float)qrow[base + i] * sc;
-            }
-        }
-        cudaMemcpyAsync(
-            mtp->d_mtp_emb, target->h_embed_pinned,
-            Qwen35Model::HIDDEN * sizeof(float),
-            cudaMemcpyHostToDevice, stream
-        );
-
+    auto emit_mtp_step_body = [&]() {
         // 2. Concat(RMSNorm(emb), RMSNorm(hid)) -> Q8 -> mtp.fc [K=8192, N=4096]
-        const float* d_hid = (s == 0) ? d_hid0 : mtp->d_mtp_x;
         launch_mtp_concat_norm_quant(
-            target, mtp->d_mtp_emb, d_hid,
+            target, mtp->d_mtp_emb, mtp->d_mtp_x,
             mtp->pre_fc_norm_embedding, mtp->pre_fc_norm_hidden, g_fc
         );
         launch_linear_prequant(target, mtp->fc, mtp->d_mtp_x);
 
-        // 3. mtp.layers.0 Full Attention (GQA 16:4 + Partial RoPE @ pos+s + MTP KV cache)
+        // 3. mtp.layers.0 Full Attention (GQA 16:4 + Partial RoPE @ d_pos_pair[0] + MTP KV cache @ d_pos_pair[1])
         launch_mtp_rmsnorm_quant(
             target, mtp->d_mtp_x, nullptr, mtp->input_layernorm,
             kv_diff ? target->d_norm : nullptr, g_q
@@ -376,21 +378,18 @@ MGTM_API int32_t magatama_mtp_draft(
         }
         launch_linear_prequant(target, mtp->v_proj, target->d_v);
 
-        const int rope_pos  = pos + s;
-        const int cache_pos = mtp->kv_len;
         full_attn_qknorm_rope_cache_mtp_kernel<<<20, 256, 0, stream>>>(
             target->d_qkv, target->d_k, target->d_v,
             mtp->q_norm, mtp->k_norm,
             mtp->d_k_cache, mtp->d_v_cache,
-            rope_pos, cache_pos
+            mtp->d_pos_pair
         );
         full_attn_decode_mtp_kernel<<<16, 256, 0, stream>>>(
             target->d_qkv, mtp->d_k_cache, mtp->d_v_cache,
             reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s,
-            g_o, cache_pos + 1
+            g_o, mtp->d_pos_pair
         );
         launch_linear_prequant(target, mtp->o_proj, target->d_proj);
-        mtp->kv_len = cache_pos + 1;
 
         // 4. mtp.layers.0 SwiGLU MLP (fused residual add into mtp->d_mtp_x)
         launch_mtp_rmsnorm_quant(
@@ -411,7 +410,7 @@ MGTM_API int32_t magatama_mtp_draft(
         // 5. Fused post-MLP residual add (keeps pre-norm hidden in mtp->d_mtp_x for step s+1)
         //    + mtp.norm + fused 1-pass target->lm_head + top-2 margin (Issue #18: zero d_logits writes)
         launch_mtp_rmsnorm_quant(target, mtp->d_mtp_x, target->d_proj, mtp->norm, nullptr, g_lm);
-        if (out_draft_margins) {
+        if (want_margins) {
             launch_linear_prequant_m_argmax_top2(
                 target, target->lm_head, target->d_x_q8, target->d_x_s,
                 target->d_next_tok, mtp->d_out_margin, 1
@@ -424,6 +423,65 @@ MGTM_API int32_t magatama_mtp_draft(
             );
         }
         cudaMemcpyAsync(target->h_tok_pinned, target->d_next_tok, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+    };
+
+    int32_t cur_token = last_token;
+    for (int32_t s = 0; s < num_drafts; ++s) {
+        // 1. Dequantize cur_token embedding from target host Q8_0 table -> H2D
+        const int8_t* qrow = target->h_embed_q + (size_t)cur_token * Qwen35Model::HIDDEN;
+        const uint16_t* srow = target->h_embed_s + (size_t)cur_token * (Qwen35Model::HIDDEN / 32);
+        for (int g = 0; g < Qwen35Model::HIDDEN / 32; ++g) {
+            float sc = fp16_bits_to_f32(srow[g]);
+            const int base = g * 32;
+            for (int i = 0; i < 32; ++i) {
+                target->h_embed_pinned[base + i] = (float)qrow[base + i] * sc;
+            }
+        }
+        cudaMemcpyAsync(
+            mtp->d_mtp_emb, target->h_embed_pinned,
+            Qwen35Model::HIDDEN * sizeof(float),
+            cudaMemcpyHostToDevice, stream
+        );
+
+        if (s == 0) {
+            cudaMemcpyAsync(
+                mtp->d_mtp_x, d_hid0,
+                Qwen35Model::HIDDEN * sizeof(float),
+                cudaMemcpyDeviceToDevice, stream
+            );
+        }
+
+        const int rope_pos  = pos + s;
+        const int cache_pos = mtp->kv_len;
+        mtp->h_pos_pair_pin[0] = rope_pos;
+        mtp->h_pos_pair_pin[1] = cache_pos;
+        cudaMemcpyAsync(mtp->d_pos_pair, mtp->h_pos_pair_pin, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+
+        // Issue #70: Capture & replay entire ~18-kernel MTP step as a single CUDA Graph
+        if (!mtp->graph_exec[gidx] && !mtp->graph_failed[gidx]) {
+            cudaGraph_t graph = nullptr;
+            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+                emit_mtp_step_body();
+                if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph != nullptr) {
+                    if (cudaGraphInstantiate(&mtp->graph_exec[gidx], graph, nullptr, nullptr, 0) != cudaSuccess) {
+                        mtp->graph_exec[gidx] = nullptr;
+                        mtp->graph_failed[gidx] = true;
+                    }
+                    cudaGraphDestroy(graph);
+                } else {
+                    mtp->graph_failed[gidx] = true;
+                }
+            } else {
+                mtp->graph_failed[gidx] = true;
+            }
+        }
+        if (mtp->graph_exec[gidx]) {
+            cudaGraphLaunch(mtp->graph_exec[gidx], stream);
+        } else {
+            emit_mtp_step_body();
+        }
+        mtp->kv_len = cache_pos + 1;
+
         if (cudaStreamSynchronize(stream) != cudaSuccess) {
             return -20;
         }

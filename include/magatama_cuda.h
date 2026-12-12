@@ -104,6 +104,24 @@ MGTM_API int32_t magatama_model_load(
     MgtmModelInfo* out_info
 );
 
+/* Load model on an explicit CUDA device index (Issue #67).
+ * magatama_model_load() checks MAGATAMA_DEVICE env var and falls back to device 0. */
+MGTM_API int32_t magatama_model_load_on_device(
+    int32_t device_id,
+    const char* mgtm_path,
+    int32_t max_ctx,
+    void** out_handle,
+    MgtmModelInfo* out_info
+);
+
+/* Retrieve EOS token IDs parsed from .mgtm metadata JSON (Issue #68).
+ * Returns count copied (0 if metadata has no eos_token_ids, <0 on invalid handle). */
+MGTM_API int32_t magatama_model_get_eos_ids(
+    void* handle,
+    int32_t* out_ids,
+    int32_t max_ids
+);
+
 MGTM_API void magatama_model_free(void* handle);
 
 MGTM_API int32_t magatama_model_reset(void* handle);

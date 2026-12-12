@@ -1002,6 +1002,7 @@ static void print_usage(const char* prog) {
         "  --system <text>        Optional system prompt for --chat / --interactive\n"
         "  --max-tokens <N>       Max generated tokens (default: 128)\n"
         "  --max-ctx <C>          Max context length (default: 4096)\n"
+        "  --device <N>           CUDA device index (default: MAGATAMA_DEVICE env or 0)\n"
         "  --temp <float>         Sampling temperature (0.0 = greedy fast path, default: 0.0)\n"
         "  --top-p <float>        Nucleus sampling threshold in (0, 1] (default: 1.0)\n"
         "  --top-k <K>            Top-K sampling cutoff (0 = disabled, default: 0)\n"
@@ -1057,6 +1058,7 @@ int main(int argc, char** argv) {
     int32_t verify_m   = 0;
     int32_t max_tokens = 128;
     int32_t max_ctx    = 4096;
+    int32_t device_id  = -1; // < 0 => defer to MAGATAMA_DEVICE env var or device 0
     float   temperature = 0.0f;
     float   top_p       = 1.0f;
     int32_t top_k       = 0;
@@ -1097,6 +1099,8 @@ int main(int argc, char** argv) {
             max_tokens = std::atoi(args[++i].c_str());
         } else if ((a == "--max-ctx" || a == "-c") && i + 1 < args.size()) {
             max_ctx = std::atoi(args[++i].c_str());
+        } else if (a == "--device" && i + 1 < args.size()) {
+            device_id = std::atoi(args[++i].c_str());
         } else if ((a == "--temp" || a == "--temperature") && i + 1 < args.size()) {
             temperature = (float)std::atof(args[++i].c_str());
         } else if (a == "--top-p" && i + 1 < args.size()) {
@@ -1213,7 +1217,9 @@ int main(int argc, char** argv) {
     void* handle = nullptr;
     MgtmModelInfo info{};
     auto t_load0 = Clock::now();
-    int32_t rc = magatama_model_load(model_path.c_str(), max_ctx, &handle, &info);
+    int32_t rc = (device_id >= 0)
+        ? magatama_model_load_on_device(device_id, model_path.c_str(), max_ctx, &handle, &info)
+        : magatama_model_load(model_path.c_str(), max_ctx, &handle, &info);
     double load_s = std::chrono::duration<double>(Clock::now() - t_load0).count();
     if (rc != 0 || !handle) {
         std::fprintf(stderr, "[ERROR] magatama_model_load failed (rc=%d)\n", rc);
@@ -1335,13 +1341,33 @@ int main(int argc, char** argv) {
     }
     std::fflush(stdout);
 
-    // Resolve EOS token IDs (shared by REPL, HTTP server, and single-shot CLI)
-    int32_t eos_endoftext = 248044;
-    int32_t eos_im_end    = 248046;
-    for (const auto& at : tok.added_tokens) {
-        if (at.content == "<|endoftext|>") eos_endoftext = at.id;
-        else if (at.content == "<|im_end|>") eos_im_end = at.id;
+    // Resolve EOS token IDs (Issue #68): metadata JSON -> tokenizer special tokens -> Qwen3.5 fallback
+    std::vector<int32_t> eos_ids;
+    {
+        int32_t meta_eos[16];
+        int32_t n_meta_eos = magatama_model_get_eos_ids(handle, meta_eos, 16);
+        for (int32_t i = 0; i < n_meta_eos; ++i) {
+            if (std::find(eos_ids.begin(), eos_ids.end(), meta_eos[i]) == eos_ids.end()) {
+                eos_ids.push_back(meta_eos[i]);
+            }
+        }
+        for (const auto& at : tok.added_tokens) {
+            if (at.content == "<|im_end|>" || at.content == "<|endoftext|>") {
+                if (std::find(eos_ids.begin(), eos_ids.end(), at.id) == eos_ids.end()) {
+                    eos_ids.push_back(at.id);
+                }
+            }
+        }
+        if (eos_ids.empty()) {
+            eos_ids.push_back(248046);
+            eos_ids.push_back(248044);
+        }
     }
+    auto is_eos = [&](int32_t tid) -> bool {
+        for (int32_t e : eos_ids) { if (tid == e) return true; }
+        return false;
+    };
+    const int32_t primary_eos_id = eos_ids.front();
 
     // Shared batched prefill helper: advances `pos` across `ids` and outputs first predicted token
     auto run_prefill_ids = [&](const std::vector<int32_t>& ids, int32_t& pos_io, int32_t& out_first_tok, double* out_gpu_ms) -> int32_t {
@@ -1435,7 +1461,7 @@ int main(int argc, char** argv) {
             int32_t gen_n = 0;
             auto t0 = Clock::now();
             while (gen_n < max_tokens && repl_pos < max_ctx) {
-                if (next_tok == eos_endoftext || next_tok == eos_im_end) break;
+                if (is_eos(next_tok)) break;
                 std::string s = tok.decode_streaming(next_tok, pending, true);
                 if (!s.empty()) { std::fwrite(s.data(), 1, s.size(), stdout); std::fflush(stdout); }
                 gen_n++;
@@ -1536,7 +1562,7 @@ int main(int argc, char** argv) {
                 }
 
                 while (comp_tokens < req_max_tok && cur_pos < max_ctx) {
-                    if (next_tok == eos_endoftext || next_tok == eos_im_end) {
+                    if (is_eos(next_tok)) {
                         finish_reason = "stop";
                         break;
                     }
@@ -1644,7 +1670,7 @@ int main(int argc, char** argv) {
 
     std::string pending_utf8;
     std::printf("\n=== GENERATED OUTPUT ===\n");
-    if (first_tok != eos_endoftext && first_tok != eos_im_end) {
+    if (!is_eos(first_tok)) {
         std::string s = tok.decode_streaming(first_tok, pending_utf8, true);
         if (!s.empty()) { std::fwrite(s.data(), 1, s.size(), stdout); std::fflush(stdout); }
     }
@@ -1658,7 +1684,7 @@ int main(int argc, char** argv) {
     auto t_dec0 = Clock::now();
     if (!used_spec) {
         for (int32_t step = 1; step < max_tokens; ++step) {
-            if (cur_tok == eos_endoftext || cur_tok == eos_im_end || pos >= max_ctx) break;
+            if (is_eos(cur_tok) || pos >= max_ctx) break;
             int32_t next_tok = -1;
             float step_ms = 0.0f;
             rc = magatama_model_step(handle, cur_tok, pos, 1, &next_tok, &step_ms);
@@ -1672,12 +1698,12 @@ int main(int argc, char** argv) {
             generated.push_back(cur_tok);
             pos++;
 
-            if (cur_tok != eos_endoftext && cur_tok != eos_im_end) {
+            if (!is_eos(cur_tok)) {
                 std::string s = tok.decode_streaming(cur_tok, pending_utf8, true);
                 if (!s.empty()) { std::fwrite(s.data(), 1, s.size(), stdout); std::fflush(stdout); }
             }
         }
-    } else if (cur_tok != eos_endoftext && cur_tok != eos_im_end && max_tokens > 1 && pos < max_ctx) {
+    } else if (!is_eos(cur_tok) && max_tokens > 1 && pos < max_ctx) {
         struct SpecRuntime {
             void* target = nullptr;
             void* mtp    = nullptr;
@@ -1772,7 +1798,7 @@ int main(int argc, char** argv) {
         magatama::SpecConfig cfg;
         cfg.mode      = spec_mode;
         cfg.max_ctx   = max_ctx;
-        cfg.eos_token = eos_im_end;
+        cfg.eos_token = primary_eos_id;
         if (verify_m > 0) {
             cfg.mtp_m    = verify_m;
             cfg.dflash_m = verify_m;
@@ -1785,7 +1811,7 @@ int main(int argc, char** argv) {
                 cur_tok = tok_id;
                 generated.push_back(tok_id);
                 dec_steps++;
-                if (tok_id == eos_endoftext || tok_id == eos_im_end) {
+                if (is_eos(tok_id)) {
                     return false;
                 }
                 std::string s = tok.decode_streaming(tok_id, pending_utf8, true);
@@ -1831,7 +1857,7 @@ int main(int argc, char** argv) {
     }
     if (bench_mode) {
         std::printf("  EOS hit : %s | First tok ID=%d | Last tok ID=%d\n",
-                    (cur_tok == eos_endoftext || cur_tok == eos_im_end) ? "yes" : "no",
+                    is_eos(cur_tok) ? "yes" : "no",
                     first_tok, cur_tok);
     }
 

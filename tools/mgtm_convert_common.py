@@ -88,6 +88,25 @@ def parse_model_config(model_dir: Path) -> dict:
         if interval > 0:
             full_attn_layers = {i for i in range(num_layers) if (i + 1) % interval == 0}
 
+    eos_ids = []
+    def _add_eos(val):
+        if isinstance(val, int) and val >= 0 and val not in eos_ids:
+            eos_ids.append(val)
+        elif isinstance(val, list):
+            for x in val:
+                if isinstance(x, int) and x >= 0 and x not in eos_ids:
+                    eos_ids.append(x)
+
+    _add_eos(tc.get("eos_token_id"))
+    _add_eos(raw_cfg.get("eos_token_id"))
+    gen_cfg_path = model_dir / "generation_config.json"
+    if gen_cfg_path.exists():
+        try:
+            gen_cfg = json.loads(gen_cfg_path.read_text(encoding="utf-8"))
+            _add_eos(gen_cfg.get("eos_token_id"))
+        except Exception:
+            pass
+
     return {
         "num_hidden_layers": num_layers,
         "hidden_size": hidden_size,
@@ -95,6 +114,7 @@ def parse_model_config(model_dir: Path) -> dict:
         "max_ctx_supported": max_ctx,
         "full_attention_layers": full_attn_layers,
         "model_name": str(model_name),
+        "eos_token_ids": eos_ids,
         "raw_config": raw_cfg,
     }
 

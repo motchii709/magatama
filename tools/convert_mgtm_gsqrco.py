@@ -484,6 +484,7 @@ def main() -> int:
         "num_hidden_layers": num_layers,
         "hidden_size": hidden_size,
         "max_ctx_supported": model_cfg["max_ctx_supported"],
+        "eos_token_ids": model_cfg["eos_token_ids"],
         "vision_excluded": True,
         "mtp_included": False,
     }

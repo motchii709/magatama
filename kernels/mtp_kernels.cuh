@@ -211,9 +211,10 @@ __global__ void full_attn_qknorm_rope_cache_mtp_kernel(
     const half*  __restrict__ k_norm_w,   // [256]
     half*        __restrict__ k_cache,    // [max_ctx, 4, 256]
     half*        __restrict__ v_cache,    // [max_ctx, 4, 256]
-    int rope_pos,
-    int cache_pos
+    const int32_t* __restrict__ d_pos_pair // [2]: {rope_pos, cache_pos}
 ) {
+    const int rope_pos  = d_pos_pair[0];
+    const int cache_pos = d_pos_pair[1];
     const int b = blockIdx.x;
     const int d = threadIdx.x; // 0..255
     __shared__ float ssum[8];
@@ -269,8 +270,9 @@ __global__ void full_attn_decode_mtp_kernel(
     int8_t*      __restrict__ x_q8,       // [4096]
     float*       __restrict__ x_s,        // [4096 / group_size]
     int group_size,                       // 64 or 128
-    int seq_len                           // cache_pos + 1
+    const int32_t* __restrict__ d_pos_pair // [2]: {rope_pos, cache_pos} -> seq_len = cache_pos + 1
 ) {
+    const int seq_len = d_pos_pair[1] + 1;
     const int qh = blockIdx.x;
     const int d = threadIdx.x; // 0..255
     const int kh = qh >> 2;    // GQA 16:4

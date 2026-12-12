@@ -125,8 +125,10 @@ struct Qwen35Model {
     static constexpr int LM_CHUNK = 4;
     static constexpr int MAX_TAPS = 9;
 
+    int device_id = 0;
     int max_ctx = 4096;
     cudaStream_t stream = nullptr;
+    std::vector<int32_t> eos_token_ids;
 
     uint8_t* d_vram_slab = nullptr;
     uint64_t vram_slab_bytes = 0;
@@ -1680,7 +1682,64 @@ static inline bool mgtm_range_in_file(uint64_t off, uint64_t sz, uint64_t fsize)
     return off <= fsize && sz <= (fsize - off);
 }
 
-MGTM_API int32_t magatama_model_load(
+static inline void parse_eos_ids_from_meta_json(const std::string& json, std::vector<int32_t>& out) {
+    out.clear();
+    if (json.empty()) return;
+    size_t pos = json.find("\"eos_token_ids\"");
+    if (pos == std::string::npos) pos = json.find("\"eos_token_id\"");
+    if (pos == std::string::npos) return;
+    pos = json.find(':', pos);
+    if (pos == std::string::npos) return;
+    ++pos;
+    auto skip_ws = [&]() {
+        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) ++pos;
+    };
+    auto parse_one_int = [&](int32_t& val) -> bool {
+        skip_ws();
+        if (pos >= json.size() || json[pos] < '0' || json[pos] > '9') return false;
+        int64_t v = 0;
+        while (pos < json.size() && json[pos] >= '0' && json[pos] <= '9') {
+            v = v * 10 + (json[pos++] - '0');
+            if (v > INT32_MAX) return false;
+        }
+        val = (int32_t)v;
+        return true;
+    };
+    skip_ws();
+    if (pos < json.size() && json[pos] == '[') {
+        ++pos;
+        while (pos < json.size()) {
+            skip_ws();
+            if (pos < json.size() && json[pos] == ']') break;
+            int32_t v = -1;
+            if (!parse_one_int(v)) break;
+            if (std::find(out.begin(), out.end(), v) == out.end()) out.push_back(v);
+            skip_ws();
+            if (pos < json.size() && json[pos] == ',') { ++pos; continue; }
+            break;
+        }
+    } else {
+        int32_t v = -1;
+        if (parse_one_int(v)) out.push_back(v);
+    }
+}
+
+MGTM_API int32_t magatama_model_get_eos_ids(
+    void* handle,
+    int32_t* out_ids,
+    int32_t max_ids
+) {
+    using namespace magatama;
+    if (!handle) return -1;
+    auto* m = static_cast<Qwen35Model*>(handle);
+    if (!out_ids || max_ids <= 0) return (int32_t)m->eos_token_ids.size();
+    int32_t n = std::min<int32_t>(max_ids, (int32_t)m->eos_token_ids.size());
+    for (int32_t i = 0; i < n; ++i) out_ids[i] = m->eos_token_ids[(size_t)i];
+    return n;
+}
+
+MGTM_API int32_t magatama_model_load_on_device(
+    int32_t device_id,
     const char* mgtm_path,
     int32_t max_ctx,
     void** out_handle,
@@ -1689,6 +1748,17 @@ MGTM_API int32_t magatama_model_load(
     using namespace magatama;
     if (!mgtm_path || !out_handle) return -1;
     if (max_ctx < 64 || max_ctx > 262144) return -1;
+
+    int dev_count = 0;
+    cudaError_t dev_err = cudaGetDeviceCount(&dev_count);
+    if (dev_err != cudaSuccess || dev_count <= 0) {
+        std::fprintf(stderr, "[MGTM-LOAD] No CUDA devices available (%s)\n", cudaGetErrorString(dev_err));
+        return -7;
+    }
+    if (device_id < 0 || device_id >= dev_count) {
+        std::fprintf(stderr, "[MGTM-LOAD] Invalid CUDA device_id=%d (available: 0..%d)\n", device_id, dev_count - 1);
+        return -7;
+    }
 
     FILE* fp = std::fopen(mgtm_path, "rb");
     if (!fp) return -2;
@@ -1743,19 +1813,20 @@ MGTM_API int32_t magatama_model_load(
         std::fclose(fp); return -6;
     }
 
+    std::vector<uint8_t> meta_buf((size_t)hdr.meta_size);
+    if (hdr.meta_size > 0) {
+        mgtm_fseek64(fp, (int64_t)hdr.meta_offset, SEEK_SET);
+        if (std::fread(meta_buf.data(), 1, (size_t)hdr.meta_size, fp) != (size_t)hdr.meta_size) {
+            std::fclose(fp); return -17;
+        }
+    }
+
     // Fast header_meta_sha256 verification (<0.5ms; Issue #43). Skip only if all-zero or MAGATAMA_SKIP_SHA=1.
     {
         bool has_hdr_sha = false;
         for (int i = 0; i < 32; ++i) { if (hdr.header_sha256[i] != 0) { has_hdr_sha = true; break; } }
         const char* skip_sha = std::getenv("MAGATAMA_SKIP_SHA");
         if (has_hdr_sha && !(skip_sha && skip_sha[0] == '1')) {
-            std::vector<uint8_t> meta_buf((size_t)hdr.meta_size);
-            if (hdr.meta_size > 0) {
-                mgtm_fseek64(fp, (int64_t)hdr.meta_offset, SEEK_SET);
-                if (std::fread(meta_buf.data(), 1, (size_t)hdr.meta_size, fp) != (size_t)hdr.meta_size) {
-                    std::fclose(fp); return -17;
-                }
-            }
             MgtmSha256 sha;
             sha.init();
             sha.update(&hdr, 112); // Header prefix [0..112)
@@ -2106,6 +2177,26 @@ MGTM_API int32_t magatama_model_load(
 #endif
     *out_handle = m;
     return 0;
+}
+
+MGTM_API int32_t magatama_model_load(
+    const char* mgtm_path,
+    int32_t max_ctx,
+    void** out_handle,
+    MgtmModelInfo* out_info
+) {
+    int32_t dev_id = 0;
+    const char* env_dev = std::getenv("MAGATAMA_DEVICE");
+    if (env_dev && env_dev[0] != '\0') {
+        char* endp = nullptr;
+        long v = std::strtol(env_dev, &endp, 10);
+        if (!endp || *endp != '\0' || v < 0 || v > INT32_MAX) {
+            std::fprintf(stderr, "[MGTM-LOAD] Invalid MAGATAMA_DEVICE='%s'\n", env_dev);
+            return -7;
+        }
+        dev_id = (int32_t)v;
+    }
+    return magatama_model_load_on_device(dev_id, mgtm_path, max_ctx, out_handle, out_info);
 }
 
 static inline void sync_dn_ptrs_async(magatama::Qwen35Model* m, int in_bank, int out_bank) {
