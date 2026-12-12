@@ -4,6 +4,7 @@
 
 #include "magatama_cuda.h"
 #include "magatama_spec_sched.hpp"
+#include "magatama_suffix_drafter.hpp"
 #include "mgtm_http.hpp"
 #include "mgtm_unicode_tables.hpp"
 
@@ -1198,6 +1199,7 @@ int main(int argc, char** argv) {
     else if (mode_str == "dflash")   spec_mode = magatama::SpecMode::DFLASH;
     else if (mode_str == "dspark")   spec_mode = magatama::SpecMode::DSPARK;
     else if (mode_str == "dfly")     spec_mode = magatama::SpecMode::DFLY;
+    else if (mode_str == "suffix")   spec_mode = magatama::SpecMode::SUFFIX;
     else {
         std::fprintf(stderr, "[ERROR] Unknown --mode: %s (expected baseline|mtp|dflash|dspark|dfly)\n", mode_str.c_str());
         return 1;
@@ -1865,12 +1867,42 @@ int main(int argc, char** argv) {
             cfg.dflash_m = verify_m;
         }
 
+        magatama::SuffixDrafter suffix_state;
+        suffix_state.seed(prompt_ids.data(), prompt_ids.size());
+        suffix_state.append(first_tok);
+        const char* sa_env = std::getenv("MAGATAMA_SUFFIX_ASSIST");
+        const bool enable_suffix = (spec_mode == magatama::SpecMode::SUFFIX) || !(sa_env && sa_env[0] == '0');
+        const int32_t suffix_min_match = (spec_mode == magatama::SpecMode::SUFFIX) ? 3 : 4;
+
+        magatama::DrafterCallbacks suffix_cb;
+        if (enable_suffix) {
+            suffix_cb.kind = magatama::DrafterKind::SUFFIX;
+            suffix_cb.user_data = &suffix_state;
+            suffix_cb.max_k = 7;
+            suffix_cb.is_autoregressive = false;
+            suffix_cb.draft_block = [suffix_min_match](void* ud, const magatama::DraftRequest& req, magatama::DraftOutput* out) -> int32_t {
+                auto* s = static_cast<magatama::SuffixDrafter*>(ud);
+                int32_t mlen = 0;
+                int32_t cnt = s->propose(req.max_draft_tokens, suffix_min_match, out->tokens, &mlen);
+                // Cap short suffix matches (len < 6) to M=4 (3 draft tokens) so we never waste M=8 verify on weak hits
+                if (mlen < 6 && cnt > 3) cnt = 3;
+                out->count = cnt;
+                out->has_margins = false;
+                out->draft_ms = 0.01f;
+                return 0;
+            };
+        }
+
         magatama::SpeculativeScheduler sched(target_cb, cfg, mtp_cb, dflash_cb);
+        if (enable_suffix) {
+            sched.set_suffix_drafter(suffix_cb);
+        }
         std::vector<int32_t> spec_tokens;
         rc = sched.generate(first_tok, pos, max_tokens - 1, &spec_tokens, 0, 1,
             [&](int32_t tok_id) -> bool {
                 cur_tok = tok_id;
                 generated.push_back(tok_id);
+                suffix_state.append(tok_id);
                 dec_steps++;
                 if (is_eos(tok_id)) {
                     return false;

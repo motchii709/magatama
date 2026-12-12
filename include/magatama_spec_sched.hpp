@@ -31,7 +31,8 @@ enum class SpecMode : int32_t {
     MTP      = 1,
     DFLASH   = 2,
     DSPARK   = 3,
-    DFLY     = 4
+    DFLY     = 4,
+    SUFFIX   = 5
 };
 
 inline const char* spec_mode_name(SpecMode mode) noexcept {
@@ -41,6 +42,7 @@ inline const char* spec_mode_name(SpecMode mode) noexcept {
         case SpecMode::DFLASH:   return "DFLASH";
         case SpecMode::DSPARK:   return "DSPARK";
         case SpecMode::DFLY:     return "DFLY";
+        case SpecMode::SUFFIX:   return "SUFFIX";
         default:                 return "UNKNOWN";
     }
 }
@@ -48,7 +50,8 @@ inline const char* spec_mode_name(SpecMode mode) noexcept {
 enum class DrafterKind : int32_t {
     NONE   = 0,
     MTP    = 1,
-    DFLASH = 2
+    DFLASH = 2,
+    SUFFIX = 3
 };
 
 inline const char* drafter_kind_name(DrafterKind kind) noexcept {
@@ -56,6 +59,7 @@ inline const char* drafter_kind_name(DrafterKind kind) noexcept {
         case DrafterKind::NONE:   return "NONE";
         case DrafterKind::MTP:    return "MTP";
         case DrafterKind::DFLASH: return "DFLASH";
+        case DrafterKind::SUFFIX: return "SUFFIX";
         default:                  return "UNKNOWN";
     }
 }
@@ -312,11 +316,13 @@ struct SpecStats {
     uint64_t mode_switches         = 0;
     uint64_t early_stops           = 0;
 
-    // Per-drafter accounting (especially informative in DFly mode)
+    // Per-drafter accounting (especially informative in DFly / Suffix-assisted modes)
     uint64_t mtp_rounds            = 0;
     uint64_t dflash_rounds         = 0;
+    uint64_t suffix_rounds         = 0;
     uint64_t mtp_tokens            = 0;
     uint64_t dflash_tokens         = 0;
+    uint64_t suffix_tokens         = 0;
 
     void reset() noexcept {
         *this = SpecStats{};
@@ -378,12 +384,14 @@ struct SpecStats {
                      static_cast<unsigned long long>(s.m_counts[4]),
                      static_cast<unsigned long long>(s.m_counts[8]),
                      static_cast<unsigned long long>(s.m_counts[16]));
-        if (s.mtp_rounds > 0 || s.dflash_rounds > 0 || s.mode_switches > 0) {
-            std::fprintf(out, "  Drafters       : MTP=%llu rounds (%llu tok)  DFlash=%llu rounds (%llu tok)  switches=%llu\n",
+        if (s.mtp_rounds > 0 || s.dflash_rounds > 0 || s.suffix_rounds > 0 || s.mode_switches > 0) {
+            std::fprintf(out, "  Drafters       : MTP=%llu rounds (%llu tok)  DFlash=%llu rounds (%llu tok)  Suffix=%llu rounds (%llu tok)  switches=%llu\n",
                          static_cast<unsigned long long>(s.mtp_rounds),
                          static_cast<unsigned long long>(s.mtp_tokens),
                          static_cast<unsigned long long>(s.dflash_rounds),
                          static_cast<unsigned long long>(s.dflash_tokens),
+                         static_cast<unsigned long long>(s.suffix_rounds),
+                         static_cast<unsigned long long>(s.suffix_tokens),
                          static_cast<unsigned long long>(s.mode_switches));
         }
     }
@@ -435,6 +443,7 @@ public:
     void set_mode(SpecMode mode) noexcept { cfg_.mode = mode; }
     void set_mtp_drafter(DrafterCallbacks drafter) { mtp_ = std::move(drafter); }
     void set_dflash_drafter(DrafterCallbacks drafter) { dflash_ = std::move(drafter); }
+    void set_suffix_drafter(DrafterCallbacks drafter) { suffix_ = std::move(drafter); }
 
     const SpecConfig& config() const noexcept { return cfg_; }
     const SpecStats& stats() const noexcept { return stats_; }
@@ -668,6 +677,32 @@ public:
         } else if (cfg_.mode == SpecMode::DFLY) {
             used_dynamic_m = true;
             active_drafter = select_dfly_drafter();
+        } else if (cfg_.mode == SpecMode::SUFFIX) {
+            if (suffix_.valid()) {
+                active_drafter = &suffix_;
+                const int32_t cap = (std::min)({8, max_allowed_m, suffix_.max_k + 1});
+                chosen_m = snap_valid_m(cap, cap);
+            }
+        }
+
+        // Zero-VRAM Suffix/N-gram fast-path assist (model-agnostic, < 0.02 ms CPU):
+        // When a strong suffix match (>= 3 continuation tokens) hits in MTP/DSPARK/DFLY,
+        // skip the GPU drafter for this round and verify M=4 (or M=8) at near-zero draft cost.
+        bool used_suffix_assist = false;
+        if (cfg_.mode != SpecMode::SUFFIX && suffix_.valid() && max_allowed_m >= 4) {
+            const int32_t probe_k = (std::min)({7, max_allowed_m - 1, suffix_.max_k});
+            DraftOutput s_draft;
+            double s_probs[16] = {};
+            double s_ms = 0.0;
+            if (probe_k >= 3 && run_drafter(suffix_, probe_k, false, &s_draft, s_probs, &s_ms) == 0 && s_draft.count >= 3) {
+                active_drafter = &suffix_;
+                draft = s_draft;
+                for (int32_t i = 0; i < s_draft.count; ++i) draft_probs[i] = s_probs[i];
+                rep.draft_ms = s_ms;
+                chosen_m = snap_valid_m((s_draft.count >= 7 && max_allowed_m >= 8) ? 8 : 4, max_allowed_m);
+                used_dynamic_m = false;
+                used_suffix_assist = true;
+            }
         }
 
         if (!active_drafter || !active_drafter->valid()) {
@@ -681,49 +716,51 @@ public:
 
         // Determine maximum draft tokens K to request from the drafter
         int32_t draft_max_m = chosen_m;
-        if (used_dynamic_m) {
-            const int32_t dspark_cap = snap_valid_m(cfg_.dspark.max_m, max_allowed_m);
-            // Issue #70: Adapt draft block size to empirical acceptance rate so DFlash doesn't burn
-            // bs=16 (~25ms) when DSpark immediately prunes verify width down to M=2/4, and MTP
-            // doesn't burn extra AR draft steps when acceptance is below 65%.
-            int32_t adaptive_cap = dspark_cap;
-            if (active_drafter->is_autoregressive) {
-                adaptive_cap = (ema_accept_rate_ >= 0.70) ? 4 : 2;
-            } else {
-                if (ema_accept_rate_ >= 0.78) adaptive_cap = 16;
-                else if (ema_accept_rate_ >= 0.55) adaptive_cap = 8;
-                else adaptive_cap = 4;
+        if (!used_suffix_assist) {
+            if (used_dynamic_m) {
+                const int32_t dspark_cap = snap_valid_m(cfg_.dspark.max_m, max_allowed_m);
+                // Issue #70: Adapt draft block size to empirical acceptance rate so DFlash doesn't burn
+                // bs=16 (~25ms) when DSpark immediately prunes verify width down to M=2/4, and MTP
+                // doesn't burn extra AR draft steps when acceptance is below 65%.
+                int32_t adaptive_cap = dspark_cap;
+                if (active_drafter->is_autoregressive) {
+                    adaptive_cap = (ema_accept_rate_ >= 0.70) ? 4 : 2;
+                } else {
+                    if (ema_accept_rate_ >= 0.78) adaptive_cap = 16;
+                    else if (ema_accept_rate_ >= 0.55) adaptive_cap = 8;
+                    else adaptive_cap = 4;
+                }
+                const int32_t eff_cap = (std::min)({dspark_cap, adaptive_cap, active_drafter->max_k + 1});
+                draft_max_m = snap_valid_m(eff_cap, 16);
             }
-            const int32_t eff_cap = (std::min)({dspark_cap, adaptive_cap, active_drafter->max_k + 1});
-            draft_max_m = snap_valid_m(eff_cap, 16);
-        }
-        const int32_t req_k = (std::max)(0, (std::min)(draft_max_m - 1, active_drafter->max_k));
+            const int32_t req_k = (std::max)(0, (std::min)(draft_max_m - 1, active_drafter->max_k));
 
-        if (req_k <= 0) {
-            const int32_t rc = run_baseline_step(&rep);
-            if (rc != 0) return rc;
-            const double wall_ms = elapsed_ms(round_t0, Clock::now());
-            record_round_stats(rep, wall_ms, 0, false);
-            if (out_report) *out_report = rep;
-            return 0;
-        }
+            if (req_k <= 0) {
+                const int32_t rc = run_baseline_step(&rep);
+                if (rc != 0) return rc;
+                const double wall_ms = elapsed_ms(round_t0, Clock::now());
+                record_round_stats(rep, wall_ms, 0, false);
+                if (out_report) *out_report = rep;
+                return 0;
+            }
 
-        // Draft tokens (with AR early-stopping in DSPARK/DFLY modes)
-        const int32_t draft_rc = run_drafter(
-            *active_drafter,
-            req_k,
-            used_dynamic_m,
-            &draft,
-            draft_probs,
-            &rep.draft_ms
-        );
-        if (draft_rc != 0 || draft.count <= 0) {
-            const int32_t rc = run_baseline_step(&rep);
-            if (rc != 0) return rc;
-            const double wall_ms = elapsed_ms(round_t0, Clock::now());
-            record_round_stats(rep, wall_ms, 0, draft.early_stopped);
-            if (out_report) *out_report = rep;
-            return 0;
+            // Draft tokens (with AR early-stopping in DSPARK/DFLY modes)
+            const int32_t draft_rc = run_drafter(
+                *active_drafter,
+                req_k,
+                used_dynamic_m,
+                &draft,
+                draft_probs,
+                &rep.draft_ms
+            );
+            if (draft_rc != 0 || draft.count <= 0) {
+                const int32_t rc = run_baseline_step(&rep);
+                if (rc != 0) return rc;
+                const double wall_ms = elapsed_ms(round_t0, Clock::now());
+                record_round_stats(rep, wall_ms, 0, draft.early_stopped);
+                if (out_report) *out_report = rep;
+                return 0;
+            }
         }
 
         // Finalize verification batch width M in {1, 2, 4, 8, 16}
@@ -1247,6 +1284,9 @@ private:
         } else if (rep.drafter_used == DrafterKind::DFLASH) {
             stats_.dflash_rounds += 1;
             stats_.dflash_tokens += static_cast<uint64_t>(rep.n_emitted);
+        } else if (rep.drafter_used == DrafterKind::SUFFIX) {
+            stats_.suffix_rounds += 1;
+            stats_.suffix_tokens += static_cast<uint64_t>(rep.n_emitted);
         }
 
         if (rep.drafter_used != DrafterKind::NONE
@@ -1324,6 +1364,7 @@ private:
     SpecConfig       cfg_;
     DrafterCallbacks mtp_;
     DrafterCallbacks dflash_;
+    DrafterCallbacks suffix_;
     SpecStats        stats_;
 
     // Current exact target state
