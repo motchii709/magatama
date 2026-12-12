@@ -123,8 +123,12 @@ function Parse-BenchMetrics {
             if ($line -match '\((\d+(?:\.\d+)?)\s*tok/s\)') {
                 $prefillTps = [double]$Matches[1]
             }
-            if ($null -eq $ttftMs -and $line -match 'in\s+(\d+(?:\.\d+)?)\s*ms') {
-                $ttftMs = [double]$Matches[1]
+            if ($null -eq $ttftMs) {
+                if ($line -match 'Wall/TTFT\s*=\s*(\d+(?:\.\d+)?)\s*ms') {
+                    $ttftMs = [double]$Matches[1]
+                } elseif ($line -match 'in\s+(\d+(?:\.\d+)?)\s*ms') {
+                    $ttftMs = [double]$Matches[1]
+                }
             }
         } elseif ($line -match '^\s*Decode\s*:') {
             if ($line -match 'GPU\s*=\s*[0-9.]+\s*ms/tok\s*\((\d+(?:\.\d+)?)\s*tok/s\)') {
@@ -134,7 +138,9 @@ function Parse-BenchMetrics {
             } elseif ($line -match '\((\d+(?:\.\d+)?)\s*tok/s\)') {
                 $decodeTps = [double]$Matches[1]
             }
-            if ($line -match '\((\d+)\s*tok(?:en)?s?\)') {
+            if ($line -match '\((\d+)\s*total\s*tok(?:en)?s?\)') {
+                $genTokens = [int]$Matches[1]
+            } elseif ($line -match '\((\d+)\s*tok(?:en)?s?\)') {
                 $genTokens = [int]$Matches[1]
             } elseif ($line -match '(\d+)\s*steps') {
                 $genTokens = [int]$Matches[1]

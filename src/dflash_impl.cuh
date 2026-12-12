@@ -260,7 +260,7 @@ MGTM_API int32_t magatama_dflash_load(
     if (max_ctx < 64) max_ctx = 64;
     if (max_ctx > 65536) max_ctx = 65536;
 
-    FILE* fp = std::fopen(dflash_mgtm_path, "rb");
+    FILE* fp = mgtm_fopen_utf8(dflash_mgtm_path, "rb");
     if (!fp) return -2;
 
     if (mgtm_fseek64(fp, 0, SEEK_END) != 0) { std::fclose(fp); return -3; }
@@ -1133,9 +1133,9 @@ MGTM_API int32_t magatama_dflash_warmup(
         }
     }
 
-    // 3. Pre-capture DFlash draft graphs for block_size in {4, 8}
-    const int bs_list[2] = {4, 8};
-    for (int b_idx = 0; b_idx < 2; ++b_idx) {
+    // 3. Pre-capture DFlash draft graphs for block_size in {4, 8, 16} (Issue #77)
+    const int bs_list[3] = {4, 8, 16};
+    for (int b_idx = 0; b_idx < 3; ++b_idx) {
         int block_size = bs_list[b_idx];
         if (df->swap_k <= 0) {
             if (!df->draft_graph_exec[b_idx][hm]) {

@@ -69,20 +69,23 @@ foreach ($rel in @("src\magatama_model.cu")) {
 }
 if ($UseExternalNormsRope) { $Sources.Add((Join-Path $RootDir "kernels\norms_rope.cu")) }
 
-if ($Sources.Count -gt 0) {
-    $DllOut = Join-Path $BuildPath "magatama_cuda.dll"
-    $PtxLog = Join-Path $BuildPath "ptxas_dll.log"
-    $NvccArgs = @("-O3", "-std=c++17", "--shared", "--ptxas-options=-v", "-DMAGATAMA_BUILDING_DLL", "-I$(Join-Path $RootDir 'include')", "-I$(Join-Path $RootDir 'kernels')", "-Xcompiler", "/LD /O2 /EHsc /MD /utf-8 /W3") + $GencodeFlags + $Sources + @("-o", $DllOut)
-    Write-Host "[magatama] Building $DllOut ..."
-    $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-    & $Nvcc @NvccArgs 2>&1 | Tee-Object -FilePath $PtxLog
-    $rc = $LASTEXITCODE; $ErrorActionPreference = $prev
-    if ($rc -ne 0) { throw "[magatama] nvcc failed ($rc)" }
-    if (-not (Invoke-PtxasSpillGate -LogPath $PtxLog -AllowStack:$AllowStackFrame)) { Remove-Item -Force -ErrorAction SilentlyContinue $DllOut; exit 1 }
+if ($Sources.Count -eq 0) {
+    throw "[magatama] No CUDA source files found under '$RootDir\src'; cannot build magatama_cuda.dll."
 }
+
+$DllOut = Join-Path $BuildPath "magatama_cuda.dll"
+$PtxLog = Join-Path $BuildPath "ptxas_dll.log"
+$NvccArgs = @("-O3", "-std=c++17", "--shared", "--ptxas-options=-v", "-DMAGATAMA_BUILDING_DLL", "-I$(Join-Path $RootDir 'include')", "-I$(Join-Path $RootDir 'kernels')", "-Xcompiler", "/LD /O2 /EHsc /MD /utf-8 /W3") + $GencodeFlags + $Sources + @("-o", $DllOut)
+Write-Host "[magatama] Building $DllOut ..."
+$prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+& $Nvcc @NvccArgs 2>&1 | Tee-Object -FilePath $PtxLog
+$rc = $LASTEXITCODE; $ErrorActionPreference = $prev
+if ($rc -ne 0) { throw "[magatama] nvcc failed ($rc)" }
+if (-not (Invoke-PtxasSpillGate -LogPath $PtxLog -AllowStack:$AllowStackFrame)) { Remove-Item -Force -ErrorAction SilentlyContinue $DllOut; exit 1 }
 
 if ($BuildBench) {
     $BenchCu = Join-Path $RootDir "tests\bench_dp4a_v4.cu"
+    if (-not (Test-Path $BenchCu)) { throw "[magatama] Missing benchmark source: $BenchCu" }
     $BenchOut = Join-Path $BuildPath "bench_dp4a_v4.exe"
     $BenchLog = Join-Path $BuildPath "ptxas_bench.log"
     $BenchArgs = @("-O3", "-std=c++17", "--ptxas-options=-v", "-I$(Join-Path $RootDir 'include')", "-I$(Join-Path $RootDir 'kernels')", "-Xcompiler", "/O2 /EHsc /MD /utf-8") + $GencodeFlags + @($BenchCu, "-o", $BenchOut)
@@ -95,7 +98,9 @@ if ($BuildBench) {
 
 $InferCpp = Join-Path $RootDir "src\magatama_infer.cpp"
 $ImportLib = Join-Path $BuildPath "magatama_cuda.lib"
-if ((-not $SkipInfer) -and (Test-Path $InferCpp) -and (Test-Path $ImportLib)) {
+if (-not $SkipInfer) {
+    if (-not (Test-Path $InferCpp)) { throw "[magatama] Missing runner source: $InferCpp" }
+    if (-not (Test-Path $ImportLib)) { throw "[magatama] Missing import library: $ImportLib" }
     $InferObj = Join-Path $BuildPath "magatama_infer.obj"
     $InferExe = Join-Path $BuildPath "magatama_infer.exe"
     Write-Host "[magatama] Building $InferExe ..."

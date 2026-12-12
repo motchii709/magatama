@@ -5,9 +5,13 @@
 #include "magatama_cuda.h"
 #include "magatama_spec_sched.hpp"
 #include "mgtm_http.hpp"
+#include "mgtm_unicode_tables.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -41,9 +45,14 @@ static std::vector<std::string> get_utf8_args(int argc, char** argv) {
     if (wargv) {
         args.reserve(wargc);
         for (int i = 0; i < wargc; ++i) {
+            // Issue #83: allocate exact buffer size including NUL, then pop trailing NUL (no 1-byte overflow)
             int len = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
-            std::string s(len > 0 ? len - 1 : 0, '\0');
-            if (len > 1) WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, &s[0], len, nullptr, nullptr);
+            std::string s;
+            if (len > 1) {
+                s.resize((size_t)len);
+                WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, &s[0], len, nullptr, nullptr);
+                s.pop_back();
+            }
             args.push_back(std::move(s));
         }
         LocalFree(wargv);
@@ -253,52 +262,20 @@ static inline bool is_unicode_space(uint32_t cp) {
     return (cp >= 0x2000 && cp <= 0x200A);
 }
 
+// Issue #86: full Unicode 15.0.0 \p{N}, \p{M}, \p{L} range tables (all planes 0..16)
 static inline bool is_unicode_number(uint32_t cp) {
-    if (cp >= '0' && cp <= '9') return true;
-    if (cp == 0xB2 || cp == 0xB3 || cp == 0xB9 || (cp >= 0xBC && cp <= 0xBE)) return true;
-    if (cp >= 0xFF10 && cp <= 0xFF19) return true; // Fullwidth digits
-    if (cp == 0x3007) return true;                 // Ideographic number zero
-    if ((cp >= 0x0660 && cp <= 0x0669) || (cp >= 0x06F0 && cp <= 0x06F9)) return true;
-    if ((cp >= 0x2150 && cp <= 0x218B) || (cp >= 0x2460 && cp <= 0x249B)) return true;
-    return false;
+    if (cp < 0x80u) return (cp >= '0' && cp <= '9');
+    return mgtm_unicode::in_ranges(mgtm_unicode::kNumberRanges, mgtm_unicode::kNumberRangesCount, cp);
 }
 
 static inline bool is_unicode_mark(uint32_t cp) {
-    if (cp >= 0x0300 && cp <= 0x036F) return true; // Combining Diacritical Marks
-    if (cp == 0x3099 || cp == 0x309A) return true; // Combining Kana Voiced Sound Marks
-    if (cp >= 0xFE00 && cp <= 0xFE0F) return true; // Variation Selectors
-    if (cp >= 0x20D0 && cp <= 0x20FF) return true;
-    if (cp >= 0x1AB0 && cp <= 0x1AFF) return true;
-    if (cp >= 0x1DC0 && cp <= 0x1DFF) return true;
-    if (cp >= 0xFE20 && cp <= 0xFE2F) return true;
-    return false;
+    if (cp < 0x80u) return false;
+    return mgtm_unicode::in_ranges(mgtm_unicode::kMarkRanges, mgtm_unicode::kMarkRangesCount, cp);
 }
 
 static inline bool is_unicode_letter(uint32_t cp) {
-    if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return true;
-    if (cp < 0x80) return false;
-    // Hiragana, Katakana, CJK, Hangul, Fullwidth/Halfwidth letters
-    if ((cp >= 0x3041 && cp <= 0x3096) || (cp >= 0x309D && cp <= 0x309F)) return true;
-    if ((cp >= 0x30A1 && cp <= 0x30FA) || (cp >= 0x30FC && cp <= 0x30FF)) return true;
-    if (cp >= 0x4E00 && cp <= 0x9FFF) return true;
-    if (cp >= 0x3400 && cp <= 0x4DBF) return true;
-    if (cp >= 0xF900 && cp <= 0xFAFF) return true;
-    if (cp >= 0x20000 && cp <= 0x2FA1F) return true;
-    if (cp == 0x3005 || cp == 0x3006 || (cp >= 0x3031 && cp <= 0x3035) ||
-        cp == 0x303B || cp == 0x303C) return true;
-    if ((cp >= 0xFF21 && cp <= 0xFF3A) || (cp >= 0xFF41 && cp <= 0xFF5A) ||
-        (cp >= 0xFF66 && cp <= 0xFFBE) || (cp >= 0xFFC2 && cp <= 0xFFDC)) return true;
-    if ((cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0x1100 && cp <= 0x11FF) ||
-        (cp >= 0x3131 && cp <= 0x318E)) return true;
-    // Latin Extended, Greek, Cyrillic, Armenian, Hebrew, Arabic, Devanagari, Thai, etc.
-    if ((cp >= 0x00C0 && cp <= 0x00D6) || (cp >= 0x00D8 && cp <= 0x00F6) ||
-        (cp >= 0x00F8 && cp <= 0x02FF)) return true;
-    if ((cp >= 0x0370 && cp <= 0x052F) && cp != 0x037E && cp != 0x0387) return true;
-    if ((cp >= 0x0531 && cp <= 0x0587) || (cp >= 0x05D0 && cp <= 0x05EA)) return true;
-    if ((cp >= 0x0620 && cp <= 0x064A) || (cp >= 0x066E && cp <= 0x06D5)) return true;
-    if ((cp >= 0x0904 && cp <= 0x0939) || (cp >= 0x0E01 && cp <= 0x0E30)) return true;
-    if (cp >= 0x1E00 && cp <= 0x1EFF) return true;
-    return false;
+    if (cp < 0x80u) return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
+    return mgtm_unicode::in_ranges(mgtm_unicode::kLetterRanges, mgtm_unicode::kLetterRangesCount, cp);
 }
 
 static inline bool is_LM(uint32_t cp) { return is_unicode_letter(cp) || is_unicode_mark(cp); }
@@ -483,9 +460,16 @@ struct JsonCursor {
         bool neg = false;
         if (*p == '-') { neg = true; ++p; }
         if (p >= end || *p < '0' || *p > '9') return false;
-        int64_t v = 0;
-        while (p < end && *p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); ++p; }
-        out = (int32_t)(neg ? -v : v);
+        // Issue #83: prevent int64 overflow and silent int32 wraparound
+        uint64_t v = 0;
+        const uint64_t limit = neg ? (uint64_t)INT32_MAX + 1ull : (uint64_t)INT32_MAX;
+        while (p < end && *p >= '0' && *p <= '9') {
+            uint64_t d = (uint64_t)(*p - '0');
+            if (v > (limit - d) / 10ull) return false;
+            v = v * 10ull + d;
+            ++p;
+        }
+        out = neg ? (v == (uint64_t)INT32_MAX + 1ull ? INT32_MIN : -(int32_t)v) : (int32_t)v;
         return true;
     }
 
@@ -625,10 +609,17 @@ public:
             if (!cur.consume(',')) return false;
         }
 
-        // Build id_to_token table
+        // Build id_to_token table (Issue #83: cap max_id to prevent OOM on crafted tokenizer.json)
+        constexpr int32_t kMaxTokenizerId = 2000000;
         int32_t max_id = 0;
-        for (const auto& kv : vocab) if (kv.second > max_id) max_id = kv.second;
-        for (const auto& at : added_tokens) if (at.id > max_id) max_id = at.id;
+        for (const auto& kv : vocab) {
+            if (kv.second < 0 || kv.second > kMaxTokenizerId) return false;
+            if (kv.second > max_id) max_id = kv.second;
+        }
+        for (const auto& at : added_tokens) {
+            if (at.id < 0 || at.id > kMaxTokenizerId) return false;
+            if (at.id > max_id) max_id = at.id;
+        }
         id_to_token.assign((size_t)max_id + 1, std::string());
         for (const auto& kv : vocab) {
             if (kv.second >= 0) id_to_token[(size_t)kv.second] = kv.first;
@@ -1094,23 +1085,77 @@ int main(int argc, char** argv) {
         } else if (a == "--dflash" && i + 1 < args.size()) {
             dflash_path = args[++i];
         } else if (a == "--verify-m" && i + 1 < args.size()) {
-            verify_m = std::atoi(args[++i].c_str());
+            const std::string& val = args[++i];
+            char* endp = nullptr; errno = 0;
+            long v = std::strtol(val.c_str(), &endp, 10);
+            if (errno != 0 || !endp || *endp != '\0' || v < INT_MIN || v > INT_MAX) {
+                std::fprintf(stderr, "[ERROR] Invalid integer for %s: %s\n", a.c_str(), val.c_str()); return 1;
+            }
+            verify_m = (int32_t)v;
         } else if ((a == "--max-tokens" || a == "-n") && i + 1 < args.size()) {
-            max_tokens = std::atoi(args[++i].c_str());
+            const std::string& val = args[++i];
+            char* endp = nullptr; errno = 0;
+            long v = std::strtol(val.c_str(), &endp, 10);
+            if (errno != 0 || !endp || *endp != '\0' || v < 0 || v > INT_MAX) {
+                std::fprintf(stderr, "[ERROR] Invalid integer for %s: %s\n", a.c_str(), val.c_str()); return 1;
+            }
+            max_tokens = (int32_t)v;
         } else if ((a == "--max-ctx" || a == "-c") && i + 1 < args.size()) {
-            max_ctx = std::atoi(args[++i].c_str());
+            const std::string& val = args[++i];
+            char* endp = nullptr; errno = 0;
+            long v = std::strtol(val.c_str(), &endp, 10);
+            if (errno != 0 || !endp || *endp != '\0' || v <= 0 || v > INT_MAX) {
+                std::fprintf(stderr, "[ERROR] Invalid integer for %s: %s\n", a.c_str(), val.c_str()); return 1;
+            }
+            max_ctx = (int32_t)v;
         } else if (a == "--device" && i + 1 < args.size()) {
-            device_id = std::atoi(args[++i].c_str());
+            const std::string& val = args[++i];
+            char* endp = nullptr; errno = 0;
+            long v = std::strtol(val.c_str(), &endp, 10);
+            if (errno != 0 || !endp || *endp != '\0' || v < 0 || v > INT_MAX) {
+                std::fprintf(stderr, "[ERROR] Invalid integer for %s: %s\n", a.c_str(), val.c_str()); return 1;
+            }
+            device_id = (int32_t)v;
         } else if ((a == "--temp" || a == "--temperature") && i + 1 < args.size()) {
-            temperature = (float)std::atof(args[++i].c_str());
+            const std::string& val = args[++i];
+            char* endp = nullptr; errno = 0;
+            float v = std::strtof(val.c_str(), &endp);
+            if (errno != 0 || !endp || *endp != '\0' || !std::isfinite(v) || v < 0.0f) {
+                std::fprintf(stderr, "[ERROR] Invalid float for %s: %s\n", a.c_str(), val.c_str()); return 1;
+            }
+            temperature = v;
         } else if (a == "--top-p" && i + 1 < args.size()) {
-            top_p = (float)std::atof(args[++i].c_str());
+            const std::string& val = args[++i];
+            char* endp = nullptr; errno = 0;
+            float v = std::strtof(val.c_str(), &endp);
+            if (errno != 0 || !endp || *endp != '\0' || !std::isfinite(v) || v < 0.0f || v > 1.0f) {
+                std::fprintf(stderr, "[ERROR] Invalid float for %s: %s\n", a.c_str(), val.c_str()); return 1;
+            }
+            top_p = v;
         } else if (a == "--top-k" && i + 1 < args.size()) {
-            top_k = std::atoi(args[++i].c_str());
+            const std::string& val = args[++i];
+            char* endp = nullptr; errno = 0;
+            long v = std::strtol(val.c_str(), &endp, 10);
+            if (errno != 0 || !endp || *endp != '\0' || v < 0 || v > INT_MAX) {
+                std::fprintf(stderr, "[ERROR] Invalid integer for %s: %s\n", a.c_str(), val.c_str()); return 1;
+            }
+            top_k = (int32_t)v;
         } else if (a == "--seed" && i + 1 < args.size()) {
-            seed = (uint64_t)std::strtoull(args[++i].c_str(), nullptr, 10);
+            const std::string& val = args[++i];
+            char* endp = nullptr; errno = 0;
+            unsigned long long v = std::strtoull(val.c_str(), &endp, 10);
+            if (errno != 0 || !endp || *endp != '\0') {
+                std::fprintf(stderr, "[ERROR] Invalid uint64 for %s: %s\n", a.c_str(), val.c_str()); return 1;
+            }
+            seed = (uint64_t)v;
         } else if (a == "--vram-margin-mb" && i + 1 < args.size()) {
-            vram_margin_mb = std::atoi(args[++i].c_str());
+            const std::string& val = args[++i];
+            char* endp = nullptr; errno = 0;
+            long v = std::strtol(val.c_str(), &endp, 10);
+            if (errno != 0 || !endp || *endp != '\0' || v < 0 || v > INT_MAX) {
+                std::fprintf(stderr, "[ERROR] Invalid integer for %s: %s\n", a.c_str(), val.c_str()); return 1;
+            }
+            vram_margin_mb = (int32_t)v;
         } else if (a == "--chat") {
             use_chat = true;
         } else if (a == "--think") {
@@ -1124,7 +1169,13 @@ int main(int argc, char** argv) {
         } else if (a == "--host" && i + 1 < args.size()) {
             serve_host = args[++i];
         } else if (a == "--port" && i + 1 < args.size()) {
-            serve_port = std::atoi(args[++i].c_str());
+            const std::string& val = args[++i];
+            char* endp = nullptr; errno = 0;
+            long v = std::strtol(val.c_str(), &endp, 10);
+            if (errno != 0 || !endp || *endp != '\0' || v <= 0 || v > 65535) {
+                std::fprintf(stderr, "[ERROR] Invalid port for %s: %s\n", a.c_str(), val.c_str()); return 1;
+            }
+            serve_port = (int32_t)v;
         } else if (a == "--bench") {
             bench_mode = true;
         } else if (a == "--print-ids") {
@@ -1208,9 +1259,12 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // Configure VRAM safety margin before model load (Issue #28)
+    // Configure VRAM safety margin before model load (Issue #28, #83)
     if (vram_margin_mb >= 0) {
-        magatama_set_vram_margin_mb(vram_margin_mb);
+        int32_t mrc = magatama_set_vram_margin_mb(vram_margin_mb);
+        if (mrc != 0) {
+            std::fprintf(stderr, "[WARN] magatama_set_vram_margin_mb(%d) failed (rc=%d)\n", vram_margin_mb, mrc);
+        }
     }
 
     // Load model via magatama_cuda.lib
@@ -1233,7 +1287,10 @@ int main(int argc, char** argv) {
         sp.top_p       = top_p;
         sp.top_k       = top_k;
         sp.seed        = (seed != 0) ? seed : (uint64_t)std::time(nullptr);
-        magatama_model_set_sampling(handle, &sp);
+        int32_t src = magatama_model_set_sampling(handle, &sp);
+        if (src != 0) {
+            std::fprintf(stderr, "[WARN] magatama_model_set_sampling failed (rc=%d)\n", src);
+        }
     }
 
     std::printf("[LOADED] model=%.2fs | tokenizer=%.1fms | layers=%d hidden=%d vocab=%d max_ctx=%d\n"
@@ -1531,7 +1588,10 @@ int main(int argc, char** argv) {
                 sp.top_p       = creq.top_p;
                 sp.top_k       = creq.top_k;
                 sp.seed        = (creq.seed != 0) ? creq.seed : (uint64_t)std::time(nullptr) + req_counter;
-                magatama_model_set_sampling(handle, &sp);
+                int32_t src = magatama_model_set_sampling(handle, &sp);
+        if (src != 0) {
+            std::fprintf(stderr, "[WARN] magatama_model_set_sampling failed (rc=%d)\n", src);
+        }
 
                 std::string chat_str = magatama::http::format_qwen_chat_prompt(creq.messages, no_think);
                 std::vector<int32_t> ids = tok.encode(chat_str);
@@ -1747,9 +1807,10 @@ int main(int argc, char** argv) {
                 out->draft_ms = dms;
                 return 0;
             };
-            mtp_cb.on_commit = [](void* ud, int32_t n_acc, int32_t, int32_t, int32_t, int32_t, int32_t) {
+            mtp_cb.on_commit = [](void* ud, int32_t, int32_t n_emitted, int32_t, int32_t, int32_t, int32_t) {
                 auto* r = static_cast<SpecRuntime*>(ud);
-                magatama_mtp_sync_kv_pos(r->mtp, r->mtp_saved_kv_pos + n_acc);
+                // Issue #75: sync MTP KV length by n_emitted (= n_acc + 1 bonus token)
+                magatama_mtp_sync_kv_pos(r->mtp, r->mtp_saved_kv_pos + n_emitted);
             };
         }
 

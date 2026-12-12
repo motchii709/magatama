@@ -270,6 +270,20 @@ pub fn verify_file(path: &Path, full_verify: bool) -> Result<VerifyReport, Strin
                 "invalid data range [{data_offset}..+{span}) out of bounds for tensor {name}"
             ));
         }
+        // Issue #83: validate tensor payload falls strictly within its declared VRAM or Host section
+        let (sec_off, sec_size, sec_label) = if location == 0 {
+            (hdr.vram_data_offset, hdr.vram_data_size, "VRAM")
+        } else {
+            (hdr.host_data_offset, hdr.host_data_size, "HOST")
+        };
+        let in_section = data_offset >= sec_off
+            && data_offset - sec_off <= sec_size
+            && span <= sec_size - (data_offset - sec_off);
+        if !in_section {
+            return Err(format!(
+                "tensor {name} (location={location}/{sec_label}) range [{data_offset}..+{span}) outside {sec_label} section [{sec_off}..+{sec_size})"
+            ));
+        }
 
         let mut tsha = [0u8; 32];
         tsha.copy_from_slice(&rec[80..112]);

@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -77,12 +78,16 @@ struct ChatCompletionRequest {
 namespace detail {
 
 inline void append_utf8_cp(std::string& out, uint32_t cp) {
-    if (cp <= 0x7F) {
+    // Issue #85: guard against lone surrogates and >U+10FFFF (replace with U+FFFD)
+    if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+        cp = 0xFFFDu;
+    }
+    if (cp <= 0x7Fu) {
         out.push_back((char)cp);
-    } else if (cp <= 0x7FF) {
+    } else if (cp <= 0x7FFu) {
         out.push_back((char)(0xC0 | (cp >> 6)));
         out.push_back((char)(0x80 | (cp & 0x3F)));
-    } else if (cp <= 0xFFFF) {
+    } else if (cp <= 0xFFFFu) {
         out.push_back((char)(0xE0 | (cp >> 12)));
         out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
         out.push_back((char)(0x80 | (cp & 0x3F)));
@@ -151,11 +156,14 @@ struct MiniJson {
                 case 'u': {
                     uint32_t cp = 0;
                     if (!parse_u16(cp)) return false;
-                    if (cp >= 0xD800 && cp <= 0xDBFF && p + 6 <= end && p[0] == '\\' && p[1] == 'u') {
+                    // Issue #85: reject lone low surrogates and unpaired/invalid high surrogates
+                    if (cp >= 0xDC00u && cp <= 0xDFFFu) return false;
+                    if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                        if (p + 6 > end || p[0] != '\\' || p[1] != 'u') return false;
                         p += 2;
                         uint32_t lo = 0;
-                        if (!parse_u16(lo)) return false;
-                        cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                        if (!parse_u16(lo) || lo < 0xDC00u || lo > 0xDFFFu) return false;
+                        cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
                     }
                     append_utf8_cp(out, cp);
                     break;
@@ -363,6 +371,7 @@ inline std::string build_sse_chunk(
 struct HttpRequest {
     std::string method;
     std::string path;
+    std::map<std::string, std::string> headers;
     std::string body;
 };
 
@@ -447,6 +456,7 @@ inline bool parse_http_request(const std::string& raw, HttpRequest& out, size_t&
     size_t qpos = out.path.find('?');
     if (qpos != std::string::npos) out.path.resize(qpos);
 
+    out.headers.clear();
     content_length = 0;
     size_t pos = line_end + 2;
     while (pos < sep) {
@@ -457,8 +467,12 @@ inline bool parse_http_request(const std::string& raw, HttpRequest& out, size_t&
         if (colon != std::string::npos) {
             std::string key = line.substr(0, colon);
             for (char& ch : key) ch = (char)std::tolower((unsigned char)ch);
+            size_t vs = colon + 1;
+            while (vs < line.size() && (line[vs] == ' ' || line[vs] == '\t')) ++vs;
+            std::string val = line.substr(vs);
+            out.headers[key] = val;
             if (key == "content-length") {
-                content_length = (size_t)std::strtoull(line.c_str() + colon + 1, nullptr, 10);
+                content_length = (size_t)std::strtoull(val.c_str(), nullptr, 10);
             }
         }
         pos = nl + 2;
@@ -536,10 +550,19 @@ public:
             int cli_len = sizeof(cli);
             SOCKET cfd = ::accept(listen_fd, (sockaddr*)&cli, &cli_len);
             if (cfd == INVALID_SOCKET) continue;
+            // Issue #84: bound recv/send so half-open clients cannot stall the server indefinitely
+            DWORD rcv_ms = 30000;
+            DWORD snd_ms = 60000;
+            ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rcv_ms, sizeof(rcv_ms));
+            ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&snd_ms, sizeof(snd_ms));
 #else
             socklen_t cli_len = sizeof(cli);
             int cfd = ::accept(listen_fd, (sockaddr*)&cli, &cli_len);
             if (cfd < 0) continue;
+            timeval rcv_tv{30, 0};
+            timeval snd_tv{60, 0};
+            ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+            ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
 #endif
             std::string raw;
             raw.reserve(4096);
@@ -548,7 +571,54 @@ public:
             size_t header_end = 0;
             size_t content_len = 0;
             bool headers_ready = false;
+            bool is_chunked = false;
+            bool sent_continue = false;
+            bool payload_too_large = false;
             constexpr size_t kMaxReqBytes = 4u * 1024u * 1024u;
+
+            auto ci_contains = [](const std::string& hay, const char* needle) -> bool {
+                std::string low = hay;
+                for (char& ch : low) ch = (char)std::tolower((unsigned char)ch);
+                return low.find(needle) != std::string::npos;
+            };
+
+            auto decode_chunked_complete = [&](const std::string& s, size_t start, std::string& decoded, bool& bad_chunk) -> bool {
+                decoded.clear();
+                bad_chunk = false;
+                size_t pos = start;
+                while (true) {
+                    size_t crlf = s.find("\r\n", pos);
+                    if (crlf == std::string::npos) return false;
+                    std::string sz_line = s.substr(pos, crlf - pos);
+                    size_t semi = sz_line.find(';');
+                    if (semi != std::string::npos) sz_line.resize(semi);
+                    while (!sz_line.empty() && (sz_line.back() == ' ' || sz_line.back() == '\t')) sz_line.pop_back();
+                    if (sz_line.empty()) { bad_chunk = true; return false; }
+                    size_t chunk_sz = 0;
+                    for (char ch : sz_line) {
+                        int hv = detail::MiniJson::hex_val(ch);
+                        if (hv < 0) { bad_chunk = true; return false; }
+                        if (chunk_sz > (kMaxReqBytes >> 4)) { bad_chunk = true; return false; }
+                        chunk_sz = (chunk_sz << 4) | (size_t)hv;
+                    }
+                    pos = crlf + 2;
+                    if (chunk_sz == 0) {
+                        // Wait for terminating CRLF (or trailer + CRLFCRLF)
+                        if (pos + 2 <= s.size() && s[pos] == '\r' && s[pos + 1] == '\n') return true;
+                        if (s.find("\r\n\r\n", pos) != std::string::npos) return true;
+                        return false;
+                    }
+                    if (decoded.size() + chunk_sz > kMaxReqBytes) { bad_chunk = true; return false; }
+                    if (pos + chunk_sz + 2 > s.size()) return false;
+                    decoded.append(s, pos, chunk_sz);
+                    if (s[pos + chunk_sz] != '\r' || s[pos + chunk_sz + 1] != '\n') { bad_chunk = true; return false; }
+                    pos += chunk_sz + 2;
+                }
+            };
+
+            std::string chunked_body;
+            bool chunk_done = false;
+            bool chunk_bad = false;
 
             while (raw.size() < kMaxReqBytes) {
 #ifdef _WIN32
@@ -557,23 +627,62 @@ public:
                 ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
 #endif
                 if (n <= 0) break;
+                if (raw.size() + (size_t)n > kMaxReqBytes) {
+                    payload_too_large = true;
+                    break;
+                }
                 raw.append(buf, (size_t)n);
                 if (!headers_ready) {
                     headers_ready = parse_http_request(raw, req, header_end, content_len);
+                    if (headers_ready) {
+                        auto te_it = req.headers.find("transfer-encoding");
+                        if (te_it != req.headers.end() && ci_contains(te_it->second, "chunked")) {
+                            is_chunked = true;
+                        }
+                        if (!is_chunked && header_end + content_len > kMaxReqBytes) {
+                            payload_too_large = true;
+                            break;
+                        }
+                        auto exp_it = req.headers.find("expect");
+                        if (!sent_continue && exp_it != req.headers.end() && ci_contains(exp_it->second, "100-continue")) {
+                            const char* cont = "HTTP/1.1 100 Continue\r\n\r\n";
+                            ::send(cfd, cont, (int)std::strlen(cont), 0);
+                            sent_continue = true;
+                        }
+                    }
                 }
-                if (headers_ready && raw.size() >= header_end + content_len) break;
+                if (headers_ready) {
+                    if (is_chunked) {
+                        chunk_done = decode_chunked_complete(raw, header_end, chunked_body, chunk_bad);
+                        if (chunk_done || chunk_bad) break;
+                    } else if (raw.size() >= header_end + content_len) {
+                        break;
+                    }
+                }
             }
 
             SocketWriter writer(cfd);
-            if (headers_ready) {
-                if (content_len > 0 && raw.size() >= header_end) {
-                    size_t avail = raw.size() - header_end;
-                    req.body = raw.substr(header_end, (avail < content_len) ? avail : content_len);
-                }
-                if (req.method == "OPTIONS") {
-                    writer.send_cors_preflight();
+            if (payload_too_large) {
+                writer.send_json(413, "Payload Too Large", "{\"error\":{\"message\":\"Request exceeds 4 MiB limit\"}}");
+            } else if (headers_ready) {
+                if (is_chunked) {
+                    if (chunk_bad || !chunk_done) {
+                        writer.send_json(400, "Bad Request", "{\"error\":{\"message\":\"Malformed chunked request body\"}}");
+                    } else {
+                        req.body = std::move(chunked_body);
+                        if (req.method == "OPTIONS") writer.send_cors_preflight();
+                        else handler(req, writer);
+                    }
                 } else {
-                    handler(req, writer);
+                    if (content_len > 0 && raw.size() >= header_end) {
+                        size_t avail = raw.size() - header_end;
+                        req.body = raw.substr(header_end, (avail < content_len) ? avail : content_len);
+                    }
+                    if (req.method == "OPTIONS") {
+                        writer.send_cors_preflight();
+                    } else {
+                        handler(req, writer);
+                    }
                 }
             } else {
                 writer.send_json(400, "Bad Request", "{\"error\":{\"message\":\"Malformed HTTP request\"}}");

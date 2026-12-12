@@ -274,7 +274,7 @@ fn run_bench(args: &[String]) {
         if res.max_width_diff == 0.0 { "BIT-EXACT" } else { "DIFF" },
     );
     println!(
-        "CTX={} | KV4 total={:.1} MiB (VRAM={:.1} MiB, HostPinned={:.1} MiB, mode={}) | PCIe DMA={:.2} GB/s ({:.2} ms/FullAttn-layer prefetch)",
+        "CTX={} | Projected KV4 total={:.1} MiB (VRAM={:.1} MiB, HostPinned={:.1} MiB, mode={}) | PCIe DMA={:.2} GB/s ({:.2} ms/FullAttn-layer prefetch)",
         res.ctx_len,
         res.kv4_total_bytes as f64 / 1_048_576.0,
         res.kv4_vram_bytes as f64 / 1_048_576.0,
@@ -286,7 +286,9 @@ fn run_bench(args: &[String]) {
 }
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
+    let args: Vec<String> = env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     if args.len() < 2 {
         usage();
         process::exit(2);
@@ -326,10 +328,10 @@ fn main() {
                     if !is_verify {
                         let mut flag_names = Vec::new();
                         let fl = rep.header.flags;
-                        if fl & (1 << 0) != 0 { flag_names.push("HAS_HOST_EMBED"); }
-                        if fl & (1 << 1) != 0 { flag_names.push("VISION_EXCLUDED"); }
-                        if fl & (1 << 2) != 0 { flag_names.push("HAS_TENSOR_SHA256"); }
-                        if fl & (1 << 3) != 0 { flag_names.push("HAS_MTP_HEAD"); }
+                        if fl & (1 << 0) != 0 { flag_names.push("HAS_MTP"); }
+                        if fl & (1 << 1) != 0 { flag_names.push("HAS_HOST_EMBED"); }
+                        if fl & (1 << 2) != 0 { flag_names.push("VISION_EXCLUDED"); }
+                        if fl & (1 << 3) != 0 { flag_names.push("HAS_TENSOR_SHA256"); }
                         if fl & (1 << 4) != 0 { flag_names.push("GSQ_RCO_CALIBRATED"); }
                         let rco_count = rep.tensors.iter().filter(|t| (t.tensor_flags & (1 << 2)) != 0).count();
                         println!(

@@ -366,7 +366,13 @@ def quantize_lm_head_rco_chunked(
 ) -> bytes:
     """Chunked GSQ-RCO for lm_head [248320, 4096] (fits in < 600 MB VRAM)."""
     rows, cols = entry["shape"]
-    elem_b = 2 if entry["st_dtype"] in ("BF16", "F16") else 4
+    st_dtype = entry["st_dtype"]
+    if st_dtype in ("BF16", "F16"):
+        elem_b = 2
+    elif st_dtype == "F32":
+        elem_b = 4
+    else:
+        raise ValueError(f"Unsupported lm_head safetensors dtype: {st_dtype}")
     chunk = 16384
     Z = float((1 << bits) - 1)
     G = 128
@@ -378,10 +384,7 @@ def quantize_lm_head_rco_chunked(
         for r0 in range(0, rows, chunk):
             rc = min(chunk, rows - r0)
             raw = fin.read(rc * cols * elem_b)
-            if entry["st_dtype"] == "BF16":
-                arr = (np.frombuffer(raw, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32).reshape(rc, cols)
-            else:
-                arr = np.frombuffer(raw, dtype=np.float16).astype(np.float32).reshape(rc, cols)
+            arr = raw_to_f32_np(raw, st_dtype, (rc, cols))
             W = torch.from_numpy(arr).to(device=device, dtype=torch.float32)
             Q_all = torch.empty((rc, cols), dtype=torch.uint8, device=device)
             S_all = torch.empty((rc, n_groups), dtype=torch.float16, device=device)

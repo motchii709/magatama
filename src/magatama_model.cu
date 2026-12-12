@@ -1682,6 +1682,24 @@ static inline bool mgtm_range_in_file(uint64_t off, uint64_t sz, uint64_t fsize)
     return off <= fsize && sz <= (fsize - off);
 }
 
+// Issue #82: UTF-8 path fopen helper so non-ASCII (e.g. Japanese) Windows paths open cleanly
+static inline FILE* mgtm_fopen_utf8(const char* path, const char* mode) {
+    if (!path || !mode) return nullptr;
+#ifdef _WIN32
+    int wplen = MultiByteToWideChar(CP_UTF8, 0, path, -1, nullptr, 0);
+    int wmlen = MultiByteToWideChar(CP_UTF8, 0, mode, -1, nullptr, 0);
+    if (wplen > 0 && wmlen > 0) {
+        std::vector<wchar_t> wpath((size_t)wplen);
+        std::vector<wchar_t> wmode((size_t)wmlen);
+        MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath.data(), wplen);
+        MultiByteToWideChar(CP_UTF8, 0, mode, -1, wmode.data(), wmlen);
+        FILE* fp = _wfopen(wpath.data(), wmode.data());
+        if (fp) return fp;
+    }
+#endif
+    return std::fopen(path, mode);
+}
+
 static inline void parse_eos_ids_from_meta_json(const std::string& json, std::vector<int32_t>& out) {
     out.clear();
     if (json.empty()) return;
@@ -1760,7 +1778,7 @@ MGTM_API int32_t magatama_model_load_on_device(
         return -7;
     }
 
-    FILE* fp = std::fopen(mgtm_path, "rb");
+    FILE* fp = mgtm_fopen_utf8(mgtm_path, "rb");
     if (!fp) return -2;
 
     // Issue #12: Determine actual file size before trusting any header offset/size/count
@@ -2068,10 +2086,25 @@ MGTM_API int32_t magatama_model_load_on_device(
     size_t ssm_elems = 24ULL * 32 * 128 * 128;
     size_t conv_elems = 24ULL * 8192 * 4;
     size_t kv_elems = 8ULL * 2 * (size_t)max_ctx * 4 * 256;
+    size_t kv_bytes = kv_elems * sizeof(half);
     MGTM_LOAD_CUDA(cudaMalloc(&m->d_ssm_slab, ssm_elems * sizeof(float)), -14, "cudaMalloc(d_ssm_slab)");
     MGTM_LOAD_CUDA(cudaMalloc(&m->d_conv_slab, conv_elems * sizeof(float)), -14, "cudaMalloc(d_conv_slab)");
-    MGTM_LOAD_CUDA(cudaMalloc(&m->d_kv_slab, kv_elems * sizeof(half)), -14, "cudaMalloc(d_kv_slab)");
-    m->kv_slab_bytes = kv_elems * sizeof(half);
+    {
+        cudaError_t kv_err = cudaMalloc(&m->d_kv_slab, kv_bytes);
+        if (kv_err != cudaSuccess) {
+            size_t free_b = 0, total_b = 0;
+            cudaMemGetInfo(&free_b, &total_b);
+            std::fprintf(stderr,
+                "[MGTM-LOAD] cudaMalloc(d_kv_slab) failed (%s): FP16 KV for max_ctx=%d requires %.1f MiB (32 KiB/tok), free VRAM=%.1f MiB / %.1f MiB. Lower --max-ctx to fit available VRAM.\n",
+                cudaGetErrorString(kv_err), max_ctx,
+                (double)kv_bytes / 1048576.0,
+                (double)free_b / 1048576.0,
+                (double)total_b / 1048576.0);
+            magatama_model_free(m);
+            return -14;
+        }
+    }
+    m->kv_slab_bytes = kv_bytes;
     m->vram_state_kv_bytes = ssm_elems * sizeof(float) + conv_elems * sizeof(float) + m->kv_slab_bytes;
 
     int lin_idx = 0, full_idx = 0;
@@ -2113,9 +2146,9 @@ MGTM_API int32_t magatama_model_load_on_device(
     MGTM_LOAD_CUDA(cudaMalloc(&m->d_logits, LC * Qwen35Model::VOCAB * sizeof(float)), -20, "cudaMalloc(d_logits)");
     MGTM_LOAD_CUDA(cudaMalloc(&m->d_x_q8, MB * (Qwen35Model::INTER / 16) * sizeof(int4)), -20, "cudaMalloc(d_x_q8)");
     MGTM_LOAD_CUDA(cudaMalloc(&m->d_x_s, MB * (Qwen35Model::INTER / 64) * sizeof(float)), -20, "cudaMalloc(d_x_s)");
-    MGTM_LOAD_CUDA(cudaMalloc(&m->d_arg_v, MB * 112 * sizeof(float)), -20, "cudaMalloc(d_arg_v)");
-    MGTM_LOAD_CUDA(cudaMalloc(&m->d_arg_i, MB * 112 * sizeof(int32_t)), -20, "cudaMalloc(d_arg_i)");
-    MGTM_LOAD_CUDA(cudaMalloc(&m->d_arg_v2, MB * 112 * sizeof(float)), -20, "cudaMalloc(d_arg_v2)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_arg_v, MB * magatama::ARGMAX_MAX_BLKS * sizeof(float)), -20, "cudaMalloc(d_arg_v)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_arg_i, MB * magatama::ARGMAX_MAX_BLKS * sizeof(int32_t)), -20, "cudaMalloc(d_arg_i)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_arg_v2, MB * magatama::ARGMAX_MAX_BLKS * sizeof(float)), -20, "cudaMalloc(d_arg_v2)");
     MGTM_LOAD_CUDA(cudaMalloc(&m->d_next_tok, MB * sizeof(int32_t)), -20, "cudaMalloc(d_next_tok)");
     MGTM_LOAD_CUDA(cudaMalloc(&m->d_fa_part_o, (size_t)Qwen35Model::Q_HEADS * Qwen35Model::FA_SPLIT_K * Qwen35Model::HEAD_DIM * sizeof(float)), -20, "cudaMalloc(d_fa_part_o)");
     MGTM_LOAD_CUDA(cudaMalloc(&m->d_fa_part_ml, (size_t)Qwen35Model::Q_HEADS * Qwen35Model::FA_SPLIT_K * 2 * sizeof(float)), -20, "cudaMalloc(d_fa_part_ml)");
@@ -2481,10 +2514,20 @@ static void record_forward_kernels(magatama::Qwen35Model* m, bool compute_logits
             launch_linear_prequant(m, L.out_proj, m->d_proj);
             lin_idx++;
         } else {
+            // Issue #80: re-quantize activation when mixed-dtype full-attn projections have different group sizes
             int g_q = (L.q_proj.dtype == 10) ? 64 : 128;
-            launch_rmsnorm_quant(m, prev_proj, L.input_layernorm, nullptr, g_q);
+            int g_k = (L.k_proj.dtype == 10) ? 64 : 128;
+            int g_v = (L.v_proj.dtype == 10) ? 64 : 128;
+            bool kv_diff = (g_k != g_q) || (g_v != g_q);
+            launch_rmsnorm_quant(m, prev_proj, L.input_layernorm, kv_diff ? m->d_norm : nullptr, g_q);
             launch_linear_prequant(m, L.q_proj, m->d_qkv);
+            if (g_k != g_q) {
+                quantize_x(m, m->d_norm, Qwen35Model::HIDDEN, g_k);
+            }
             launch_linear_prequant(m, L.k_proj, m->d_k);
+            if (g_v != g_k) {
+                quantize_x(m, m->d_norm, Qwen35Model::HIDDEN, g_v);
+            }
             launch_linear_prequant(m, L.v_proj, m->d_v);
 
             full_attn_qknorm_rope_cache_kernel<<<20, 256, 0, m->stream>>>(
@@ -2509,10 +2552,14 @@ static void record_forward_kernels(magatama::Qwen35Model* m, bool compute_logits
             launch_linear_prequant(m, L.o_proj, m->d_proj);
         }
 
-        // Fused residual_add + post_attn_layernorm + Q8 quant -> MLP (SwiGLU)
+        // Fused residual_add + post_attn_layernorm + Q8 quant -> MLP (SwiGLU) (Issue #80: mixed-dtype guard)
         int g_mlp = (L.gate_proj.dtype == 10) ? 64 : 128;
-        launch_rmsnorm_quant(m, m->d_proj, L.post_attn_layernorm, nullptr, g_mlp);
+        int g_up  = (L.up_proj.dtype == 10) ? 64 : 128;
+        launch_rmsnorm_quant(m, m->d_proj, L.post_attn_layernorm, (g_up != g_mlp) ? m->d_norm : nullptr, g_mlp);
         launch_linear_prequant(m, L.gate_proj, m->d_mlp_gate);
+        if (g_up != g_mlp) {
+            quantize_x(m, m->d_norm, Qwen35Model::HIDDEN, g_up);
+        }
         launch_linear_prequant(m, L.up_proj, m->d_mlp_up);
 
         int g_dn = (L.down_proj.dtype == 10) ? 64 : 128;
@@ -3046,10 +3093,20 @@ static void record_forward_batch_range(
             launch_linear_prequant_m(m, L.out_proj, m->d_x_q8, m->d_x_s, m->d_proj, M);
             lin_idx++;
         } else {
+            // Issue #80: re-quantize activation when mixed-dtype full-attn projections have different group sizes
             int g_q = (L.q_proj.dtype == 10) ? 64 : 128;
-            launch_rmsnorm_quant_batch(m, prev_proj, L.input_layernorm, nullptr, M, g_q);
+            int g_k = (L.k_proj.dtype == 10) ? 64 : 128;
+            int g_v = (L.v_proj.dtype == 10) ? 64 : 128;
+            bool kv_diff = (g_k != g_q) || (g_v != g_q);
+            launch_rmsnorm_quant_batch(m, prev_proj, L.input_layernorm, kv_diff ? m->d_norm : nullptr, M, g_q);
             launch_linear_prequant_m(m, L.q_proj, m->d_x_q8, m->d_x_s, m->d_qkv, M);
+            if (g_k != g_q) {
+                quantize_x_batch(m, m->d_norm, M, Qwen35Model::HIDDEN, g_k);
+            }
             launch_linear_prequant_m(m, L.k_proj, m->d_x_q8, m->d_x_s, m->d_k, M);
+            if (g_v != g_k) {
+                quantize_x_batch(m, m->d_norm, M, Qwen35Model::HIDDEN, g_v);
+            }
             launch_linear_prequant_m(m, L.v_proj, m->d_x_q8, m->d_x_s, m->d_v, M);
             full_attn_qknorm_rope_cache_batch_kernel<<<dim3(20, M), 256, 0, m->stream>>>(
                 m->d_qkv, m->d_k, m->d_v, L.q_norm, L.k_norm, L.k_cache, L.v_cache, m->d_pos
@@ -3063,8 +3120,12 @@ static void record_forward_batch_range(
         }
 
         int g_mlp = (L.gate_proj.dtype == 10) ? 64 : 128;
-        launch_rmsnorm_quant_batch(m, m->d_proj, L.post_attn_layernorm, nullptr, M, g_mlp);
+        int g_up  = (L.up_proj.dtype == 10) ? 64 : 128;
+        launch_rmsnorm_quant_batch(m, m->d_proj, L.post_attn_layernorm, (g_up != g_mlp) ? m->d_norm : nullptr, M, g_mlp);
         launch_linear_prequant_m(m, L.gate_proj, m->d_x_q8, m->d_x_s, m->d_mlp_gate, M);
+        if (g_up != g_mlp) {
+            quantize_x_batch(m, m->d_norm, M, Qwen35Model::HIDDEN, g_up);
+        }
         launch_linear_prequant_m(m, L.up_proj, m->d_x_q8, m->d_x_s, m->d_mlp_up, M);
 
         int g_dn = (L.down_proj.dtype == 10) ? 64 : 128;

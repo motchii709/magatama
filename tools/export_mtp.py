@@ -7,7 +7,7 @@ import torch
 from safetensors import safe_open
 
 from mgtm_format import (
-    HEADER_STRUCT, MGTM_FORMAT_VERSION, MGTM_HEADER_SIZE, MGTM_MAGIC,
+    HEADER_STRUCT, MGTM_ALIGN_BYTES, MGTM_FORMAT_VERSION, MGTM_HEADER_SIZE, MGTM_MAGIC,
     MGTM_TENSOR_DESC_SIZE, TENSOR_DESC_STRUCT, MgtmDtype, MgtmHeaderFlags,
     MgtmLocation, MgtmTensorFlags, MgtmTensorRole, align_up, dtype_group_size,
 )
@@ -67,17 +67,17 @@ def main():
         name_offs.append((len(strtab), len(b)))
         strtab.extend(b)
 
-    meta_off = align_up(MGTM_HEADER_SIZE, 64)
-    dir_off = align_up(meta_off + len(meta), 64)
+    meta_off = align_up(MGTM_HEADER_SIZE, MGTM_ALIGN_BYTES)
+    dir_off = align_up(meta_off + len(meta), MGTM_ALIGN_BYTES)
     dir_size = len(tensors) * MGTM_TENSOR_DESC_SIZE
-    str_off = align_up(dir_off + dir_size, 64)
+    str_off = align_up(dir_off + dir_size, MGTM_ALIGN_BYTES)
     vram_off = align_up(str_off + len(strtab), 4096)
 
     vram_buf = bytearray()
     descs = []
     for (name, dt, shape, raw), (noff, nlen) in zip(tensors, name_offs):
         off = vram_off + len(vram_buf)
-        pad = align_up(len(raw), 256)
+        pad = align_up(len(raw), MGTM_ALIGN_BYTES)
         vram_buf.extend(raw)
         vram_buf.extend(b"\x00" * (pad - len(raw)))
         s4 = list(shape) + [0] * (4 - len(shape))

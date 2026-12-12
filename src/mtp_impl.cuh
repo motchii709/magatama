@@ -166,7 +166,7 @@ MGTM_API int32_t magatama_mtp_load(
     if (max_ctx < 64) max_ctx = 64;
     if (max_ctx > 65536) max_ctx = 65536;
 
-    FILE* fp = std::fopen(mtp_mgtm_path, "rb");
+    FILE* fp = mgtm_fopen_utf8(mtp_mgtm_path, "rb");
     if (!fp) return -2;
 
     if (mgtm_fseek64(fp, 0, SEEK_END) != 0) { std::fclose(fp); return -3; }
@@ -204,9 +204,24 @@ MGTM_API int32_t magatama_mtp_load(
         std::fclose(fp); return -6;
     }
 
+    auto is_known_mgtm_dtype = [](uint16_t dt) -> bool {
+        return dt == 0 || dt == 1 || dt == 2 || dt == 3 || dt == 10 || dt == 11 || dt == 12;
+    };
+    auto is_quant_dp4a_dtype = [](uint16_t dt) -> bool {
+        return dt == 10 || dt == 11 || dt == 12;
+    };
+
     for (const auto& d : descs) {
         if ((uint64_t)d.name_offset > hdr.strtab_size ||
             (uint64_t)d.name_len > hdr.strtab_size - (uint64_t)d.name_offset) {
+            std::fclose(fp); return -6;
+        }
+        // Issue #90: validate dtype, location, ndim, 128B alignment, and VRAM/Host section bounds
+        if (!is_known_mgtm_dtype(d.dtype) || d.ndim == 0 || d.ndim > 4 || d.location > 1) {
+            std::fclose(fp); return -6;
+        }
+        uint64_t expected_pad = (d.data_bytes + 127ULL) & ~127ULL;
+        if (d.padded_bytes != 0 && ((d.padded_bytes & 127ULL) != 0 || d.padded_bytes < expected_pad)) {
             std::fclose(fp); return -6;
         }
         uint64_t sz = d.padded_bytes ? d.padded_bytes : d.data_bytes;
@@ -217,6 +232,12 @@ MGTM_API int32_t magatama_mtp_load(
             if (d.data_offset < hdr.vram_offset) { std::fclose(fp); return -6; }
             uint64_t rel = d.data_offset - hdr.vram_offset;
             if (rel > hdr.vram_size || sz > hdr.vram_size - rel) {
+                std::fclose(fp); return -6;
+            }
+        } else {
+            if (hdr.host_size == 0 || d.data_offset < hdr.host_offset) { std::fclose(fp); return -6; }
+            uint64_t rel = d.data_offset - hdr.host_offset;
+            if (rel > hdr.host_size || sz > hdr.host_size - rel) {
                 std::fclose(fp); return -6;
             }
         }
@@ -255,6 +276,13 @@ MGTM_API int32_t magatama_mtp_load(
     cudaFreeHost(stage);
     std::fclose(fp);
 
+    auto check_mtp_1d = [&](const MgtmTensorDescRaw& d, uint64_t exp0) -> bool {
+        return d.dtype == 1 && d.ndim == 1 && d.shape[0] == exp0;
+    };
+    auto check_mtp_2d = [&](const MgtmTensorDescRaw& d, uint64_t exp0, uint64_t exp1) -> bool {
+        return is_quant_dp4a_dtype(d.dtype) && d.ndim == 2 && d.shape[0] == exp0 && d.shape[1] == exp1;
+    };
+    bool shape_ok = true;
     for (const auto& d : descs) {
         if (d.location != 0) continue;
         std::string name(strtab.data() + d.name_offset, d.name_len);
@@ -262,21 +290,56 @@ MGTM_API int32_t magatama_mtp_load(
         int N = (int)d.shape[0];
         int K = (d.ndim >= 2) ? (int)d.shape[1] : 1;
 
-        if (name == "mtp.pre_fc_norm_embedding.weight")         mtp->pre_fc_norm_embedding = reinterpret_cast<const half*>(ptr);
-        else if (name == "mtp.pre_fc_norm_hidden.weight")       mtp->pre_fc_norm_hidden    = reinterpret_cast<const half*>(ptr);
-        else if (name == "mtp.fc.weight")                       mtp->fc                    = make_quant_linear(ptr, d.dtype, N, K);
-        else if (name == "mtp.layers.0.input_layernorm.weight") mtp->input_layernorm       = reinterpret_cast<const half*>(ptr);
-        else if (name == "mtp.layers.0.post_attention_layernorm.weight") mtp->post_attn_layernorm = reinterpret_cast<const half*>(ptr);
-        else if (name == "mtp.layers.0.self_attn.q_proj.weight") mtp->q_proj               = make_quant_linear(ptr, d.dtype, N, K);
-        else if (name == "mtp.layers.0.self_attn.k_proj.weight") mtp->k_proj               = make_quant_linear(ptr, d.dtype, N, K);
-        else if (name == "mtp.layers.0.self_attn.v_proj.weight") mtp->v_proj               = make_quant_linear(ptr, d.dtype, N, K);
-        else if (name == "mtp.layers.0.self_attn.o_proj.weight") mtp->o_proj               = make_quant_linear(ptr, d.dtype, N, K);
-        else if (name == "mtp.layers.0.self_attn.q_norm.weight") mtp->q_norm               = reinterpret_cast<const half*>(ptr);
-        else if (name == "mtp.layers.0.self_attn.k_norm.weight") mtp->k_norm               = reinterpret_cast<const half*>(ptr);
-        else if (name == "mtp.layers.0.mlp.gate_proj.weight")   mtp->gate_proj             = make_quant_linear(ptr, d.dtype, N, K);
-        else if (name == "mtp.layers.0.mlp.up_proj.weight")     mtp->up_proj               = make_quant_linear(ptr, d.dtype, N, K);
-        else if (name == "mtp.layers.0.mlp.down_proj.weight")   mtp->down_proj             = make_quant_linear(ptr, d.dtype, N, K);
-        else if (name == "mtp.norm.weight")                     mtp->norm                  = reinterpret_cast<const half*>(ptr);
+        if (name == "mtp.pre_fc_norm_embedding.weight") {
+            if (!check_mtp_1d(d, Qwen35Model::HIDDEN)) { shape_ok = false; break; }
+            mtp->pre_fc_norm_embedding = reinterpret_cast<const half*>(ptr);
+        } else if (name == "mtp.pre_fc_norm_hidden.weight") {
+            if (!check_mtp_1d(d, Qwen35Model::HIDDEN)) { shape_ok = false; break; }
+            mtp->pre_fc_norm_hidden = reinterpret_cast<const half*>(ptr);
+        } else if (name == "mtp.fc.weight") {
+            if (!check_mtp_2d(d, Qwen35Model::HIDDEN, Qwen35Model::HIDDEN * 2)) { shape_ok = false; break; }
+            mtp->fc = make_quant_linear(ptr, d.dtype, N, K);
+        } else if (name == "mtp.layers.0.input_layernorm.weight") {
+            if (!check_mtp_1d(d, Qwen35Model::HIDDEN)) { shape_ok = false; break; }
+            mtp->input_layernorm = reinterpret_cast<const half*>(ptr);
+        } else if (name == "mtp.layers.0.post_attention_layernorm.weight") {
+            if (!check_mtp_1d(d, Qwen35Model::HIDDEN)) { shape_ok = false; break; }
+            mtp->post_attn_layernorm = reinterpret_cast<const half*>(ptr);
+        } else if (name == "mtp.layers.0.self_attn.q_proj.weight") {
+            if (!check_mtp_2d(d, Qwen35Model::Q_HEADS * Qwen35Model::HEAD_DIM * 2, Qwen35Model::HIDDEN)) { shape_ok = false; break; }
+            mtp->q_proj = make_quant_linear(ptr, d.dtype, N, K);
+        } else if (name == "mtp.layers.0.self_attn.k_proj.weight") {
+            if (!check_mtp_2d(d, Qwen35Model::KV_HEADS * Qwen35Model::HEAD_DIM, Qwen35Model::HIDDEN)) { shape_ok = false; break; }
+            mtp->k_proj = make_quant_linear(ptr, d.dtype, N, K);
+        } else if (name == "mtp.layers.0.self_attn.v_proj.weight") {
+            if (!check_mtp_2d(d, Qwen35Model::KV_HEADS * Qwen35Model::HEAD_DIM, Qwen35Model::HIDDEN)) { shape_ok = false; break; }
+            mtp->v_proj = make_quant_linear(ptr, d.dtype, N, K);
+        } else if (name == "mtp.layers.0.self_attn.o_proj.weight") {
+            if (!check_mtp_2d(d, Qwen35Model::HIDDEN, Qwen35Model::Q_HEADS * Qwen35Model::HEAD_DIM)) { shape_ok = false; break; }
+            mtp->o_proj = make_quant_linear(ptr, d.dtype, N, K);
+        } else if (name == "mtp.layers.0.self_attn.q_norm.weight") {
+            if (!check_mtp_1d(d, Qwen35Model::HEAD_DIM)) { shape_ok = false; break; }
+            mtp->q_norm = reinterpret_cast<const half*>(ptr);
+        } else if (name == "mtp.layers.0.self_attn.k_norm.weight") {
+            if (!check_mtp_1d(d, Qwen35Model::HEAD_DIM)) { shape_ok = false; break; }
+            mtp->k_norm = reinterpret_cast<const half*>(ptr);
+        } else if (name == "mtp.layers.0.mlp.gate_proj.weight") {
+            if (!check_mtp_2d(d, Qwen35Model::INTER, Qwen35Model::HIDDEN)) { shape_ok = false; break; }
+            mtp->gate_proj = make_quant_linear(ptr, d.dtype, N, K);
+        } else if (name == "mtp.layers.0.mlp.up_proj.weight") {
+            if (!check_mtp_2d(d, Qwen35Model::INTER, Qwen35Model::HIDDEN)) { shape_ok = false; break; }
+            mtp->up_proj = make_quant_linear(ptr, d.dtype, N, K);
+        } else if (name == "mtp.layers.0.mlp.down_proj.weight") {
+            if (!check_mtp_2d(d, Qwen35Model::HIDDEN, Qwen35Model::INTER)) { shape_ok = false; break; }
+            mtp->down_proj = make_quant_linear(ptr, d.dtype, N, K);
+        } else if (name == "mtp.norm.weight") {
+            if (!check_mtp_1d(d, Qwen35Model::HIDDEN)) { shape_ok = false; break; }
+            mtp->norm = reinterpret_cast<const half*>(ptr);
+        }
+    }
+    if (!shape_ok) {
+        magatama_mtp_free(mtp);
+        return -15;
     }
 
     // Verify all 15 required MTP tensors were resolved
@@ -384,11 +447,25 @@ MGTM_API int32_t magatama_mtp_draft(
             mtp->d_k_cache, mtp->d_v_cache,
             mtp->d_pos_pair
         );
-        full_attn_decode_mtp_kernel<<<16, 256, 0, stream>>>(
-            target->d_qkv, mtp->d_k_cache, mtp->d_v_cache,
-            reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s,
-            g_o, mtp->d_pos_pair
-        );
+        // Issue #79: use 8K Split-KV FlashDecoding for long contexts (matching target decode),
+        // and barrier-free 1-warp/head full_attn_decode_kernel for short contexts.
+        if (mtp->max_ctx >= 8192 && target->d_fa_part_o && target->d_fa_part_ml) {
+            full_attn_decode_splitk_kernel<<<dim3(16, Qwen35Model::FA_SPLIT_K), 32, 0, stream>>>(
+                target->d_qkv, mtp->d_k_cache, mtp->d_v_cache,
+                target->d_fa_part_o, target->d_fa_part_ml,
+                mtp->d_pos_pair + 1
+            );
+            full_attn_decode_combine_kernel<<<16, 32, 0, stream>>>(
+                target->d_qkv, target->d_fa_part_o, target->d_fa_part_ml, Qwen35Model::FA_SPLIT_K,
+                reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s, g_o
+            );
+        } else {
+            full_attn_decode_kernel<<<16, 32, 0, stream>>>(
+                target->d_qkv, mtp->d_k_cache, mtp->d_v_cache,
+                reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s,
+                g_o, mtp->d_pos_pair + 1
+            );
+        }
         launch_linear_prequant(target, mtp->o_proj, target->d_proj);
 
         // 4. mtp.layers.0 SwiGLU MLP (fused residual add into mtp->d_mtp_x)

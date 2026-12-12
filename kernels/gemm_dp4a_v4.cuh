@@ -735,6 +735,26 @@ static __global__ void argmax_stage2_batch_kernel(
     if (lane == 0) out_tok[m] = bi;
 }
 
+inline constexpr int ARGMAX_MAX_BLKS = 1024;
+
+// Issue #78: scale argmax grid with active GPU SM count (8 blocks/SM, clamped to [112, 1024])
+inline int get_argmax_num_blks() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 112;
+    static int cached_dev = -1;
+    static int cached_blks = 112;
+    if (dev == cached_dev) return cached_blks;
+    int sm_count = 14;
+    if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sm_count > 0) {
+        int blks = sm_count * 8;
+        if (blks < 112) blks = 112;
+        if (blks > ARGMAX_MAX_BLKS) blks = ARGMAX_MAX_BLKS;
+        cached_dev = dev;
+        cached_blks = blks;
+    }
+    return cached_blks;
+}
+
 template <QuantFmt FMT>
 inline void launch_gemm_dp4a_v4_argmax(
     const WeightView& W,
@@ -746,12 +766,12 @@ inline void launch_gemm_dp4a_v4_argmax(
     int M, int N, int K,
     cudaStream_t stream = 0
 ) {
-    constexpr int NUM_BLKS = 112; // 14 SMs x 8 blocks/SM on GTX 1650
+    const int num_blks = get_argmax_num_blks();
     auto run = [&](auto row_tile_tag, auto m_tag, auto min_blk_tag) {
         constexpr int R  = decltype(row_tile_tag)::value;
         constexpr int MW = decltype(m_tag)::value;
         constexpr int MB = decltype(min_blk_tag)::value;
-        gemm_dp4a_l1_mr_argmax_kernel<FMT, MW, R, MB><<<NUM_BLKS, 128, 0, stream>>>(
+        gemm_dp4a_l1_mr_argmax_kernel<FMT, MW, R, MB><<<num_blks, 128, 0, stream>>>(
             W, X_q8, X_s, tmp_blk_v, tmp_blk_i, N, K
         );
     };
@@ -763,7 +783,7 @@ inline void launch_gemm_dp4a_v4_argmax(
         case 16: run(std::integral_constant<int,4>{}, std::integral_constant<int,16>{}, std::integral_constant<int,2>{}); break;
         default: return;
     }
-    argmax_stage2_batch_kernel<<<M, 32, 0, stream>>>(tmp_blk_v, tmp_blk_i, NUM_BLKS, out_tok);
+    argmax_stage2_batch_kernel<<<M, 32, 0, stream>>>(tmp_blk_v, tmp_blk_i, num_blks, out_tok);
 }
 
 // ============================================================================
@@ -966,12 +986,12 @@ inline void launch_gemm_dp4a_v4_argmax_top2(
     int M, int N, int K,
     cudaStream_t stream = 0
 ) {
-    constexpr int NUM_BLKS = 112;
+    const int num_blks = get_argmax_num_blks();
     auto run = [&](auto row_tile_tag, auto m_tag, auto min_blk_tag) {
         constexpr int R  = decltype(row_tile_tag)::value;
         constexpr int MW = decltype(m_tag)::value;
         constexpr int MB = decltype(min_blk_tag)::value;
-        gemm_dp4a_l1_mr_argmax_top2_kernel<FMT, MW, R, MB><<<NUM_BLKS, 128, 0, stream>>>(
+        gemm_dp4a_l1_mr_argmax_top2_kernel<FMT, MW, R, MB><<<num_blks, 128, 0, stream>>>(
             W, X_q8, X_s, tmp_blk_v1, tmp_blk_i1, tmp_blk_v2, N, K
         );
     };
@@ -983,7 +1003,7 @@ inline void launch_gemm_dp4a_v4_argmax_top2(
         case 16: run(std::integral_constant<int,4>{}, std::integral_constant<int,16>{}, std::integral_constant<int,2>{}); break;
         default: return;
     }
-    argmax_top2_stage2_batch_kernel<<<M, 32, 0, stream>>>(tmp_blk_v1, tmp_blk_i1, tmp_blk_v2, NUM_BLKS, out_tok, out_margin);
+    argmax_top2_stage2_batch_kernel<<<M, 32, 0, stream>>>(tmp_blk_v1, tmp_blk_i1, tmp_blk_v2, num_blks, out_tok, out_margin);
 }
 
 } // namespace magatama

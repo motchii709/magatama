@@ -149,7 +149,21 @@ def convert_model(model_dir: Path, out_path: Path, body_dtype: MgtmDtype, embed_
                         print(f"  [{done:3d}/{total_tensors}] {name:50s} {dtype.name:7s} {nb/1048576:6.1f} MiB | VRAM={vram_cur/1048576:6.1f} Host={host_cur/1048576:6.1f} ({time.time()-t0:.1f}s)", flush=True)
             gc.collect()
     all_recs = vram_recs + host_recs
-    meta = {"format": "magatama-mgtm-v1", "model_id": "Qwen/Qwen3.5-9B", "architecture": "qwen3_5_hybrid", "visual_excluded_count": visual_skipped, "text_config": hf_cfg.get("text_config", hf_cfg), "body_dtype": body_dtype.name, "embed_dtype": embed_dtype.name, "max_ctx_supported": 262144, "vram_bytes": vram_cur, "host_bytes": host_cur}
+    text_cfg = hf_cfg.get("text_config", hf_cfg)
+    model_id = str(hf_cfg.get("_name_or_path") or model_dir.name)
+    max_ctx_supported = int(text_cfg.get("max_position_embeddings", hf_cfg.get("max_position_embeddings", 262144)))
+    meta = {
+        "format": "magatama-mgtm-v1",
+        "model_id": model_id,
+        "architecture": str(text_cfg.get("model_type", hf_cfg.get("model_type", "qwen3_5_hybrid"))),
+        "visual_excluded_count": visual_skipped,
+        "text_config": text_cfg,
+        "body_dtype": body_dtype.name,
+        "embed_dtype": embed_dtype.name,
+        "max_ctx_supported": max_ctx_supported,
+        "vram_bytes": vram_cur,
+        "host_bytes": host_cur,
+    }
     meta_bytes = json.dumps(meta, separators=(",", ":"), sort_keys=True).encode("utf-8")
     name_blobs = [r["name"].encode("utf-8") for r in all_recs]
     strtab = b"".join(b + b"\x00" for b in name_blobs)
@@ -164,9 +178,16 @@ def convert_model(model_dir: Path, out_path: Path, body_dtype: MgtmDtype, embed_
     for r, nb in zip(all_recs, name_blobs):
         abs_off = (vram_off if r["location"] == MgtmLocation.DEVICE_VRAM else host_off) + r["rel_offset"]
         s4 = list(r["shape"]) + [0] * (4 - len(r["shape"]))
-        dir_bytes.extend(TENSOR_DESC_STRUCT.pack(name_cur, len(nb), int(r["dtype"]), len(r["shape"]), int(r["location"]), int(r["role"]), dtype_group_size(r["dtype"]), int(MgtmTensorFlags.NONE), int(r["layer_idx"]), s4[0], s4[1], s4[2], s4[3], abs_off, r["nbytes"], r["padded"], r["sha256"], b"\x00"*16))
+        tflags = int(MgtmTensorFlags.ROW_MAJOR | MgtmTensorFlags.HAS_SHA256)
+        dir_bytes.extend(TENSOR_DESC_STRUCT.pack(name_cur, len(nb), int(r["dtype"]), len(r["shape"]), int(r["location"]), int(r["role"]), dtype_group_size(r["dtype"]), tflags, int(r["layer_idx"]), s4[0], s4[1], s4[2], s4[3], abs_off, r["nbytes"], r["padded"], r["sha256"], b"\x00"*16))
         name_cur += len(nb) + 1
-    flags = MgtmHeaderFlags.HAS_MTP | MgtmHeaderFlags.HAS_HOST_EMBED | MgtmHeaderFlags.VISION_EXCLUDED | MgtmHeaderFlags.HAS_TENSOR_SHA256
+    flags = MgtmHeaderFlags.HAS_TENSOR_SHA256
+    if any(r["name"].startswith("mtp.") for r in all_recs):
+        flags |= MgtmHeaderFlags.HAS_MTP
+    if host_cur > 0:
+        flags |= MgtmHeaderFlags.HAS_HOST_EMBED
+    if visual_skipped > 0:
+        flags |= MgtmHeaderFlags.VISION_EXCLUDED
     hdr_prefix = struct.pack("<8sIIIIQQQQQQQQQQQ", MGTM_MAGIC, MGTM_FORMAT_VERSION, MGTM_HEADER_SIZE, int(flags), len(all_recs), file_size, meta_off, len(meta_bytes), dir_off, dir_size, str_off, len(strtab), vram_off, vram_cur, host_off, host_cur)
     h_meta = hashlib.sha256()
     h_meta.update(hdr_prefix); h_meta.update(meta_bytes); h_meta.update(dir_bytes); h_meta.update(strtab)

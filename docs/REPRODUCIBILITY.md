@@ -45,7 +45,7 @@ Run `build.ps1` from the repository root (`G:\Playgrounds\magatama`) inside an *
 ```
 
 ### What the 0-Spill `ptxas` CI Gate Enforces
-`build.ps1` compiles `src\magatama_engine.cu`, `src\magatama_model.cu`, and `kernels\deltanet_step.cu` with `--ptxas-options=-v`, tees the full register/memory log to `build\ptxas_dll.log`, and runs `Test-PtxasSpillGate`:
+`build.ps1` compiles `src\magatama_engine.cu` and `src\magatama_model.cu` (plus optional `kernels\norms_rope.cu` with `-UseExternalNormsRope`) with `--ptxas-options=-v`, tees the full register/memory log to `build\ptxas_dll.log`, and runs `Invoke-PtxasSpillGate`:
 - Every compiled entry function across all target architectures (`sm_61/sm_75/sm_86/sm_89`) is parsed and audited.
 - **Hard fail condition**: Any kernel instance with `SpillStores > 0`, `SpillLoads > 0`, or `StackBytes > 0` (unless `-AllowStackFrame` is explicitly passed) causes `build.ps1` to **delete `build\magatama_cuda.dll` and exit with code 1**.
 - Verified reference output on CUDA 13.5 (`sm_75/sm_86/sm_89`):

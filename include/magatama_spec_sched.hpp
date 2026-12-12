@@ -926,7 +926,8 @@ public:
         }
 
         const double wall_ms = elapsed_ms(round_t0, Clock::now());
-        record_round_stats(rep, wall_ms, K, draft.early_stopped);
+        // Issue #76: record actual drafted token count (draft.count) rather than fixed K
+        record_round_stats(rep, wall_ms, draft.count, draft.early_stopped);
         update_online_models(*active_drafter, rep, K, draft, draft_probs, wall_ms);
 
         if (out_report) *out_report = rep;

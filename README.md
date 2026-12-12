@@ -4,13 +4,13 @@
 
 ## Target Model & Architecture (`Qwen/Qwen3.5-9B`)
 - **Hybrid 32-layer architecture**: 24 Gated DeltaNet layers (`O(1)` constant state = `49.5 MiB` regardless of context length) + 8 Gated Full Attention layers + 1-layer built-in `mtp.*` speculative head (`model.visual.*` hard-excluded).
-- **User-Selectable Context (`512..=262,144` / 256K)**: Users can configure any context length via `--ctx 4k|64k|256k` (`rust` CLI `magatama bench`) or `--max-ctx <int>` (native C++17 `magatama_infer.exe`, e.g. `--max-ctx 4096`). Benchmarks default to **256K** (`64K+` recommended):
-  - `64K` KV4 (8 Full-Attention layers, 9.0 KiB/tok) = **`576 MiB`** (100% VRAM-resident on 4 GB GPUs).
-  - `256K` KV4 = **`2,304 MiB` (2.25 GiB)** via VRAM hot ring + `HOST_PINNED` cold pages prefetched asynchronously during the 3 intervening DeltaNet layers (or 100% VRAM-resident on 8 GB+ GPUs).
+- **User-Selectable Context (`--max-ctx <int>`)**: Users can configure any context length via `--max-ctx <int>` (native C++17 `magatama run` / `magatama_infer.exe`, e.g. `--max-ctx 4096`) or `--ctx 4k|64k|256k` (`magatama bench` synthetic GEMM + PCIe DMA microbenchmark).
+  - **Current runtime KV cache (`src/magatama_model.cu`)**: contiguous **FP16** slab across the 8 Full-Attention layers (`8 × 2 × 4 × 256 × 2 B = 32 KiB/tok`): `4K = 128 MiB`, `16K = 512 MiB`, `32K = 1,024 MiB`, `64K = 2,048 MiB (2 GiB)`, `256K = 8,192 MiB (8 GiB)`. On 4 GB GPUs (GTX 1650) alongside ~2.9 GiB `q3-rco` weights, `--max-ctx 4096`–`16384` fits in VRAM; `64K`/`256K` FP16 requires 8 GB+ / 12 GB+ GPUs until runtime KV4 + tiered paging is implemented.
+  - **Projected KV4 microbenchmark (`magatama bench`)**: models a planned 9.0 KiB/tok KV4 tiered ring (`64K = 576 MiB`, `256K = 2,304 MiB`) and measures real PCIe pinned-host DMA bandwidth (`~13.3 GB/s`), not runtime model KV paging.
 - **Custom `__dp4a` Quantization + AWM-RCO**: `Q2_DP4A` (2.25 bpw, G=64), `Q3_DP4A` (3.125 bpw, G=128), `Q4_DP4A` (4.125 bpw, G=128), `embed_tokens` in `HOST_PINNED` `Q8_0`/`FP16`. Calibrated archives carry the `GSQ_RCO_CALIBRATED` header flag and `GSQ_RCO_APPLIED` per-tensor flags (Activation-Weighted Clipped Scale + Blocked Cholesky RCO Compensation).
 
 ## Measured GTX 1650 (`sm_75`, CUDA 13.5) Kernel Results `[実測]`
-- **ptxas 0-byte spill & 0-byte stack frame CI gate**: **100% of compiled kernel instances** across `sm_61/sm_75/sm_86/sm_89` (audited automatically by `tools/check_ptxas_spill.py` on every build & CI run) verified **0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads**.
+- **ptxas 0-byte spill & 0-byte stack frame CI gate**: **100% of compiled kernel instances** (`sm_61/sm_75/sm_86/sm_89` on CUDA 12.x; `sm_75/sm_86/sm_89` on CUDA 13.x where NVCC drops `sm_61`, audited automatically by `tools/check_ptxas_spill.py` on every build & CI run) verified **0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads**.
 - **Bit-exact width invariance (`wide_check`)**: `width_diff = 0.0e+00` across all 15 `(Q2/Q3/Q4_DP4A × M=1,2,4,8,16)` configurations.
 - **Peak `M=1` Decode GEMV (`N=12288, K=4096`, zero barriers / zero smem)**:
   - `Q4_DP4A` `M=1`: **`170.8 GB/s`** (`0.1520 ms`, **89.0% of GTX 1650 192 GB/s GDDR6 theoretical peak**)
@@ -23,7 +23,7 @@
 # 1. Build CUDA shared library + 0-spill CI gate (auto-detects CUDA 12.x sm_61..89 vs 13.x sm_75..89)
 .\build.ps1 -BuildBench
 
-# 2. Build zero-dependency Rust CLI (verify / inspect / bench / chat / serve)
+# 2. Build zero-dependency Rust CLI (run / verify / inspect / bench; interactive --chat and --serve run via `magatama run`)
 cd rust && cargo test && cargo build --release
 
 # 3. Convert Qwen/Qwen3.5-9B -> .mgtm v1 (low-RAM streaming, excludes model.visual.*)
@@ -41,8 +41,8 @@ python tools/convert_mgtm.py --model-dir E:\LLM\models\qwen3.5-9b --output E:\LL
 - **Memory placement**: `DEVICE_VRAM = 2,662.85 MiB` (`2.600 GiB`), `HOST_PINNED (embed_tokens Q8_0) = 1,030.62 MiB` (`1.006 GiB`).
 - **Zero-dependency Rust CLI 3-stage SHA-256 verification**: `PASS [FULL-SHA256]` (peak RAM `7.9 MiB`).
 
-### 2. Rust FFI -> `magatama_cuda.dll` (`64K` & `256K` Context)
-| Mode | Quant | Batch `M` | GEMM Latency | Bandwidth / Compute | `width_diff` | KV4 Residency | PCIe DMA Prefetch |
+### 2. Rust FFI -> `magatama_cuda.dll` Synthetic Microbenchmark (`64K` & `256K` Projected KV4 + Real PCIe DMA)
+| Mode | Quant | Batch `M` | GEMM Latency | Bandwidth / Compute | `width_diff` | Projected KV4 Residency *(synthetic)* | PCIe DMA Prefetch *(measured)* |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- | :--- |
 | `64K` (`65,536`) | `Q2_DP4A` | 16 | `0.6520 ms` | `2.470 TOPS` | `0.0e0` | `576.0 MiB` (`100%-VRAM`) | `0.00 ms` |
 | `256K` (`262,144`) | `Q2_DP4A` | 16 | `0.6611 ms` | `2.436 TOPS` | `0.0e0` | `576 MiB` VRAM + `1,728 MiB` Host | `13.27 GB/s` (`17.07 ms/layer`) |
