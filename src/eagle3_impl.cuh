@@ -31,6 +31,11 @@ struct Eagle3Drafter {
     uint8_t* d_vram_slab = nullptr;
     uint64_t vram_slab_bytes = 0;
 
+    // VRAM Shared Ping-Pong state (reuses Target layers swap_base..swap_base+swap_k-1 when VRAM is tight)
+    Qwen35Model* target_ref = nullptr;
+    uint8_t*     h_slab_swap_src = nullptr; // Pinned Host slab when swap_k > 0
+    int          swap_k = 0;                // 0 = dedicated VRAM slab, >0 = shared Target layer window
+
     // Weights inside d_vram_slab
     QuantLinear fc;                              // [draft_hidden, 3 * target_hidden]
     QuantLinear embed_proj;                      // optional [draft_hidden, target_hidden]
@@ -198,12 +203,26 @@ MGTM_API void magatama_eagle3_free(void* eagle3_handle) {
     if (!eagle3_handle) return;
     auto* e3 = static_cast<Eagle3Drafter*>(eagle3_handle);
     cudaSetDevice(e3->device_id);
+    if (e3->target_ref && e3->swap_k > 0) {
+        swap_ensure_target_all(e3->target_ref);
+        cudaStreamSynchronize(e3->target_ref->stream);
+        e3->target_ref->swap_k = 0;
+        e3->target_ref->dflash_owns_swap = false;
+        e3->target_ref->dflash_prefetch_inflight = false;
+        e3->target_ref->target_restore_inflight = false;
+        for (int s = 0; s < Qwen35Model::MAX_SWAP_LAYERS; ++s) {
+            e3->target_ref->h_dflash_swap_src[s] = nullptr;
+            e3->target_ref->swap_dflash_bytes[s] = 0;
+        }
+        swap_destroy_batch_graphs(e3->target_ref);
+    }
     for (int i = 0; i < 2; ++i) {
         if (e3->graph_exec[i]) cudaGraphExecDestroy(e3->graph_exec[i]);
     }
     if (e3->ev0) cudaEventDestroy(e3->ev0);
     if (e3->ev1) cudaEventDestroy(e3->ev1);
-    if (e3->d_vram_slab) cudaFree(e3->d_vram_slab);
+    if (e3->swap_k == 0 && e3->d_vram_slab) cudaFree(e3->d_vram_slab);
+    if (e3->h_slab_swap_src) cudaFreeHost(e3->h_slab_swap_src);
     if (e3->d_kv_slab) cudaFree(e3->d_kv_slab);
     if (e3->d_kv_scale_slab) cudaFree(e3->d_kv_scale_slab);
     if (e3->d_emb_raw) cudaFree(e3->d_emb_raw);
@@ -312,6 +331,7 @@ MGTM_API int32_t magatama_eagle3_load(
     }
 
     auto* e3 = new Eagle3Drafter();
+    e3->target_ref = target;
     e3->device_id = target->device_id;
     e3->max_ctx = max_ctx;
     e3->vram_slab_bytes = hdr.vram_size;
@@ -325,47 +345,170 @@ MGTM_API int32_t magatama_eagle3_load(
     e3_parse_tap_layers(meta_json, e3->tap_layers);
 
     cudaSetDevice(e3->device_id);
-    if (cudaMalloc(&e3->d_vram_slab, static_cast<size_t>(hdr.vram_size)) != cudaSuccess) {
-        std::fclose(fp);
-        delete e3;
-        return -9;
+
+    // Decide whether to share Target layer VRAM via async PCIe ping-pong (swap_k)
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    const size_t margin_mb = (total_b <= 6ULL * 1024 * 1024 * 1024) ? 160 : 64;
+    bool want_swap = (free_b < hdr.vram_size + margin_mb * 1024ULL * 1024ULL);
+    if (const char* env_sw = std::getenv("MAGATAMA_EAGLE3_SWAP")) {
+        want_swap = (std::atoi(env_sw) != 0);
     }
 
-    // Stream VRAM slab from disk -> GPU
-    const size_t chunk_sz = 16 * 1024 * 1024;
-    void* h_stage = nullptr;
-    if (cudaMallocHost(&h_stage, chunk_sz) != cudaSuccess) {
-        std::fclose(fp);
-        magatama_eagle3_free(e3);
-        return -10;
+    int chosen_sb = -1;
+    int chosen_k = 0;
+    if (want_swap && target->swap_k == 0 && target->d_vram_slab && hdr.vram_size > 0) {
+        auto find_contiguous_window = [&](int sb) -> int {
+            if (sb < 0 || sb >= Qwen35Model::NUM_LAYERS) return 0;
+            uint64_t base_off = target->layer_vram_begin[sb];
+            for (int k = 1; k <= Qwen35Model::MAX_SWAP_LAYERS && (sb + k) <= Qwen35Model::NUM_LAYERS; ++k) {
+                int tl = sb + k - 1;
+                if (!target->layer_vram_exclusive[tl] || target->layer_vram_end[tl] <= target->layer_vram_begin[tl]) {
+                    return 0;
+                }
+                if (k > 1) {
+                    uint64_t prev_end = target->layer_vram_end[tl - 1];
+                    uint64_t cur_beg  = target->layer_vram_begin[tl];
+                    if (cur_beg < prev_end || (cur_beg - prev_end) > 4096) return 0;
+                }
+                if (target->layer_vram_end[tl] - base_off >= hdr.vram_size) return k;
+            }
+            return 0;
+        };
+        int pref_sb = 8; // Layers 0..7 hide Target restore (~13-15ms), layers 10..31+lm_head hide EAGLE-3 H2D (~12-13ms)
+        if (const char* env_sb = std::getenv("MAGATAMA_EAGLE3_SWAP_BASE")) {
+            pref_sb = std::atoi(env_sb);
+            if (pref_sb < 0) pref_sb = 0;
+            if (pref_sb >= Qwen35Model::NUM_LAYERS) pref_sb = Qwen35Model::NUM_LAYERS - 1;
+        }
+        chosen_k = find_contiguous_window(pref_sb);
+        if (chosen_k > 0) {
+            chosen_sb = pref_sb;
+        } else if (pref_sb != 0) {
+            chosen_k = find_contiguous_window(0);
+            if (chosen_k > 0) chosen_sb = 0;
+        }
     }
-    if (mgtm_fseek64(fp, hdr.vram_offset, SEEK_SET) != 0) {
-        cudaFreeHost(h_stage);
-        std::fclose(fp);
-        magatama_eagle3_free(e3);
-        return -11;
-    }
-    uint64_t rem = hdr.vram_size;
-    uint64_t done = 0;
-    while (rem > 0) {
-        size_t n = static_cast<size_t>(std::min<uint64_t>(rem, chunk_sz));
-        if (std::fread(h_stage, 1, n, fp) != n) {
-            cudaFreeHost(h_stage);
+
+    if (chosen_k > 0 && chosen_sb >= 0) {
+        if (cudaMallocHost(&e3->h_slab_swap_src, static_cast<size_t>(hdr.vram_size)) != cudaSuccess) {
+            std::fclose(fp);
+            magatama_eagle3_free(e3);
+            return -10;
+        }
+        if (mgtm_fseek64(fp, hdr.vram_offset, SEEK_SET) != 0 ||
+            std::fread(e3->h_slab_swap_src, 1, static_cast<size_t>(hdr.vram_size), fp) != static_cast<size_t>(hdr.vram_size)) {
             std::fclose(fp);
             magatama_eagle3_free(e3);
             return -12;
         }
-        if (cudaMemcpy(e3->d_vram_slab + done, h_stage, n, cudaMemcpyHostToDevice) != cudaSuccess) {
+        std::fclose(fp);
+
+        const uint64_t win_base_off = target->layer_vram_begin[chosen_sb];
+        e3->d_vram_slab = target->d_vram_slab + win_base_off;
+
+        for (int s = 0; s < chosen_k; ++s) {
+            const int tl = chosen_sb + s;
+            const uint64_t chunk_off = target->layer_vram_begin[tl] - win_base_off;
+            const uint64_t chunk_cap = (s + 1 < chosen_k)
+                ? (target->layer_vram_begin[tl + 1] - target->layer_vram_begin[tl])
+                : (target->layer_vram_end[tl] - target->layer_vram_begin[tl]);
+            const size_t copy_bytes = (chunk_off < hdr.vram_size)
+                ? static_cast<size_t>((std::min)(chunk_cap, hdr.vram_size - chunk_off))
+                : 0;
+            if (target->h_target_swap_src[s]) {
+                cudaFreeHost(target->h_target_swap_src[s]);
+                target->h_target_swap_src[s] = nullptr;
+            }
+            if (copy_bytes > 0) {
+                if (cudaMallocHost(&target->h_target_swap_src[s], copy_bytes) != cudaSuccess ||
+                    cudaMemcpy(target->h_target_swap_src[s], target->d_vram_slab + target->layer_vram_begin[tl],
+                               copy_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    magatama_eagle3_free(e3);
+                    return -13;
+                }
+            }
+            target->swap_vram[s]         = target->d_vram_slab + target->layer_vram_begin[tl];
+            target->swap_target_bytes[s] = copy_bytes;
+            target->h_dflash_swap_src[s] = e3->h_slab_swap_src + chunk_off;
+            target->swap_dflash_bytes[s] = copy_bytes;
+        }
+
+        // Keep tiny DeltaNet rollback weights resident so rollback_deltanet never reads swapped VRAM
+        if (!target->d_swap_dn_tiny) {
+            constexpr size_t CONV_B = 8192 * 4 * sizeof(half);
+            constexpr size_t VEC_B  = 256;
+            constexpr size_t PER_L  = CONV_B + 2 * VEC_B;
+            if (cudaMalloc(&target->d_swap_dn_tiny, (size_t)Qwen35Model::MAX_SWAP_LAYERS * PER_L) == cudaSuccess) {
+                for (int s = 0; s < chosen_k; ++s) {
+                    auto& TL = target->layers[chosen_sb + s];
+                    if (TL.is_full_attn) continue;
+                    uint8_t* base = target->d_swap_dn_tiny + (size_t)s * PER_L;
+                    cudaMemcpy(base,                  TL.conv1d_w, CONV_B,             cudaMemcpyDeviceToDevice);
+                    cudaMemcpy(base + CONV_B,         TL.A_log,    32 * sizeof(float), cudaMemcpyDeviceToDevice);
+                    cudaMemcpy(base + CONV_B + VEC_B, TL.dt_bias,  32 * sizeof(float), cudaMemcpyDeviceToDevice);
+                    TL.conv1d_w = reinterpret_cast<const half*>(base);
+                    TL.A_log    = reinterpret_cast<const float*>(base + CONV_B);
+                    TL.dt_bias  = reinterpret_cast<const float*>(base + CONV_B + VEC_B);
+                }
+            }
+        }
+
+        e3->swap_k = chosen_k;
+        target->swap_k = chosen_k;
+        target->swap_base = chosen_sb;
+        target->dflash_owns_swap = false;
+        target->dflash_prefetch_inflight = false;
+        target->target_restore_inflight = false;
+        swap_destroy_batch_graphs(target);
+
+        std::fprintf(stderr,
+            "[VRAM-GUARD][EAGLE3] free=%.1f MiB, slab=%.1f MiB -> shared swap_k=%d (Target layers %d..%d, extra_vram=0.0 MiB)\n",
+            (double)free_b / (1024.0 * 1024.0), (double)hdr.vram_size / (1024.0 * 1024.0),
+            chosen_k, chosen_sb, chosen_sb + chosen_k - 1);
+    } else {
+        if (cudaMalloc(&e3->d_vram_slab, static_cast<size_t>(hdr.vram_size)) != cudaSuccess) {
+            std::fclose(fp);
+            delete e3;
+            return -9;
+        }
+
+        // Stream VRAM slab from disk -> GPU
+        const size_t chunk_sz = 16 * 1024 * 1024;
+        void* h_stage = nullptr;
+        if (cudaMallocHost(&h_stage, chunk_sz) != cudaSuccess) {
+            std::fclose(fp);
+            magatama_eagle3_free(e3);
+            return -10;
+        }
+        if (mgtm_fseek64(fp, hdr.vram_offset, SEEK_SET) != 0) {
             cudaFreeHost(h_stage);
             std::fclose(fp);
             magatama_eagle3_free(e3);
-            return -13;
+            return -11;
         }
-        done += n;
-        rem -= n;
+        uint64_t rem = hdr.vram_size;
+        uint64_t done = 0;
+        while (rem > 0) {
+            size_t n = static_cast<size_t>(std::min<uint64_t>(rem, chunk_sz));
+            if (std::fread(h_stage, 1, n, fp) != n) {
+                cudaFreeHost(h_stage);
+                std::fclose(fp);
+                magatama_eagle3_free(e3);
+                return -12;
+            }
+            if (cudaMemcpy(e3->d_vram_slab + done, h_stage, n, cudaMemcpyHostToDevice) != cudaSuccess) {
+                cudaFreeHost(h_stage);
+                std::fclose(fp);
+                magatama_eagle3_free(e3);
+                return -13;
+            }
+            done += n;
+            rem -= n;
+        }
+        cudaFreeHost(h_stage);
+        std::fclose(fp);
     }
-    cudaFreeHost(h_stage);
-    std::fclose(fp);
 
     // Resolve tensors
     for (uint32_t i = 0; i < hdr.tensor_count; ++i) {
@@ -531,6 +674,9 @@ MGTM_API int32_t magatama_eagle3_draft(
     cudaSetDevice(target->device_id);
     cudaStream_t stream = target->stream;
     cudaEventRecord(e3->ev0, stream);
+    if (e3->swap_k > 0) {
+        swap_ensure_dflash_all(target);
+    }
 
     const int g_fc  = (e3->fc.dtype == 10) ? 64 : 128;
     const int g_ep  = (e3->embed_proj.dtype == 10) ? 64 : 128;
@@ -664,6 +810,20 @@ MGTM_API int32_t magatama_eagle3_draft(
         if (cur_tok < 0 || cur_tok >= Qwen35Model::VOCAB) cur_tok = 0;
         out_draft_tokens[s] = cur_tok;
         if (want_margins) out_draft_margins[s] = e3->h_margin_pin[0];
+    }
+
+    // Pipeline Target layer restore on copy_stream immediately (overlaps with CPU work + Target prefix layers 0..sb-1)
+    if (e3->swap_k > 0) {
+        for (int k = 0; k < target->swap_k; ++k) {
+            if (target->swap_target_bytes[k] > 0) {
+                cudaMemcpyAsync(
+                    target->swap_vram[k], target->h_target_swap_src[k],
+                    target->swap_target_bytes[k], cudaMemcpyHostToDevice, target->copy_stream
+                );
+            }
+            cudaEventRecord(target->ev_target_layer_ready[k], target->copy_stream);
+        }
+        target->target_restore_inflight = true;
     }
 
     e3->kv_len += num_drafts;
