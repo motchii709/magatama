@@ -13,6 +13,10 @@
 namespace mgtm {
 
 inline constexpr char     MGTM_MAGIC[8]         = {'M', 'G', 'T', 'M', '\0', '\0', '\0', '\0'};
+// Versioning policy (Issue #100):
+// - v1 layout is frozen (256 B header, 128 B tensor descriptors, 128 B alignment).
+// - Backward-compatible extensions use reserved flags / JSON metadata; incompatible
+//   wire changes must bump MGTM_FORMAT_VERSION and allocate new MgtmDtype IDs (>= 20).
 inline constexpr uint32_t MGTM_FORMAT_VERSION   = 1u;
 inline constexpr uint32_t MGTM_HEADER_SIZE      = 256u;
 inline constexpr uint32_t MGTM_TENSOR_DESC_SIZE = 128u;
@@ -27,9 +31,10 @@ enum class MgtmDtype : uint16_t {
     Q2_DP4A = 10,  // sm_61+ __dp4a odd-grid (2q-3),  G=64,  SoA: u32[4*ng]  + fp16[ng] (2.25 bpw)
     Q3_DP4A = 11,  // sm_61+ __dp4a odd-grid (2q-7),  G=128, SoA: ql u32[8*ng] + qh u16[8*ng] + fp16[ng] (3.125 bpw)
     Q4_DP4A = 12,  // sm_61+ __dp4a odd-grid (2q-15), G=128, SoA: u32[16*ng] + fp16[ng] (4.125 bpw)
-    Q2_SM75 = 10,
-    Q3_SM75 = 11,
-    Q4_SM75 = 12,
+    // Legacy source-compatibility aliases for Q*_DP4A (identical wire encoding, not distinct dtypes)
+    Q2_SM75 = Q2_DP4A,
+    Q3_SM75 = Q3_DP4A,
+    Q4_SM75 = Q4_DP4A,
 };
 
 enum class MgtmLocation : uint8_t {

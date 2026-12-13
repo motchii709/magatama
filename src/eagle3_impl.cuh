@@ -661,6 +661,7 @@ MGTM_API int32_t magatama_eagle3_draft(
         }
         if (cudaStreamSynchronize(stream) != cudaSuccess) return -11;
         cur_tok = target->h_tok_pinned[0];
+        if (cur_tok < 0 || cur_tok >= Qwen35Model::VOCAB) cur_tok = 0;
         out_draft_tokens[s] = cur_tok;
         if (want_margins) out_draft_margins[s] = e3->h_margin_pin[0];
     }

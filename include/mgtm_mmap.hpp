@@ -66,7 +66,9 @@ public:
         if (hFile == INVALID_HANDLE_VALUE) return false;
 
         LARGE_INTEGER fsz{};
-        if (!GetFileSizeEx(hFile, &fsz) || static_cast<uint64_t>(fsz.QuadPart) < offset + length) {
+        if (!GetFileSizeEx(hFile, &fsz) || fsz.QuadPart < 0 ||
+            offset > static_cast<uint64_t>(fsz.QuadPart) ||
+            length > static_cast<uint64_t>(fsz.QuadPart) - offset) {
             CloseHandle(hFile);
             return false;
         }
@@ -118,7 +120,9 @@ public:
         if (fd < 0) return false;
 
         struct stat st{};
-        if (::fstat(fd, &st) != 0 || static_cast<uint64_t>(st.st_size) < offset + length) {
+        if (::fstat(fd, &st) != 0 || st.st_size < 0 ||
+            offset > static_cast<uint64_t>(st.st_size) ||
+            length > static_cast<uint64_t>(st.st_size) - offset) {
             ::close(fd);
             return false;
         }

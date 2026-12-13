@@ -901,7 +901,7 @@ public:
             rep.rollback_ms = 0.0;
             last_token_     = target_out[K];
             pos_           += M;
-            tap_row_idx_    = K;
+            tap_row_idx_    = (std::min)(K, M - 1);
             tap_batch_m_    = M;
         } else {
             // Partial rejection: restore state to pos_, then replay accepted prefix
@@ -1319,7 +1319,7 @@ private:
         double round_wall_ms
     ) noexcept {
         // 1) Update DSpark empirical acceptance rate EMA
-        if (verified_k > 0) {
+        if (verified_k > 0 && draft.count > 0) {
             const double alpha = (std::max)(0.01, (std::min)(1.0, cfg_.dspark.ema_alpha));
             const double obs_rate = static_cast<double>(rep.n_accepted)
                                   / static_cast<double>(verified_k);

@@ -83,6 +83,8 @@ struct DFlashDrafter {
     cudaGraphExec_t ingest_graph_exec[5] = {};                  // [m_idx: 1/2/4/8/16] (swap_k == 0)
     cudaGraphExec_t ingest_swap_prefix_graph[5] = {};           // [m_idx] resident fc + hidden_norm
     cudaGraphExec_t ingest_swap_layer_graph[5][NUM_LAYERS] = {};// [m_idx][l] per-layer k_proj + v_proj + kv_store
+    bool            draft_graph_failed[3][2] = {};              // Issue #99: avoid retrying failed capture every call
+    bool            ingest_graph_failed[5]   = {};
 
     cudaEvent_t ev0 = nullptr;
     cudaEvent_t ev1 = nullptr;
@@ -795,14 +797,21 @@ MGTM_API int32_t magatama_dflash_ingest_ctx(
     const int m_idx = (M_pad == 1) ? 0 : (M_pad == 2 ? 1 : (M_pad == 4 ? 2 : (M_pad == 8 ? 3 : 4)));
 
     if (df->swap_k <= 0) {
-        if (!df->ingest_graph_exec[m_idx]) {
+        if (!df->ingest_graph_exec[m_idx] && !df->ingest_graph_failed[m_idx]) {
             cudaGraph_t graph = nullptr;
             if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
                 dflash_emit_ingest_body(target, df, M_pad);
                 if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph != nullptr) {
-                    cudaGraphInstantiate(&df->ingest_graph_exec[m_idx], graph, nullptr, nullptr, 0);
+                    if (cudaGraphInstantiate(&df->ingest_graph_exec[m_idx], graph, nullptr, nullptr, 0) != cudaSuccess) {
+                        df->ingest_graph_exec[m_idx] = nullptr;
+                        df->ingest_graph_failed[m_idx] = true;
+                    }
                     cudaGraphDestroy(graph);
+                } else {
+                    df->ingest_graph_failed[m_idx] = true;
                 }
+            } else {
+                df->ingest_graph_failed[m_idx] = true;
             }
         }
         dflash_set_pos_kv_kernel<<<1, 1, 0, stream>>>(df->d_pos_kv, pos0, df->kv_len, num_tokens);
@@ -894,14 +903,21 @@ MGTM_API int32_t magatama_dflash_draft(
     const int has_margins = out_draft_margins ? 1 : 0;
 
     if (df->swap_k <= 0) {
-        if (!df->draft_graph_exec[b_idx][has_margins]) {
+        if (!df->draft_graph_exec[b_idx][has_margins] && !df->draft_graph_failed[b_idx][has_margins]) {
             cudaGraph_t graph = nullptr;
             if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
                 dflash_emit_draft_tail(target, df, block_size, has_margins, 0);
                 if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph != nullptr) {
-                    cudaGraphInstantiate(&df->draft_graph_exec[b_idx][has_margins], graph, nullptr, nullptr, 0);
+                    if (cudaGraphInstantiate(&df->draft_graph_exec[b_idx][has_margins], graph, nullptr, nullptr, 0) != cudaSuccess) {
+                        df->draft_graph_exec[b_idx][has_margins] = nullptr;
+                        df->draft_graph_failed[b_idx][has_margins] = true;
+                    }
                     cudaGraphDestroy(graph);
+                } else {
+                    df->draft_graph_failed[b_idx][has_margins] = true;
                 }
+            } else {
+                df->draft_graph_failed[b_idx][has_margins] = true;
             }
         }
     } else {
