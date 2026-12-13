@@ -291,7 +291,17 @@ def convert_hf_eagle3(args) -> None:
     rope_theta = float(cfg.get("rope_theta", rope_params.get("rope_theta", args.rope_theta)))
     rms_eps = float(cfg.get("rms_norm_eps", args.rms_eps))
 
-    q_dtype, packer = PACKERS[args.bits]
+    def pick_bits(name: str) -> int:
+        if name == "lm_head.weight" and args.lm_head_bits > 0:
+            return args.lm_head_bits
+        if name == "fc.weight" and args.fc_bits > 0:
+            return args.fc_bits
+        if ".mlp." in name and args.mlp_bits > 0:
+            return args.mlp_bits
+        if ".self_attn." in name and args.attn_bits > 0:
+            return args.attn_bits
+        return args.bits
+
     tensors: List[Tuple[str, MgtmDtype, Tuple[int, ...], bytes]] = []
     for k in sorted(raw_tensors.keys()):
         arr = raw_tensors[k]
@@ -301,6 +311,7 @@ def convert_hf_eagle3(args) -> None:
             raw = d2t.tobytes()
             dt = MgtmDtype.FP32
         elif len(shape) == 2 and shape[0] >= 256 and (shape[1] % 128 == 0):
+            q_dtype, packer = PACKERS[pick_bits(k)]
             raw = packer(arr.astype(np.float32))
             dt = q_dtype
         else:
@@ -332,7 +343,11 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Export HF EAGLE-3 or synthetic toy EAGLE-3 to .mgtm")
     ap.add_argument("--src", default="", help="HF EAGLE-3 checkpoint directory")
     ap.add_argument("--out", required=True, help="Output .mgtm file path")
-    ap.add_argument("--bits", type=int, default=3, choices=[2, 3, 4], help="Quantization bits (default: 3)")
+    ap.add_argument("--bits", type=int, default=3, choices=[2, 3, 4], help="Default quantization bits (default: 3)")
+    ap.add_argument("--lm-head-bits", type=int, default=0, choices=[0, 2, 3, 4], help="Override bits for lm_head.weight")
+    ap.add_argument("--fc-bits", type=int, default=0, choices=[0, 2, 3, 4], help="Override bits for fc.weight")
+    ap.add_argument("--mlp-bits", type=int, default=0, choices=[0, 2, 3, 4], help="Override bits for MLP weights")
+    ap.add_argument("--attn-bits", type=int, default=0, choices=[0, 2, 3, 4], help="Override bits for attention weights")
     ap.add_argument("--tap-layers", default="2,16,29", help="3 target tap layer indices (comma-separated)")
     ap.add_argument("--rotary-dim", type=int, default=0, help="Rotary dim (0 = head_dim)")
     ap.add_argument("--rope-theta", type=float, default=10000000.0, help="RoPE theta")
