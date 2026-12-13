@@ -178,7 +178,10 @@ struct Qwen35Model {
     float*  d_tap_buf = nullptr;
 
     // Activation scratch buffers
-    float* h_embed_pinned = nullptr; // [4096]
+    static constexpr size_t EMBED_Q8_ROW_BYTES = (size_t)HIDDEN + (size_t)(HIDDEN / 32) * sizeof(uint16_t); // 4352 B
+    float* h_embed_pinned = nullptr; // [MB * 4096]
+    uint8_t* h_embed_q8_pinned = nullptr; // [MB * 4352] (Issue #94)
+    uint8_t* d_embed_q8 = nullptr;        // [MB * 4352] (Issue #94)
     int32_t* h_tok_pinned = nullptr; // [1]
     int32_t* h_pos_pinned = nullptr; // [1]
     int32_t* d_pos = nullptr;        // [1]
@@ -308,6 +311,47 @@ static inline void swap_destroy_batch_graphs(Qwen35Model* m) {
             }
         }
     }
+}
+
+// Issue #94: GPU-side Q8_0 embedding dequantization (4352 B/token instead of 16384 B/token H2D + zero CPU loop)
+__global__ void dequant_embed_q8_kernel(
+    const uint8_t* __restrict__ q8_rows,
+    float* __restrict__ out
+) {
+    const int t = blockIdx.y;
+    const int idx = blockIdx.x * 256 + threadIdx.x;
+    const uint8_t* row = q8_rows + static_cast<size_t>(t) * Qwen35Model::EMBED_Q8_ROW_BYTES;
+    const int8_t q = reinterpret_cast<const int8_t*>(row)[idx];
+    const __half s = reinterpret_cast<const __half*>(row + Qwen35Model::HIDDEN)[idx >> 5];
+    out[static_cast<size_t>(t) * Qwen35Model::HIDDEN + idx] = static_cast<float>(q) * __half2float(s);
+}
+
+// Issue #93: Stream-ordered device scalar write (eliminates pinned-host hazard & cudaEventSynchronize)
+__global__ void set_i32_kernel(int32_t* __restrict__ dst, int32_t val) {
+    *dst = val;
+}
+
+static inline void launch_embed_q8_async(
+    Qwen35Model* m,
+    const int32_t* token_ids,
+    int M,
+    float* d_out,
+    cudaStream_t stream
+) {
+    constexpr size_t Q_BYTES = static_cast<size_t>(Qwen35Model::HIDDEN);
+    constexpr size_t S_BYTES = static_cast<size_t>(Qwen35Model::HIDDEN / 32) * sizeof(uint16_t);
+    for (int t = 0; t < M; ++t) {
+        const size_t tid = static_cast<size_t>(token_ids[t]);
+        uint8_t* dst = m->h_embed_q8_pinned + static_cast<size_t>(t) * Qwen35Model::EMBED_Q8_ROW_BYTES;
+        std::memcpy(dst, m->h_embed_q + tid * Qwen35Model::HIDDEN, Q_BYTES);
+        std::memcpy(dst + Q_BYTES, m->h_embed_s + tid * (Qwen35Model::HIDDEN / 32), S_BYTES);
+    }
+    cudaMemcpyAsync(
+        m->d_embed_q8, m->h_embed_q8_pinned,
+        static_cast<size_t>(M) * Qwen35Model::EMBED_Q8_ROW_BYTES,
+        cudaMemcpyHostToDevice, stream
+    );
+    dequant_embed_q8_kernel<<<dim3(Qwen35Model::HIDDEN / 256, M), 256, 0, stream>>>(m->d_embed_q8, d_out);
 }
 
 static inline void swap_ensure_target_all(Qwen35Model* m) {
@@ -2177,6 +2221,8 @@ MGTM_API int32_t magatama_model_load_on_device(
     constexpr size_t MB = Qwen35Model::MAX_BATCH;
     constexpr size_t LC = Qwen35Model::LM_CHUNK;
     MGTM_LOAD_CUDA(cudaMallocHost(&m->h_embed_pinned, MB * Qwen35Model::HIDDEN * sizeof(float)), -20, "cudaMallocHost(h_embed_pinned)");
+    MGTM_LOAD_CUDA(cudaMallocHost(&m->h_embed_q8_pinned, MB * Qwen35Model::EMBED_Q8_ROW_BYTES), -20, "cudaMallocHost(h_embed_q8_pinned)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_embed_q8, MB * Qwen35Model::EMBED_Q8_ROW_BYTES), -20, "cudaMalloc(d_embed_q8)");
     MGTM_LOAD_CUDA(cudaMallocHost(&m->h_tok_pinned, MB * sizeof(int32_t)), -20, "cudaMallocHost(h_tok_pinned)");
     MGTM_LOAD_CUDA(cudaMallocHost(&m->h_pos_pinned, sizeof(int32_t)), -20, "cudaMallocHost(h_pos_pinned)");
     MGTM_LOAD_CUDA(cudaMalloc(&m->d_pos, sizeof(int32_t)), -20, "cudaMalloc(d_pos)");
@@ -2413,6 +2459,8 @@ MGTM_API void magatama_model_free(void* handle) {
     }
     if (m->d_tap_buf) cudaFree(m->d_tap_buf);
     if (m->h_embed_pinned) cudaFreeHost(m->h_embed_pinned);
+    if (m->h_embed_q8_pinned) cudaFreeHost(m->h_embed_q8_pinned);
+    if (m->d_embed_q8) cudaFree(m->d_embed_q8);
     if (m->h_tok_pinned) cudaFreeHost(m->h_tok_pinned);
     if (m->h_pos_pinned) cudaFreeHost(m->h_pos_pinned);
     if (m->d_pos) cudaFree(m->d_pos);
@@ -2669,16 +2717,7 @@ MGTM_API int32_t magatama_model_step(
         }
     }
 
-    // 1. Dequantize Q8_0 embedding row on CPU -> H2D async + pos H2D async
-    const int8_t* qrow = m->h_embed_q + (size_t)token_id * Qwen35Model::HIDDEN;
-    const uint16_t* srow = m->h_embed_s + (size_t)token_id * (Qwen35Model::HIDDEN / 32);
-    for (int g = 0; g < Qwen35Model::HIDDEN / 32; ++g) {
-        float sc = fp16_bits_to_f32(srow[g]);
-        const int base = g * 32;
-        for (int i = 0; i < 32; ++i) {
-            m->h_embed_pinned[base + i] = (float)qrow[base + i] * sc;
-        }
-    }
+    // 1. Prepare pos H2D; Q8_0 embedding is transferred compactly and dequantized on GPU (Issue #94)
     *(m->h_pos_pinned) = pos;
 
     swap_ensure_target_all(m);
@@ -2696,7 +2735,7 @@ MGTM_API int32_t magatama_model_step(
         *(m->h_sample_step_pin) = m->sample_step++;
         cudaMemcpyAsync(m->d_sample_step, m->h_sample_step_pin, sizeof(uint64_t), cudaMemcpyHostToDevice, m->stream);
     }
-    cudaMemcpyAsync(m->d_x, m->h_embed_pinned, Qwen35Model::HIDDEN * sizeof(float), cudaMemcpyHostToDevice, m->stream);
+    launch_embed_q8_async(m, &token_id, 1, m->d_x, m->stream);
     cudaMemcpyAsync(m->d_pos, m->h_pos_pinned, sizeof(int32_t), cudaMemcpyHostToDevice, m->stream);
 
     if (exec_ref) {
@@ -2931,17 +2970,8 @@ MGTM_API int32_t magatama_model_rollback_deltanet(void* handle, int32_t accepted
         int in_bank = m->dn_snapshot_bank;
         int out_bank = m->dn_has_shadow ? m->dn_active_bank : (1 - in_bank);
         sync_dn_ptrs_async(m, in_bank, out_bank);
-        // Issue #38: Ensure prior H2D of h_replay_n_pin has completed before overwriting pinned slot
-        if (m->replay_n_inflight && m->ev_replay_n_done) {
-            cudaEventSynchronize(m->ev_replay_n_done);
-            m->replay_n_inflight = false;
-        }
-        *(m->h_replay_n_pin) = accepted_tokens - 1;
-        cudaMemcpyAsync(m->d_replay_n, m->h_replay_n_pin, sizeof(int32_t), cudaMemcpyHostToDevice, m->stream);
-        if (m->ev_replay_n_done) {
-            cudaEventRecord(m->ev_replay_n_done, m->stream);
-            m->replay_n_inflight = true;
-        }
+        // Issue #93: Stream-ordered device scalar write (no pinned host slot hazard, no host sync)
+        set_i32_kernel<<<1, 1, 0, m->stream>>>(m->d_replay_n, accepted_tokens - 1);
         if (m->rollback_graph_exec) {
             cudaGraphLaunch(m->rollback_graph_exec, m->stream);
         } else {
@@ -2965,17 +2995,8 @@ MGTM_API int32_t magatama_model_rollback_deltanet(void* handle, int32_t accepted
 
     if (accepted_tokens > 0) {
         sync_dn_ptrs_async(m, 0, 0);
-        // Issue #38: Ensure prior H2D of h_replay_n_pin has completed before overwriting pinned slot
-        if (m->replay_n_inflight && m->ev_replay_n_done) {
-            cudaEventSynchronize(m->ev_replay_n_done);
-            m->replay_n_inflight = false;
-        }
-        *(m->h_replay_n_pin) = accepted_tokens;
-        cudaMemcpyAsync(m->d_replay_n, m->h_replay_n_pin, sizeof(int32_t), cudaMemcpyHostToDevice, m->stream);
-        if (m->ev_replay_n_done) {
-            cudaEventRecord(m->ev_replay_n_done, m->stream);
-            m->replay_n_inflight = true;
-        }
+        // Issue #93: Stream-ordered device scalar write (no pinned host slot hazard, no host sync)
+        set_i32_kernel<<<1, 1, 0, m->stream>>>(m->d_replay_n, accepted_tokens);
         if (m->rollback_graph_exec) {
             cudaGraphLaunch(m->rollback_graph_exec, m->stream);
         } else {
@@ -3366,14 +3387,6 @@ MGTM_API int32_t magatama_model_step_batch(
     for (int t = 0; t < M; ++t) {
         int32_t tid = token_ids[t];
         if (tid < 0 || tid >= Qwen35Model::VOCAB) return -4;
-        const int8_t* qrow = m->h_embed_q + (size_t)tid * Qwen35Model::HIDDEN;
-        const uint16_t* srow = m->h_embed_s + (size_t)tid * (Qwen35Model::HIDDEN / 32);
-        float* dst = m->h_embed_pinned + (size_t)t * Qwen35Model::HIDDEN;
-        for (int g = 0; g < Qwen35Model::HIDDEN / 32; ++g) {
-            float sc = fp16_bits_to_f32(srow[g]);
-            const int base = g * 32;
-            for (int i = 0; i < 32; ++i) dst[base + i] = (float)qrow[base + i] * sc;
-        }
     }
     *(m->h_pos_pinned) = pos0;
 
@@ -3404,11 +3417,7 @@ MGTM_API int32_t magatama_model_step_batch(
 
         cudaEventRecord(m->ev0, m->stream);
         sync_dn_ptrs_async(m, in_bank, out_bank);
-        cudaMemcpyAsync(
-            m->d_x, m->h_embed_pinned,
-            (size_t)M * Qwen35Model::HIDDEN * sizeof(float),
-            cudaMemcpyHostToDevice, m->stream
-        );
+        launch_embed_q8_async(m, token_ids, M, m->d_x, m->stream);
         cudaMemcpyAsync(m->d_pos, m->h_pos_pinned, sizeof(int32_t), cudaMemcpyHostToDevice, m->stream);
 
         if (exec_ref) {
@@ -3441,11 +3450,7 @@ MGTM_API int32_t magatama_model_step_batch(
 
         cudaEventRecord(m->ev0, m->stream);
         sync_dn_ptrs_async(m, in_bank, out_bank);
-        cudaMemcpyAsync(
-            m->d_x, m->h_embed_pinned,
-            (size_t)M * Qwen35Model::HIDDEN * sizeof(float),
-            cudaMemcpyHostToDevice, m->stream
-        );
+        launch_embed_q8_async(m, token_ids, M, m->d_x, m->stream);
         cudaMemcpyAsync(m->d_pos, m->h_pos_pinned, sizeof(int32_t), cudaMemcpyHostToDevice, m->stream);
 
         // Run resident Target prefix layers 0..sb-1 (overlaps with Target restore on copy_stream!)

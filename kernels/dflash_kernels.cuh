@@ -159,6 +159,26 @@ __global__ void dflash_rmsnorm_std_quant_batch_kernel(
     }
 }
 
+// Precomputed RoPE inverse frequencies (rotary_dim=128, theta=1e7) — Issue #95
+static __device__ __constant__ float kDflashRopeInvFreq[64] = {
+    1.000000000e+00f, 7.773650302e-01f, 6.042963902e-01f, 4.697588817e-01f,
+    3.651741273e-01f, 2.838735965e-01f, 2.206734069e-01f, 1.715437896e-01f,
+    1.333521432e-01f, 1.036632928e-01f, 8.058421878e-02f, 6.264335367e-02f,
+    4.869675252e-02f, 3.785515249e-02f, 2.942727176e-02f, 2.287573200e-02f,
+    1.778279410e-02f, 1.382372227e-02f, 1.074607828e-02f, 8.353625470e-03f,
+    6.493816316e-03f, 5.048065717e-03f, 3.924189758e-03f, 3.050527890e-03f,
+    2.371373706e-03f, 1.843422992e-03f, 1.433012570e-03f, 1.113973860e-03f,
+    8.659643234e-04f, 6.731703824e-04f, 5.232991147e-04f, 4.067944321e-04f,
+    3.162277660e-04f, 2.458244069e-04f, 1.910952975e-04f, 1.485508017e-04f,
+    1.154781985e-04f, 8.976871324e-05f, 6.978305849e-05f, 5.424690937e-05f,
+    4.216965034e-05f, 3.278121151e-05f, 2.548296748e-05f, 1.980956779e-05f,
+    1.539926526e-05f, 1.197085030e-05f, 9.305720409e-06f, 7.233941627e-06f,
+    5.623413252e-06f, 4.371444813e-06f, 3.398208329e-06f, 2.641648320e-06f,
+    2.053525026e-06f, 1.596338544e-06f, 1.240937761e-06f, 9.646616199e-07f,
+    7.498942093e-07f, 5.829415347e-07f, 4.531583638e-07f, 3.522694651e-07f,
+    2.738419634e-07f, 2.128751662e-07f, 1.654817100e-07f, 1.286396945e-07f,
+};
+
 // Context KV ingestion: standard RMSNorm on k_ctx + full 128-dim RoPE at (pos0 + m)
 // + FP16 store of (k_ctx, v_ctx) into draft KV cache at (kv_len + m).
 // Grid: dim3(8, num_tokens), Block: 128 threads (d = 0..127).
@@ -198,10 +218,9 @@ __global__ void dflash_kv_norm_rope_store_kernel(
     __syncthreads();
 
     const int pair = d & 63;
-    const float inv_freq = powf(10000000.0f, -2.0f * (float)pair / 128.0f);
-    const float ang = (float)(pos0 + m) * inv_freq;
-    const float c = cosf(ang);
-    const float s = sinf(ang);
+    const float ang = (float)(pos0 + m) * kDflashRopeInvFreq[pair];
+    float s, c;
+    __sincosf(ang, &s, &c);
     const float x0 = srot[pair];
     const float x1 = srot[pair + 64];
     const float k_rot = (d < 64) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
@@ -254,10 +273,9 @@ __global__ void dflash_qknorm_rope_cache_noise_kernel(
     __syncthreads();
 
     const int pair = d & 63;
-    const float inv_freq = powf(10000000.0f, -2.0f * (float)pair / 128.0f);
-    const float ang = (float)(pos0 + m) * inv_freq;
-    const float c = cosf(ang);
-    const float s = sinf(ang);
+    const float ang = (float)(pos0 + m) * kDflashRopeInvFreq[pair];
+    float s, c;
+    __sincosf(ang, &s, &c);
     const float x0 = srot[pair];
     const float x1 = srot[pair + 64];
     const float rot = (d < 64) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);

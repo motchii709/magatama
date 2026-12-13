@@ -251,7 +251,7 @@ __global__ void eagle3_qk_rope_cache_kernel(
     int num_kv_heads,
     int head_dim,
     int rotary_dim,
-    float rope_theta,
+    const float* __restrict__ inv_freq_table, // [rotary_dim/2] precomputed (Issue #95)
     float eps,
     int gemma_norm,
     const int32_t* __restrict__ d_pos_pair // [2]: {rope_pos, cache_pos}
@@ -289,7 +289,7 @@ __global__ void eagle3_qk_rope_cache_kernel(
     if (d < rotary_dim) {
         const int half_rot = rotary_dim >> 1;
         const int pair = (d < half_rot) ? d : (d - half_rot);
-        const float inv_freq = __expf((-2.0f * __logf(rope_theta) / (float)rotary_dim) * (float)pair);
+        const float inv_freq = __ldg(inv_freq_table + pair);
         const float ang = (float)rope_pos * inv_freq;
         float s, c;
         __sincosf(ang, &s, &c);

@@ -66,6 +66,7 @@ struct Eagle3Drafter {
     float*   h_margin_pin = nullptr;   // [1]
     int32_t* d_pos_pair = nullptr;     // [2]: {rope_pos, cache_pos}
     int32_t* h_pos_pair_pin = nullptr; // [2]
+    float*   d_rope_inv_freq = nullptr; // [rotary_dim / 2] precomputed RoPE inv_freq (Issue #95)
 
     // Cached CUDA Graphs for 1-step EAGLE-3 draft: [0]=no margin, [1]=with margin
     cudaGraphExec_t graph_exec[2] = { nullptr, nullptr };
@@ -212,6 +213,7 @@ MGTM_API void magatama_eagle3_free(void* eagle3_handle) {
     if (e3->h_margin_pin) cudaFreeHost(e3->h_margin_pin);
     if (e3->d_pos_pair) cudaFree(e3->d_pos_pair);
     if (e3->h_pos_pair_pin) cudaFreeHost(e3->h_pos_pair_pin);
+    if (e3->d_rope_inv_freq) cudaFree(e3->d_rope_inv_freq);
     delete e3;
 }
 
@@ -466,10 +468,22 @@ MGTM_API int32_t magatama_eagle3_load(
         cudaMallocHost(&e3->h_margin_pin, sizeof(float)) != cudaSuccess ||
         cudaMalloc(&e3->d_pos_pair, 2 * sizeof(int32_t)) != cudaSuccess ||
         cudaMallocHost(&e3->h_pos_pair_pin, 2 * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&e3->d_rope_inv_freq, static_cast<size_t>(e3->rotary_dim / 2) * sizeof(float)) != cudaSuccess ||
         cudaEventCreate(&e3->ev0) != cudaSuccess ||
         cudaEventCreate(&e3->ev1) != cudaSuccess) {
         magatama_eagle3_free(e3);
         return -14;
+    }
+    {
+        const int half_rot = e3->rotary_dim / 2;
+        std::vector<float> h_inv_freq(half_rot);
+        for (int p = 0; p < half_rot; ++p) {
+            h_inv_freq[p] = static_cast<float>(std::pow(static_cast<double>(e3->rope_theta), -2.0 * p / e3->rotary_dim));
+        }
+        if (cudaMemcpy(e3->d_rope_inv_freq, h_inv_freq.data(), static_cast<size_t>(half_rot) * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            magatama_eagle3_free(e3);
+            return -14;
+        }
     }
     cudaMemset(e3->d_kv_slab, 0, 2ULL * kv_per_side * sizeof(int8_t));
     cudaMemset(e3->d_kv_scale_slab, 0, 2ULL * kv_sc_per_side * sizeof(half));
@@ -555,7 +569,7 @@ MGTM_API int32_t magatama_eagle3_draft(
             e3->q_norm, e3->k_norm,
             e3->d_k_cache, e3->d_v_cache, e3->d_k_scale, e3->d_v_scale,
             e3->num_q_heads, e3->num_kv_heads, e3->head_dim,
-            e3->rotary_dim, e3->rope_theta, e3->rms_eps, e3->gemma_norm,
+            e3->rotary_dim, e3->d_rope_inv_freq, e3->rms_eps, e3->gemma_norm,
             e3->d_pos_pair
         );
         if (e3->head_dim == 128) {
@@ -611,20 +625,10 @@ MGTM_API int32_t magatama_eagle3_draft(
 
     int32_t cur_tok = last_token;
     for (int s = 0; s < num_drafts; ++s) {
-        // Host Q8_0 embedding lookup -> pinned -> H2D
-        const int8_t* qrow = target->h_embed_q + (size_t)cur_tok * Qwen35Model::HIDDEN;
-        const uint16_t* srow = target->h_embed_s + (size_t)cur_tok * (Qwen35Model::HIDDEN / 32);
-        for (int g = 0; g < Qwen35Model::HIDDEN / 32; ++g) {
-            float sc = fp16_bits_to_f32(srow[g]);
-            const int base = g * 32;
-            for (int i = 0; i < 32; ++i) {
-                target->h_embed_pinned[base + i] = static_cast<float>(qrow[base + i]) * sc;
-            }
-        }
+        // Compact Q8_0 embedding H2D + GPU dequant (Issue #94)
+        launch_embed_q8_async(target, &cur_tok, 1, e3->d_emb_raw, stream);
         e3->h_pos_pair_pin[0] = pos + s;
         e3->h_pos_pair_pin[1] = e3->kv_len + s;
-        cudaMemcpyAsync(e3->d_emb_raw, target->h_embed_pinned,
-                        (size_t)Qwen35Model::HIDDEN * sizeof(float), cudaMemcpyHostToDevice, stream);
         cudaMemcpyAsync(e3->d_pos_pair, e3->h_pos_pair_pin,
                         2 * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
 
@@ -651,6 +655,10 @@ MGTM_API int32_t magatama_eagle3_draft(
             emit_e3_step_body();
         }
 
+        // Issue #93: Record ev1 before the final step's stream sync so no trailing cudaEventSynchronize is needed
+        if (s == num_drafts - 1 && out_draft_ms) {
+            cudaEventRecord(e3->ev1, stream);
+        }
         if (cudaStreamSynchronize(stream) != cudaSuccess) return -11;
         cur_tok = target->h_tok_pinned[0];
         out_draft_tokens[s] = cur_tok;
@@ -658,8 +666,6 @@ MGTM_API int32_t magatama_eagle3_draft(
     }
 
     e3->kv_len += num_drafts;
-    cudaEventRecord(e3->ev1, stream);
-    cudaEventSynchronize(e3->ev1);
     if (out_draft_ms) {
         float ms = 0.0f;
         cudaEventElapsedTime(&ms, e3->ev0, e3->ev1);

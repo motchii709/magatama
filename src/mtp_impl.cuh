@@ -515,21 +515,8 @@ MGTM_API int32_t magatama_mtp_draft(
 
     int32_t cur_token = last_token;
     for (int32_t s = 0; s < num_drafts; ++s) {
-        // 1. Dequantize cur_token embedding from target host Q8_0 table -> H2D
-        const int8_t* qrow = target->h_embed_q + (size_t)cur_token * Qwen35Model::HIDDEN;
-        const uint16_t* srow = target->h_embed_s + (size_t)cur_token * (Qwen35Model::HIDDEN / 32);
-        for (int g = 0; g < Qwen35Model::HIDDEN / 32; ++g) {
-            float sc = fp16_bits_to_f32(srow[g]);
-            const int base = g * 32;
-            for (int i = 0; i < 32; ++i) {
-                target->h_embed_pinned[base + i] = (float)qrow[base + i] * sc;
-            }
-        }
-        cudaMemcpyAsync(
-            mtp->d_mtp_emb, target->h_embed_pinned,
-            Qwen35Model::HIDDEN * sizeof(float),
-            cudaMemcpyHostToDevice, stream
-        );
+        // 1. Compact Q8_0 embedding H2D + GPU dequant (Issue #94)
+        launch_embed_q8_async(target, &cur_token, 1, mtp->d_mtp_emb, stream);
 
         if (s == 0) {
             cudaMemcpyAsync(
@@ -570,6 +557,10 @@ MGTM_API int32_t magatama_mtp_draft(
         }
         mtp->kv_len = cache_pos + 1;
 
+        // Issue #93: Record ev1 before final step's stream sync so no trailing cudaEventSynchronize is needed
+        if (s == num_drafts - 1 && out_draft_ms) {
+            cudaEventRecord(mtp->ev1, stream);
+        }
         if (cudaStreamSynchronize(stream) != cudaSuccess) {
             return -20;
         }
@@ -580,8 +571,6 @@ MGTM_API int32_t magatama_mtp_draft(
         if (out_draft_margins) out_draft_margins[s] = *(mtp->h_margin_pinned);
     }
 
-    cudaEventRecord(mtp->ev1, stream);
-    cudaEventSynchronize(mtp->ev1);
     if (out_draft_ms) {
         float ms = 0.0f;
         cudaEventElapsedTime(&ms, mtp->ev0, mtp->ev1);

@@ -929,17 +929,11 @@ MGTM_API int32_t magatama_dflash_draft(
         }
     }
 
-    // 1. Build noise block embeddings [anchor_token, MASK, MASK, ..., MASK] on CPU -> H2D
-    dflash_dequant_embed_row(target, anchor_token, target->h_embed_pinned);
-    float* mask_row = target->h_embed_pinned + DFlashDrafter::HIDDEN;
-    dflash_dequant_embed_row(target, DFlashDrafter::MASK_TOKEN_ID, mask_row);
-    for (int m = 2; m < block_size; ++m) {
-        std::memcpy(
-            target->h_embed_pinned + (size_t)m * DFlashDrafter::HIDDEN,
-            mask_row,
-            DFlashDrafter::HIDDEN * sizeof(float)
-        );
-    }
+    // 1. Build noise block token IDs [anchor_token, MASK, ..., MASK] for compact Q8_0 H2D + GPU dequant (Issue #94)
+    int32_t noise_tids[Qwen35Model::MAX_BATCH];
+    noise_tids[0] = anchor_token;
+    for (int m = 1; m < block_size; ++m) noise_tids[m] = DFlashDrafter::MASK_TOKEN_ID;
+
     // Kick full-duplex async D2H state snapshot on snap_stream now so it
     // overlaps 100% with DFlash draft compute & H2D weight swap!
     snapshot_kick_async(target);
@@ -950,11 +944,7 @@ MGTM_API int32_t magatama_dflash_draft(
 
     cudaEventRecord(df->ev0, stream);
     dflash_set_pos_kv_kernel<<<1, 1, 0, stream>>>(df->d_pos_kv, pos, df->kv_len, df->kv_len + block_size);
-    cudaMemcpyAsync(
-        df->d_df_x, target->h_embed_pinned,
-        (size_t)block_size * DFlashDrafter::HIDDEN * sizeof(float),
-        cudaMemcpyHostToDevice, stream
-    );
+    launch_embed_q8_async(target, noise_tids, block_size, df->d_df_x, stream);
 
     if (df->swap_k <= 0) {
         if (df->draft_graph_exec[b_idx][has_margins]) {

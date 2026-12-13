@@ -200,6 +200,18 @@ __global__ void argmax_top2_stage2_kernel(
     }
 }
 
+// Precomputed RoPE inverse frequencies (rotary_dim=64, theta=1e7) — Issue #95
+static __device__ __constant__ float kMtpRopeInvFreq[32] = {
+    1.000000000e+00f, 6.042963902e-01f, 3.651741273e-01f, 2.206734069e-01f,
+    1.333521432e-01f, 8.058421878e-02f, 4.869675252e-02f, 2.942727176e-02f,
+    1.778279410e-02f, 1.074607828e-02f, 6.493816316e-03f, 3.924189758e-03f,
+    2.371373706e-03f, 1.433012570e-03f, 8.659643234e-04f, 5.232991147e-04f,
+    3.162277660e-04f, 1.910952975e-04f, 1.154781985e-04f, 6.978305849e-05f,
+    4.216965034e-05f, 2.548296748e-05f, 1.539926526e-05f, 9.305720409e-06f,
+    5.623413252e-06f, 3.398208329e-06f, 2.053525026e-06f, 1.240937761e-06f,
+    7.498942093e-07f, 4.531583638e-07f, 2.738419634e-07f, 1.654817100e-07f,
+};
+
 // MTP Full-Attention Q/K Gemma RMSNorm + Partial RoPE (rotary_dim=64, theta=1e7) + Q8_64 KV cache store.
 // Decouples true sequence rope_pos from contiguous MTP KV cache_pos (since MTP skips prefill).
 // Grid: 20 blocks (0..15 = Q heads, 16..19 = K/V heads), Block: 256 threads.
@@ -243,10 +255,9 @@ __global__ void full_attn_qknorm_rope_cache_mtp_kernel(
 
     if (d < 64) {
         int pair = d & 31;
-        float inv_freq = powf(10000000.0f, -2.0f * (float)pair / 64.0f);
-        float ang = (float)rope_pos * inv_freq;
-        float c = cosf(ang);
-        float s = sinf(ang);
+        float ang = (float)rope_pos * kMtpRopeInvFreq[pair];
+        float s, c;
+        __sincosf(ang, &s, &c);
         float x0 = srot[pair];
         float x1 = srot[pair + 32];
         normed = (d < 32) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
