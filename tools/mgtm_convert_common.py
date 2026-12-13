@@ -45,7 +45,7 @@ def raw_to_f32_np(raw: bytes, st_dtype: str, shape: Tuple[int, ...]) -> np.ndarr
     if st_dtype == "F16":
         return np.frombuffer(raw, dtype=np.float16).astype(np.float32).reshape(shape)
     if st_dtype == "F32":
-        return np.frombuffer(raw, dtype=np.float32).reshape(shape).copy()
+        return np.frombuffer(raw, dtype=np.float32).reshape(shape)
     raise ValueError(f"Unsupported safetensors dtype: {st_dtype}")
 
 
@@ -231,17 +231,18 @@ def pack_q3_dp4a_gpu(fin, data_off: int, st_dtype: str, shape: Tuple[int, ...], 
             scales_eff = scales_f16.to(torch.float32)[:, None]
             q = torch.clamp(torch.round((g / torch.clamp(scales_eff, min=1e-12) + 7.0) * 0.5), 0.0, 7.0).to(torch.int32)
             q16 = q.reshape(-1, 4, 4)
-            ql = torch.zeros(q16.shape[0], dtype=torch.int32, device=device)
-            qh = torch.zeros(q16.shape[0], dtype=torch.int32, device=device)
-            for sub in range(4):
-                for lane in range(4):
-                    v = q16[:, sub, lane]
-                    ql |= (v & 0x3) << (lane * 8 + sub * 2)
-                    qh |= ((v >> 2) & 0x1) << (sub * 4 + lane)
-            ql_parts.append(ql.cpu().numpy().view(np.uint32))
+            ql_bytes = (
+                (q16[:, 0, :] & 0x3)
+                | ((q16[:, 1, :] & 0x3) << 2)
+                | ((q16[:, 2, :] & 0x3) << 4)
+                | ((q16[:, 3, :] & 0x3) << 6)
+            ).to(torch.uint8)
+            hi_shifts = torch.arange(16, device=device, dtype=torch.int32)
+            qh = (((q16 >> 2) & 0x1).reshape(-1, 16) << hi_shifts).sum(dim=1, dtype=torch.int32)
+            ql_parts.append(ql_bytes.contiguous().cpu().numpy())
             qh_parts.append(qh.to(torch.int16).cpu().numpy().view(np.uint16))
             sc_parts.append(scales_f16.cpu().numpy())
-    return np.concatenate(ql_parts).tobytes() + np.concatenate(qh_parts).tobytes() + np.concatenate(sc_parts).tobytes()
+    return np.concatenate(ql_parts, axis=0).tobytes() + np.concatenate(qh_parts).tobytes() + np.concatenate(sc_parts).tobytes()
 
 
 def pack_q4_dp4a_gpu(fin, data_off: int, st_dtype: str, shape: Tuple[int, ...], device) -> bytes:
@@ -271,14 +272,9 @@ def pack_q4_dp4a_gpu(fin, data_off: int, st_dtype: str, shape: Tuple[int, ...], 
             scales_eff = scales_f16.to(torch.float32)[:, None]
             q = torch.clamp(torch.round((g / torch.clamp(scales_eff, min=1e-12) + 15.0) * 0.5), 0.0, 15.0).to(torch.int32)
             q16 = q.reshape(-1, 4, 4)
-            px = torch.zeros(q16.shape[0], dtype=torch.int32, device=device)
-            py = torch.zeros(q16.shape[0], dtype=torch.int32, device=device)
-            for lane in range(4):
-                px |= (q16[:, 0, lane] & 0xF) << (lane * 8)
-                px |= (q16[:, 1, lane] & 0xF) << (lane * 8 + 4)
-                py |= (q16[:, 2, lane] & 0xF) << (lane * 8)
-                py |= (q16[:, 3, lane] & 0xF) << (lane * 8 + 4)
-            packed = torch.stack([px, py], dim=1).cpu().numpy().view(np.uint32)
+            b0 = ((q16[:, 0, :] & 0xF) | ((q16[:, 1, :] & 0xF) << 4)).to(torch.uint8)
+            b1 = ((q16[:, 2, :] & 0xF) | ((q16[:, 3, :] & 0xF) << 4)).to(torch.uint8)
+            packed = torch.cat([b0, b1], dim=1).contiguous().cpu().numpy()
             w_parts.append(packed)
             sc_parts.append(scales_f16.cpu().numpy())
     return np.concatenate(w_parts, axis=0).tobytes() + np.concatenate(sc_parts).tobytes()

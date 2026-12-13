@@ -233,6 +233,49 @@ class TestQuantPack(unittest.TestCase):
             self.assertEqual(parsed["max_ctx_supported"], 131072)
             self.assertEqual(parsed["full_attention_layers"], {2, 5, 8, 11})
 
+    def test_vectorized_packers_bit_exact_and_real_shape(self) -> None:
+        import io
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch not installed")
+        from convert_mgtm_gsqrco import pack_q2_from_qs, pack_q3_from_qs, pack_q4_from_qs
+        from mgtm_convert_common import pack_q3_dp4a_gpu, pack_q4_dp4a_gpu
+
+        # Verify vectorized pack_q2/q3/q4_from_qs bit-exactness against unpack_mgtm_tensor at real hidden=4096
+        rng = np.random.default_rng(2026)
+        rows, cols = 256, 4096
+        for bits, dt, fn in (
+            (2, MgtmDtype.Q2_DP4A, pack_q2_from_qs),
+            (3, MgtmDtype.Q3_DP4A, pack_q3_from_qs),
+            (4, MgtmDtype.Q4_DP4A, pack_q4_from_qs),
+        ):
+            levels = (1 << bits)
+            gs = dtype_group_size(dt)
+            q_np = rng.integers(0, levels, size=(rows, cols), dtype=np.uint8)
+            sc_np = (rng.uniform(0.01, 0.25, size=(rows, cols // gs))).astype(np.float16)
+            raw = fn(torch.from_numpy(q_np), torch.from_numpy(sc_np))
+            self.assertEqual(len(raw), calc_tensor_bytes(dt, (rows, cols)))
+            rec = unpack_mgtm_tensor(raw, dt, (rows, cols))
+            z = float(levels - 1)
+            expected = (2.0 * q_np.astype(np.float32) - z) * np.repeat(sc_np.astype(np.float32), gs, axis=1)
+            np.testing.assert_allclose(rec, expected, rtol=1e-5, atol=1e-5)
+
+        # Verify vectorized pack_q3_dp4a_gpu / pack_q4_dp4a_gpu match CPU reference on real shape (128, 4096)
+        w = (rng.standard_normal((128, 4096)).astype(np.float32) * 0.08)
+        raw_buf = w.tobytes()
+        for dt, cpu_fn, gpu_fn in (
+            (MgtmDtype.Q3_DP4A, pack_q3_dp4a, pack_q3_dp4a_gpu),
+            (MgtmDtype.Q4_DP4A, pack_q4_dp4a, pack_q4_dp4a_gpu),
+        ):
+            got = gpu_fn(io.BytesIO(raw_buf), 0, "F32", w.shape, torch.device("cpu"))
+            ref = cpu_fn(w)
+            self.assertEqual(len(got), len(ref))
+            rec_got = unpack_mgtm_tensor(got, dt, w.shape)
+            rec_ref = unpack_mgtm_tensor(ref, dt, w.shape)
+            cos = float(np.sum(rec_got * rec_ref) / (np.linalg.norm(rec_got) * np.linalg.norm(rec_ref) + 1e-12))
+            self.assertGreaterEqual(cos, 0.9999, f"{dt.name} vectorized vs cpu cos={cos:.6f}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

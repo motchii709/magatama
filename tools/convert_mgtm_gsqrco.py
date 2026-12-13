@@ -55,29 +55,25 @@ from mgtm_format import (
 @torch.no_grad()
 def pack_q4_from_qs(q: torch.Tensor, scales_f16: torch.Tensor) -> bytes:
     q16 = q.to(torch.int32).reshape(-1, 4, 4)
-    px = torch.zeros(q16.shape[0], dtype=torch.int32, device=q.device)
-    py = torch.zeros(q16.shape[0], dtype=torch.int32, device=q.device)
-    for lane in range(4):
-        px |= (q16[:, 0, lane] & 0xF) << (lane * 8)
-        px |= (q16[:, 1, lane] & 0xF) << (lane * 8 + 4)
-        py |= (q16[:, 2, lane] & 0xF) << (lane * 8)
-        py |= (q16[:, 3, lane] & 0xF) << (lane * 8 + 4)
-    packed = torch.stack([px, py], dim=1).cpu().numpy().view(np.uint32)
+    b0 = ((q16[:, 0, :] & 0xF) | ((q16[:, 1, :] & 0xF) << 4)).to(torch.uint8)
+    b1 = ((q16[:, 2, :] & 0xF) | ((q16[:, 3, :] & 0xF) << 4)).to(torch.uint8)
+    packed = torch.cat([b0, b1], dim=1).contiguous().cpu().numpy()
     return packed.tobytes() + scales_f16.reshape(-1).cpu().numpy().tobytes()
 
 
 @torch.no_grad()
 def pack_q3_from_qs(q: torch.Tensor, scales_f16: torch.Tensor) -> bytes:
     q16 = q.to(torch.int32).reshape(-1, 4, 4)
-    ql = torch.zeros(q16.shape[0], dtype=torch.int32, device=q.device)
-    qh = torch.zeros(q16.shape[0], dtype=torch.int32, device=q.device)
-    for sub in range(4):
-        for lane in range(4):
-            v = q16[:, sub, lane]
-            ql |= (v & 0x3) << (lane * 8 + sub * 2)
-            qh |= ((v >> 2) & 0x1) << (sub * 4 + lane)
+    ql_bytes = (
+        (q16[:, 0, :] & 0x3)
+        | ((q16[:, 1, :] & 0x3) << 2)
+        | ((q16[:, 2, :] & 0x3) << 4)
+        | ((q16[:, 3, :] & 0x3) << 6)
+    ).to(torch.uint8)
+    hi_shifts = torch.arange(16, device=q.device, dtype=torch.int32)
+    qh = (((q16 >> 2) & 0x1).reshape(-1, 16) << hi_shifts).sum(dim=1, dtype=torch.int32)
     return (
-        ql.cpu().numpy().view(np.uint32).tobytes()
+        ql_bytes.contiguous().cpu().numpy().tobytes()
         + qh.to(torch.int16).cpu().numpy().view(np.uint16).tobytes()
         + scales_f16.reshape(-1).cpu().numpy().tobytes()
     )
@@ -86,13 +82,14 @@ def pack_q3_from_qs(q: torch.Tensor, scales_f16: torch.Tensor) -> bytes:
 @torch.no_grad()
 def pack_q2_from_qs(q: torch.Tensor, scales_f16: torch.Tensor) -> bytes:
     q16 = q.to(torch.int32).reshape(-1, 4, 4)
-    ql = torch.zeros(q16.shape[0], dtype=torch.int32, device=q.device)
-    for sub in range(4):
-        for lane in range(4):
-            v = q16[:, sub, lane]
-            ql |= (v & 0x3) << (lane * 8 + sub * 2)
+    ql_bytes = (
+        (q16[:, 0, :] & 0x3)
+        | ((q16[:, 1, :] & 0x3) << 2)
+        | ((q16[:, 2, :] & 0x3) << 4)
+        | ((q16[:, 3, :] & 0x3) << 6)
+    ).to(torch.uint8)
     return (
-        ql.cpu().numpy().view(np.uint32).tobytes()
+        ql_bytes.contiguous().cpu().numpy().tobytes()
         + scales_f16.reshape(-1).cpu().numpy().tobytes()
     )
 
@@ -100,10 +97,12 @@ def pack_q2_from_qs(q: torch.Tensor, scales_f16: torch.Tensor) -> bytes:
 @torch.no_grad()
 def build_hessian_inv(X_2d: torch.Tensor, damp_ratio: float = 0.01) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute H = (X^T X)/T + damp*I, its Cholesky L, and upper Cholesky inverse H_inv_upper on GPU."""
+    # Channels with variance <= DEAD_DIAG_EPS carry negligible calibration signal; pin diag=1.0 for conditioning
+    DEAD_DIAG_EPS = 1e-7
     T, K = X_2d.shape
     H = (X_2d.T @ X_2d) / float(max(1, T))
     h_diag = torch.diagonal(H).clamp(min=1e-8).clone()
-    dead = h_diag <= 1e-7
+    dead = h_diag <= DEAD_DIAG_EPS
     if dead.any():
         H[dead, dead] = 1.0
     damp = damp_ratio * torch.mean(torch.diagonal(H)).item()
@@ -121,6 +120,12 @@ def build_hessian_inv(X_2d: torch.Tensor, damp_ratio: float = 0.01) -> Tuple[tor
             return h_diag, Hinv_u, L
         except RuntimeError:
             H[idx, idx] += damp * scale
+    import warnings
+    warnings.warn(
+        f"build_hessian_inv: Cholesky failed after damping escalation (K={K}, T={T}, damp={damp:.3e}); falling back to identity",
+        RuntimeWarning,
+        stacklevel=2,
+    )
     I = torch.eye(K, device=X_2d.device, dtype=torch.float32)
     return h_diag, I, I
 
@@ -200,23 +205,26 @@ def gsq_rco_quantize_matrix(
         s_f16 = fit_group_scale_weighted(W_blk, h_diag[j0:j1], Z)
         S_all[:, g] = s_f16
         s_eff = torch.clamp(s_f16.to(torch.float32), min=1e-12)
+        inv_s_eff = 1.0 / s_eff
+        inv_d = 1.0 / torch.clamp(torch.diagonal(H_blk), min=1e-12)
         Err_blk = torch.empty_like(W_blk)
+        Q_blk = torch.empty((N, group_size), dtype=torch.uint8, device=W.device)
 
         for j in range(group_size):
             w_col = W_blk[:, j]
-            q_col = torch.clamp(torch.round((w_col / s_eff + Z) * 0.5), 0.0, Z)
+            q_col = torch.clamp(torch.round((w_col * inv_s_eff + Z) * 0.5), 0.0, Z)
             wh_col = s_eff * (2.0 * q_col - Z)
-            Q_all[:, j0 + j] = q_col.to(torch.uint8)
+            Q_blk[:, j] = q_col.to(torch.uint8)
             if return_dequant:
                 W_hat[:, j0 + j] = wh_col
-            d = H_blk[j, j]
-            err = (w_col - wh_col) / d
+            err = (w_col - wh_col) * inv_d[j]
             Err_blk[:, j] = err
             if j + 1 < group_size:
-                W_blk[:, j + 1:] -= err.unsqueeze(1) * H_blk[j, j + 1:].unsqueeze(0)
+                W_blk[:, j + 1:].addr_(-1.0, err, H_blk[j, j + 1:])
+        Q_all[:, j0:j1] = Q_blk
 
         if j1 < K:
-            W[:, j1:] -= Err_blk @ Hinv_u[j0:j1, j1:]
+            W[:, j1:].addmm_(Err_blk, Hinv_u[j0:j1, j1:], beta=1.0, alpha=-1.0)
 
     if bits == 4:
         payload = pack_q4_from_qs(Q_all, S_all)
@@ -397,28 +405,33 @@ def quantize_lm_head_rco_chunked(
                 s_f16 = fit_group_scale_weighted(W_blk, h_diag[j0:j1], Z)
                 S_all[:, g] = s_f16
                 s_eff = torch.clamp(s_f16.to(torch.float32), min=1e-12)
+                inv_s_eff = 1.0 / s_eff
+                inv_d = 1.0 / torch.clamp(torch.diagonal(H_blk), min=1e-12)
                 Err_blk = torch.empty_like(W_blk)
+                Q_blk = torch.empty((rc, G), dtype=torch.uint8, device=device)
                 for j in range(G):
                     w_col = W_blk[:, j]
-                    q_col = torch.clamp(torch.round((w_col / s_eff + Z) * 0.5), 0.0, Z)
+                    q_col = torch.clamp(torch.round((w_col * inv_s_eff + Z) * 0.5), 0.0, Z)
                     wh_col = s_eff * (2.0 * q_col - Z)
-                    Q_all[:, j0 + j] = q_col.to(torch.uint8)
-                    err = (w_col - wh_col) / H_blk[j, j]
+                    Q_blk[:, j] = q_col.to(torch.uint8)
+                    err = (w_col - wh_col) * inv_d[j]
                     Err_blk[:, j] = err
                     if j + 1 < G:
-                        W_blk[:, j + 1:] -= err.unsqueeze(1) * H_blk[j, j + 1:].unsqueeze(0)
+                        W_blk[:, j + 1:].addr_(-1.0, err, H_blk[j, j + 1:])
+                Q_all[:, j0:j1] = Q_blk
                 if j1 < cols:
-                    W[:, j1:] -= Err_blk @ Hinv_u[j0:j1, j1:]
+                    W[:, j1:].addmm_(Err_blk, Hinv_u[j0:j1, j1:], beta=1.0, alpha=-1.0)
 
             q16 = Q_all.to(torch.int32).reshape(-1, 4, 4)
-            ql = torch.zeros(q16.shape[0], dtype=torch.int32, device=device)
-            qh = torch.zeros(q16.shape[0], dtype=torch.int32, device=device)
-            for sub in range(4):
-                for lane in range(4):
-                    v = q16[:, sub, lane]
-                    ql |= (v & 0x3) << (lane * 8 + sub * 2)
-                    qh |= ((v >> 2) & 0x1) << (sub * 4 + lane)
-            ql_parts.append(ql.cpu().numpy().view(np.uint32))
+            ql_bytes = (
+                (q16[:, 0, :] & 0x3)
+                | ((q16[:, 1, :] & 0x3) << 2)
+                | ((q16[:, 2, :] & 0x3) << 4)
+                | ((q16[:, 3, :] & 0x3) << 6)
+            ).to(torch.uint8)
+            hi_shifts = torch.arange(16, device=device, dtype=torch.int32)
+            qh = (((q16 >> 2) & 0x1).reshape(-1, 16) << hi_shifts).sum(dim=1, dtype=torch.int32)
+            ql_parts.append(ql_bytes.contiguous().cpu().numpy())
             qh_parts.append(qh.to(torch.int16).cpu().numpy().view(np.uint16))
             sc_parts.append(S_all.reshape(-1).cpu().numpy())
             del W, Q_all, S_all
@@ -546,15 +559,21 @@ def main() -> int:
         print("  [embed] packing Q8_0 + loading calibration embeddings...", flush=True)
         write_rec(fout, emb_rec, pack_q8_0_embed(args.model_dir, emb_rec, device))
         hidden_dim = emb_rec["shape"][1]
-        elem_b = 2 if emb_rec["st_dtype"] in ("BF16", "F16") else 4
-        x_np = np.zeros((S, L, hidden_dim), dtype=np.float32)
-        with open(args.model_dir / emb_rec["shard"], "rb") as fin:
-            for si in range(S):
-                for ti in range(L):
-                    tid = int(calib_ids[si, ti])
-                    fin.seek(emb_rec["src_off"] + tid * hidden_dim * elem_b)
-                    raw = fin.read(hidden_dim * elem_b)
-                    x_np[si, ti] = raw_to_f32_np(raw, emb_rec["st_dtype"], (hidden_dim,))
+        st_dt = emb_rec["st_dtype"]
+        mm_dtype = np.uint16 if st_dt == "BF16" else (np.float16 if st_dt == "F16" else np.float32)
+        emb_mm = np.memmap(
+            args.model_dir / emb_rec["shard"],
+            mode="r",
+            offset=emb_rec["src_off"],
+            shape=tuple(emb_rec["shape"]),
+            dtype=mm_dtype,
+        )
+        raw_sel = np.asarray(emb_mm[calib_ids])
+        del emb_mm
+        if st_dt == "BF16":
+            x_np = (raw_sel.astype(np.uint32) << 16).view(np.float32)
+        else:
+            x_np = raw_sel.astype(np.float32, copy=False)
         X_hidden = torch.from_numpy(x_np).to(device=device, dtype=torch.float32)
         X_hidden_fp = X_hidden.clone() if qep_alpha > 0.0 else None
 
