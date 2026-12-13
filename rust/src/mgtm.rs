@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::sha256::{hex_encode, Sha256};
@@ -117,8 +117,9 @@ pub fn location_name(loc: u8) -> &'static str {
 }
 
 pub fn verify_file(path: &Path, full_verify: bool) -> Result<VerifyReport, String> {
-    let mut f = File::open(path).map_err(|e| format!("open failed: {e}"))?;
-    let actual_size = f.metadata().map_err(|e| format!("stat failed: {e}"))?.len();
+    let raw_file = File::open(path).map_err(|e| format!("open failed: {e}"))?;
+    let actual_size = raw_file.metadata().map_err(|e| format!("stat failed: {e}"))?.len();
+    let mut f = BufReader::with_capacity(4 * 1024 * 1024, raw_file);
     if actual_size < MGTM_HEADER_SIZE as u64 {
         return Err("File smaller than 256-byte MgtmHeader".into());
     }
@@ -276,9 +277,7 @@ pub fn verify_file(path: &Path, full_verify: bool) -> Result<VerifyReport, Strin
         } else {
             (hdr.host_data_offset, hdr.host_data_size, "HOST")
         };
-        let in_section = data_offset >= sec_off
-            && data_offset - sec_off <= sec_size
-            && span <= sec_size - (data_offset - sec_off);
+        let in_section = data_offset.checked_sub(sec_off).and_then(|rel| rel.checked_add(span).map(|end| end <= sec_size && (span > 0 || rel < sec_size || sec_size == 0))).unwrap_or(false);
         if !in_section {
             return Err(format!(
                 "tensor {name} (location={location}/{sec_label}) range [{data_offset}..+{span}) outside {sec_label} section [{sec_off}..+{sec_size})"
