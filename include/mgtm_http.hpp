@@ -3,13 +3,18 @@
 // JSON/SSE helpers for Magatama's `--serve` API server (Issue #29).
 
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
+#include <mutex>
+#include <queue>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -539,26 +544,41 @@ public:
             return -3;
         }
 
-        std::printf("[HTTP] Magatama OpenAI-compatible server listening on http://%s:%d\n"
+        std::printf("[HTTP] Magatama OpenAI-compatible server listening on http://%s:%d (workers=8)\n"
                     "  Endpoints: GET /health | GET /v1/models | POST /v1/chat/completions (stream & non-stream)\n",
                     host.c_str(), port);
         std::fflush(stdout);
 
-        for (;;) {
-            sockaddr_in cli{};
 #ifdef _WIN32
-            int cli_len = sizeof(cli);
-            SOCKET cfd = ::accept(listen_fd, (sockaddr*)&cli, &cli_len);
-            if (cfd == INVALID_SOCKET) continue;
-            // Issue #84: bound recv/send so half-open clients cannot stall the server indefinitely
+        using ClientSocket = SOCKET;
+#else
+        using ClientSocket = int;
+#endif
+        constexpr size_t kNumWorkers = 8;
+        constexpr size_t kMaxQueued  = 64;
+        constexpr auto   kInferWaitTimeout = std::chrono::seconds(120);
+
+        std::mutex q_mu;
+        std::condition_variable q_cv;
+        std::queue<ClientSocket> conn_queue;
+        std::timed_mutex infer_mu;
+
+        auto close_sock = [](ClientSocket s) {
+#ifdef _WIN32
+            ::closesocket(s);
+#else
+            ::close(s);
+#endif
+        };
+
+        auto handle_client = [&](ClientSocket cfd) {
+#ifdef _WIN32
+            // Issue #84: bound recv/send so half-open clients cannot stall a worker indefinitely
             DWORD rcv_ms = 30000;
             DWORD snd_ms = 60000;
             ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rcv_ms, sizeof(rcv_ms));
             ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&snd_ms, sizeof(snd_ms));
 #else
-            socklen_t cli_len = sizeof(cli);
-            int cfd = ::accept(listen_fd, (sockaddr*)&cli, &cli_len);
-            if (cfd < 0) continue;
             timeval rcv_tv{30, 0};
             timeval snd_tv{60, 0};
             ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
@@ -603,7 +623,6 @@ public:
                     }
                     pos = crlf + 2;
                     if (chunk_sz == 0) {
-                        // Wait for terminating CRLF (or trailer + CRLFCRLF)
                         if (pos + 2 <= s.size() && s[pos] == '\r' && s[pos + 1] == '\n') return true;
                         if (s.find("\r\n\r\n", pos) != std::string::npos) return true;
                         return false;
@@ -661,6 +680,25 @@ public:
                 }
             }
 
+            auto dispatch = [&](const HttpRequest& r, SocketWriter& w) {
+                if (r.method == "OPTIONS") {
+                    w.send_cors_preflight();
+                    return;
+                }
+                // Issue #98: Read-only endpoints bypass the GPU lock; inference requests serialize via timed GPU queue
+                if (r.method == "GET" && (r.path == "/health" || r.path == "/v1/models")) {
+                    handler(r, w);
+                    return;
+                }
+                std::unique_lock<std::timed_mutex> lk(infer_mu, std::defer_lock);
+                if (!lk.try_lock_for(kInferWaitTimeout)) {
+                    w.send_json(503, "Service Unavailable",
+                                "{\"error\":{\"message\":\"Inference queue timeout\",\"type\":\"server_busy\"}}");
+                    return;
+                }
+                handler(r, w);
+            };
+
             SocketWriter writer(cfd);
             if (payload_too_large) {
                 writer.send_json(413, "Payload Too Large", "{\"error\":{\"message\":\"Request exceeds 4 MiB limit\"}}");
@@ -670,28 +708,66 @@ public:
                         writer.send_json(400, "Bad Request", "{\"error\":{\"message\":\"Malformed chunked request body\"}}");
                     } else {
                         req.body = std::move(chunked_body);
-                        if (req.method == "OPTIONS") writer.send_cors_preflight();
-                        else handler(req, writer);
+                        dispatch(req, writer);
                     }
                 } else {
                     if (content_len > 0 && raw.size() >= header_end) {
                         size_t avail = raw.size() - header_end;
                         req.body = raw.substr(header_end, (avail < content_len) ? avail : content_len);
                     }
-                    if (req.method == "OPTIONS") {
-                        writer.send_cors_preflight();
-                    } else {
-                        handler(req, writer);
-                    }
+                    dispatch(req, writer);
                 }
             } else {
                 writer.send_json(400, "Bad Request", "{\"error\":{\"message\":\"Malformed HTTP request\"}}");
             }
+            close_sock(cfd);
+        };
+
+        // Issue #98: Spawn bounded worker pool so slow clients and long generations never stall accept() or /health
+        std::vector<std::thread> workers;
+        workers.reserve(kNumWorkers);
+        for (size_t i = 0; i < kNumWorkers; ++i) {
+            workers.emplace_back([&]() {
+                for (;;) {
+                    ClientSocket cfd;
+                    {
+                        std::unique_lock<std::mutex> lk(q_mu);
+                        q_cv.wait(lk, [&]() { return !conn_queue.empty(); });
+                        cfd = conn_queue.front();
+                        conn_queue.pop();
+                    }
+                    handle_client(cfd);
+                }
+            });
+        }
+
+        for (;;) {
+            sockaddr_in cli{};
 #ifdef _WIN32
-            ::closesocket(cfd);
+            int cli_len = sizeof(cli);
+            SOCKET cfd = ::accept(listen_fd, (sockaddr*)&cli, &cli_len);
+            if (cfd == INVALID_SOCKET) continue;
 #else
-            ::close(cfd);
+            socklen_t cli_len = sizeof(cli);
+            int cfd = ::accept(listen_fd, (sockaddr*)&cli, &cli_len);
+            if (cfd < 0) continue;
 #endif
+            bool accepted = false;
+            {
+                std::lock_guard<std::mutex> lk(q_mu);
+                if (conn_queue.size() < kMaxQueued) {
+                    conn_queue.push(cfd);
+                    accepted = true;
+                }
+            }
+            if (accepted) {
+                q_cv.notify_one();
+            } else {
+                SocketWriter writer(cfd);
+                writer.send_json(503, "Service Unavailable",
+                                 "{\"error\":{\"message\":\"Server overloaded\",\"type\":\"server_busy\"}}");
+                close_sock(cfd);
+            }
         }
         return 0;
     }
