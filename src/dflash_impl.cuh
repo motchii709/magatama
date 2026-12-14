@@ -154,9 +154,9 @@ static inline void dflash_dequant_embed_row(
     int32_t token_id,
     float* dst_row
 ) {
-    const int8_t* qrow   = target->h_embed_q + (size_t)token_id * Qwen35Model::HIDDEN;
-    const uint16_t* srow = target->h_embed_s + (size_t)token_id * (Qwen35Model::HIDDEN / 32);
-    for (int g = 0; g < Qwen35Model::HIDDEN / 32; ++g) {
+    const int8_t* qrow   = target->h_embed_q + (size_t)token_id * (size_t)target->hidden;
+    const uint16_t* srow = target->h_embed_s + (size_t)token_id * (size_t)(target->hidden / 32);
+    for (int g = 0; g < target->hidden / 32; ++g) {
         float sc = fp16_bits_to_f32(srow[g]);
         const int base = g * 32;
         for (int i = 0; i < 32; ++i) {
@@ -741,7 +741,7 @@ static inline void dflash_emit_draft_layer(
     const int g_dn = (L.down_proj.dtype == 10) ? 64 : 128;
     swiglu_quant_q8_batch_kernel<<<dim3(DFlashDrafter::INTER / 1024, block_size), 256, 0, stream>>>(
         target->d_mlp_gate, target->d_mlp_up,
-        reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s, g_dn
+        reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s, DFlashDrafter::INTER, g_dn
     );
     launch_linear_prequant_m(target, L.down_proj, target->d_x_q8, target->d_x_s, target->d_proj, block_size);
 }

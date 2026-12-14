@@ -8,17 +8,19 @@
 
 template <int G>
 __global__ void rmsnorm_gemma_quant_q8_batch_kernel(
-    float* __restrict__ x,               // [M, 4096]
-    const float* __restrict__ add_y,     // [M, 4096] or nullptr
-    const half* __restrict__ w,          // [4096]
-    float* __restrict__ out_fp32,        // [M, 4096] or nullptr
-    int8_t* __restrict__ x_q8,           // [M, 4096]
-    float* __restrict__ x_s              // [M, 4096 / G]
+    float* __restrict__ x,               // [M, dim]
+    const float* __restrict__ add_y,     // [M, dim] or nullptr
+    const half* __restrict__ w,          // [dim]
+    float* __restrict__ out_fp32,        // [M, dim] or nullptr
+    int8_t* __restrict__ x_q8,           // [M, dim]
+    float* __restrict__ x_s,             // [M, dim / G]
+    int dim
 ) {
     const int m     = blockIdx.x;
     const int tid   = threadIdx.x; // 0..255
-    const int off4  = m * 1024;    // in float4 units (4096 / 4)
-    const int s_off = m * (4096 / G);
+    const int dim4  = dim >> 2;    // in float4 units (dim / 4; multiple of 64 -> warp-uniform)
+    const int off4  = m * dim4;
+    const int s_off = m * (dim / G);
     __shared__ float ssum[8];
 
     float4*       x4 = reinterpret_cast<float4*>(x) + off4;
@@ -32,17 +34,19 @@ __global__ void rmsnorm_gemma_quant_q8_batch_kernel(
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
         int idx4 = k * 256 + tid;
-        float4 v = x4[idx4];
-        if (y4) {
-            float4 a = y4[idx4];
-            v.x += a.x; v.y += a.y; v.z += a.z; v.w += a.w;
-            x4[idx4] = v;
+        if (idx4 < dim4) {
+            float4 v = x4[idx4];
+            if (y4) {
+                float4 a = y4[idx4];
+                v.x += a.x; v.y += a.y; v.z += a.z; v.w += a.w;
+                x4[idx4] = v;
+            }
+            vals[k] = v;
+            sq = fmaf(v.x, v.x, sq);
+            sq = fmaf(v.y, v.y, sq);
+            sq = fmaf(v.z, v.z, sq);
+            sq = fmaf(v.w, v.w, sq);
         }
-        vals[k] = v;
-        sq = fmaf(v.x, v.x, sq);
-        sq = fmaf(v.y, v.y, sq);
-        sq = fmaf(v.z, v.z, sq);
-        sq = fmaf(v.w, v.w, sq);
     }
     sq = warp_reduce_sum(sq);
     if ((tid & 31) == 0) ssum[tid >> 5] = sq;
@@ -50,7 +54,7 @@ __global__ void rmsnorm_gemma_quant_q8_batch_kernel(
     if (tid < 32) {
         float s = (tid < 8) ? ssum[tid] : 0.0f;
         s = warp_reduce_sum(s);
-        if (tid == 0) ssum[0] = rsqrtf(s / 4096.0f + 1e-6f);
+        if (tid == 0) ssum[0] = rsqrtf(s / (float)dim + 1e-6f);
     }
     __syncthreads();
     const float inv_rms = ssum[0];
@@ -59,63 +63,69 @@ __global__ void rmsnorm_gemma_quant_q8_batch_kernel(
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
         int idx4 = k * 256 + tid;
-        float2 w01 = __half22float2(__ldg(w2 + idx4 * 2 + 0));
-        float2 w23 = __half22float2(__ldg(w2 + idx4 * 2 + 1));
-        float4 v = vals[k];
-        v.x = v.x * inv_rms * (1.0f + w01.x);
-        v.y = v.y * inv_rms * (1.0f + w01.y);
-        v.z = v.z * inv_rms * (1.0f + w23.x);
-        v.w = v.w * inv_rms * (1.0f + w23.y);
-        if (o4) o4[idx4] = v;
+        if (idx4 < dim4) {
+            float2 w01 = __half22float2(__ldg(w2 + idx4 * 2 + 0));
+            float2 w23 = __half22float2(__ldg(w2 + idx4 * 2 + 1));
+            float4 v = vals[k];
+            v.x = v.x * inv_rms * (1.0f + w01.x);
+            v.y = v.y * inv_rms * (1.0f + w01.y);
+            v.z = v.z * inv_rms * (1.0f + w23.x);
+            v.w = v.w * inv_rms * (1.0f + w23.y);
+            if (o4) o4[idx4] = v;
 
-        float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-        if constexpr (G == 128) {
-            // Full-warp butterfly max (all 32 lanes receive exact group max, 0 syncthreads)
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-            float sc = fmaxf(amax / 127.0f, 1e-8f);
-            if ((tid & 31) == 0) x_s[s_off + k * 8 + (tid >> 5)] = sc;
-            float inv_sc = 1.0f / sc;
-            char4 out_q;
-            out_q.x = (signed char)max(-127, min(127, __float2int_rn(v.x * inv_sc)));
-            out_q.y = (signed char)max(-127, min(127, __float2int_rn(v.y * inv_sc)));
-            out_q.z = (signed char)max(-127, min(127, __float2int_rn(v.z * inv_sc)));
-            out_q.w = (signed char)max(-127, min(127, __float2int_rn(v.w * inv_sc)));
-            q4[idx4] = out_q;
-        } else {
-            // G == 64: half-warp (16 threads x 4 elems = 64)
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-            float sc = fmaxf(amax / 127.0f, 1e-8f);
-            if ((tid & 15) == 0) x_s[s_off + k * 16 + (tid >> 4)] = sc;
-            float inv_sc = 1.0f / sc;
-            char4 out_q;
-            out_q.x = (signed char)max(-127, min(127, __float2int_rn(v.x * inv_sc)));
-            out_q.y = (signed char)max(-127, min(127, __float2int_rn(v.y * inv_sc)));
-            out_q.z = (signed char)max(-127, min(127, __float2int_rn(v.z * inv_sc)));
-            out_q.w = (signed char)max(-127, min(127, __float2int_rn(v.w * inv_sc)));
-            q4[idx4] = out_q;
+            float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+            if constexpr (G == 128) {
+                // Full-warp butterfly max (all 32 lanes receive exact group max, 0 syncthreads)
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                float sc = fmaxf(amax / 127.0f, 1e-8f);
+                if ((tid & 31) == 0) x_s[s_off + k * 8 + (tid >> 5)] = sc;
+                float inv_sc = 1.0f / sc;
+                char4 out_q;
+                out_q.x = (signed char)max(-127, min(127, __float2int_rn(v.x * inv_sc)));
+                out_q.y = (signed char)max(-127, min(127, __float2int_rn(v.y * inv_sc)));
+                out_q.z = (signed char)max(-127, min(127, __float2int_rn(v.z * inv_sc)));
+                out_q.w = (signed char)max(-127, min(127, __float2int_rn(v.w * inv_sc)));
+                q4[idx4] = out_q;
+            } else {
+                // G == 64: half-warp (16 threads x 4 elems = 64)
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                float sc = fmaxf(amax / 127.0f, 1e-8f);
+                if ((tid & 15) == 0) x_s[s_off + k * 16 + (tid >> 4)] = sc;
+                float inv_sc = 1.0f / sc;
+                char4 out_q;
+                out_q.x = (signed char)max(-127, min(127, __float2int_rn(v.x * inv_sc)));
+                out_q.y = (signed char)max(-127, min(127, __float2int_rn(v.y * inv_sc)));
+                out_q.z = (signed char)max(-127, min(127, __float2int_rn(v.z * inv_sc)));
+                out_q.w = (signed char)max(-127, min(127, __float2int_rn(v.w * inv_sc)));
+                q4[idx4] = out_q;
+            }
         }
     }
 }
 
 __global__ void swiglu_quant_q8_batch_kernel(
-    const float* __restrict__ gate, // [M, 12288]
-    const float* __restrict__ up,   // [M, 12288]
-    int8_t* __restrict__ x_q8,      // [M, 12288]
-    float* __restrict__ x_s,        // [M, 12288 / G]
+    const float* __restrict__ gate, // [M, inter]
+    const float* __restrict__ up,   // [M, inter]
+    int8_t* __restrict__ x_q8,      // [M, inter]
+    float* __restrict__ x_s,        // [M, inter / G]
+    int inter,
     int G
 ) {
-    // Grid: dim3(12, M), Block: 256 threads (float4 -> 1024 elems/block, 0 smem, 0 syncthreads!)
-    const int blk   = blockIdx.x;
-    const int m     = blockIdx.y;
-    const int tid   = threadIdx.x; // 0..255
-    const int idx4  = m * 3072 + blk * 256 + tid;
+    // Grid: dim3((inter + 1023) / 1024, M), Block: 256 threads (float4 -> 1024 elems/block, 0 smem, 0 syncthreads!)
+    const int blk    = blockIdx.x;
+    const int m      = blockIdx.y;
+    const int tid    = threadIdx.x; // 0..255
+    const int inter4 = inter >> 2;  // multiple of 64 -> warp-uniform
+    const int local4 = blk * 256 + tid;
+    if (local4 >= inter4) return;
+    const int idx4   = m * inter4 + local4;
 
     const float4 g4 = reinterpret_cast<const float4*>(gate)[idx4];
     const float4 u4 = reinterpret_cast<const float4*>(up)[idx4];
@@ -135,7 +145,7 @@ __global__ void swiglu_quant_q8_batch_kernel(
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
         float sc = fmaxf(amax / 127.0f, 1e-8f);
-        if ((tid & 31) == 0) x_s[m * 96 + blk * 8 + (tid >> 5)] = sc;
+        if ((tid & 31) == 0) x_s[m * (inter >> 7) + blk * 8 + (tid >> 5)] = sc;
         float inv_sc = 1.0f / sc;
         char4 out_q;
         out_q.x = (signed char)max(-127, min(127, __float2int_rn(v.x * inv_sc)));
@@ -150,7 +160,7 @@ __global__ void swiglu_quant_q8_batch_kernel(
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
         float sc = fmaxf(amax / 127.0f, 1e-8f);
-        if ((tid & 15) == 0) x_s[m * 192 + blk * 16 + (tid >> 4)] = sc;
+        if ((tid & 15) == 0) x_s[m * (inter >> 6) + blk * 16 + (tid >> 4)] = sc;
         float inv_sc = 1.0f / sc;
         char4 out_q;
         out_q.x = (signed char)max(-127, min(127, __float2int_rn(v.x * inv_sc)));

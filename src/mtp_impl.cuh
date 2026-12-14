@@ -73,13 +73,13 @@ static inline void launch_mtp_concat_norm_quant(
         mtp_concat_norm_quant_kernel<64><<<1, 256, 0, target->stream>>>(
             d_emb, d_hid, w_emb, w_hid,
             reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s,
-            Qwen35Model::HIDDEN, Qwen35Model::RMS_EPS
+            target->hidden, Qwen35Model::RMS_EPS
         );
     } else {
         mtp_concat_norm_quant_kernel<128><<<1, 256, 0, target->stream>>>(
             d_emb, d_hid, w_emb, w_hid,
             reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s,
-            Qwen35Model::HIDDEN, Qwen35Model::RMS_EPS
+            target->hidden, Qwen35Model::RMS_EPS
         );
     }
 }
@@ -96,13 +96,13 @@ static inline void launch_mtp_rmsnorm_quant(
         rmsnorm_gemma_quant_q8_kernel<64><<<1, 256, 0, target->stream>>>(
             d_x, add_src, w, y_fp32,
             reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s,
-            Qwen35Model::HIDDEN, Qwen35Model::RMS_EPS
+            target->hidden, Qwen35Model::RMS_EPS
         );
     } else {
         rmsnorm_gemma_quant_q8_kernel<128><<<1, 256, 0, target->stream>>>(
             d_x, add_src, w, y_fp32,
             reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s,
-            Qwen35Model::HIDDEN, Qwen35Model::RMS_EPS
+            target->hidden, Qwen35Model::RMS_EPS
         );
     }
 }
@@ -295,31 +295,31 @@ MGTM_API int32_t magatama_mtp_load(
         int K = (d.ndim >= 2) ? (int)d.shape[1] : 1;
 
         if (name == "mtp.pre_fc_norm_embedding.weight") {
-            if (!check_mtp_1d(d, Qwen35Model::HIDDEN)) { shape_ok = false; break; }
+            if (!check_mtp_1d(d, target->hidden)) { shape_ok = false; break; }
             mtp->pre_fc_norm_embedding = reinterpret_cast<const half*>(ptr);
         } else if (name == "mtp.pre_fc_norm_hidden.weight") {
-            if (!check_mtp_1d(d, Qwen35Model::HIDDEN)) { shape_ok = false; break; }
+            if (!check_mtp_1d(d, target->hidden)) { shape_ok = false; break; }
             mtp->pre_fc_norm_hidden = reinterpret_cast<const half*>(ptr);
         } else if (name == "mtp.fc.weight") {
-            if (!check_mtp_2d(d, Qwen35Model::HIDDEN, Qwen35Model::HIDDEN * 2)) { shape_ok = false; break; }
+            if (!check_mtp_2d(d, target->hidden, target->hidden * 2)) { shape_ok = false; break; }
             mtp->fc = make_quant_linear(ptr, d.dtype, N, K);
         } else if (name == "mtp.layers.0.input_layernorm.weight") {
-            if (!check_mtp_1d(d, Qwen35Model::HIDDEN)) { shape_ok = false; break; }
+            if (!check_mtp_1d(d, target->hidden)) { shape_ok = false; break; }
             mtp->input_layernorm = reinterpret_cast<const half*>(ptr);
         } else if (name == "mtp.layers.0.post_attention_layernorm.weight") {
-            if (!check_mtp_1d(d, Qwen35Model::HIDDEN)) { shape_ok = false; break; }
+            if (!check_mtp_1d(d, target->hidden)) { shape_ok = false; break; }
             mtp->post_attn_layernorm = reinterpret_cast<const half*>(ptr);
         } else if (name == "mtp.layers.0.self_attn.q_proj.weight") {
-            if (!check_mtp_2d(d, Qwen35Model::Q_HEADS * Qwen35Model::HEAD_DIM * 2, Qwen35Model::HIDDEN)) { shape_ok = false; break; }
+            if (!check_mtp_2d(d, Qwen35Model::Q_HEADS * Qwen35Model::HEAD_DIM * 2, target->hidden)) { shape_ok = false; break; }
             mtp->q_proj = make_quant_linear(ptr, d.dtype, N, K);
         } else if (name == "mtp.layers.0.self_attn.k_proj.weight") {
-            if (!check_mtp_2d(d, Qwen35Model::KV_HEADS * Qwen35Model::HEAD_DIM, Qwen35Model::HIDDEN)) { shape_ok = false; break; }
+            if (!check_mtp_2d(d, Qwen35Model::KV_HEADS * Qwen35Model::HEAD_DIM, target->hidden)) { shape_ok = false; break; }
             mtp->k_proj = make_quant_linear(ptr, d.dtype, N, K);
         } else if (name == "mtp.layers.0.self_attn.v_proj.weight") {
-            if (!check_mtp_2d(d, Qwen35Model::KV_HEADS * Qwen35Model::HEAD_DIM, Qwen35Model::HIDDEN)) { shape_ok = false; break; }
+            if (!check_mtp_2d(d, Qwen35Model::KV_HEADS * Qwen35Model::HEAD_DIM, target->hidden)) { shape_ok = false; break; }
             mtp->v_proj = make_quant_linear(ptr, d.dtype, N, K);
         } else if (name == "mtp.layers.0.self_attn.o_proj.weight") {
-            if (!check_mtp_2d(d, Qwen35Model::HIDDEN, Qwen35Model::Q_HEADS * Qwen35Model::HEAD_DIM)) { shape_ok = false; break; }
+            if (!check_mtp_2d(d, target->hidden, Qwen35Model::Q_HEADS * Qwen35Model::HEAD_DIM)) { shape_ok = false; break; }
             mtp->o_proj = make_quant_linear(ptr, d.dtype, N, K);
         } else if (name == "mtp.layers.0.self_attn.q_norm.weight") {
             if (!check_mtp_1d(d, Qwen35Model::HEAD_DIM)) { shape_ok = false; break; }
@@ -328,16 +328,16 @@ MGTM_API int32_t magatama_mtp_load(
             if (!check_mtp_1d(d, Qwen35Model::HEAD_DIM)) { shape_ok = false; break; }
             mtp->k_norm = reinterpret_cast<const half*>(ptr);
         } else if (name == "mtp.layers.0.mlp.gate_proj.weight") {
-            if (!check_mtp_2d(d, Qwen35Model::INTER, Qwen35Model::HIDDEN)) { shape_ok = false; break; }
+            if (!check_mtp_2d(d, target->inter, target->hidden)) { shape_ok = false; break; }
             mtp->gate_proj = make_quant_linear(ptr, d.dtype, N, K);
         } else if (name == "mtp.layers.0.mlp.up_proj.weight") {
-            if (!check_mtp_2d(d, Qwen35Model::INTER, Qwen35Model::HIDDEN)) { shape_ok = false; break; }
+            if (!check_mtp_2d(d, target->inter, target->hidden)) { shape_ok = false; break; }
             mtp->up_proj = make_quant_linear(ptr, d.dtype, N, K);
         } else if (name == "mtp.layers.0.mlp.down_proj.weight") {
-            if (!check_mtp_2d(d, Qwen35Model::HIDDEN, Qwen35Model::INTER)) { shape_ok = false; break; }
+            if (!check_mtp_2d(d, target->hidden, target->inter)) { shape_ok = false; break; }
             mtp->down_proj = make_quant_linear(ptr, d.dtype, N, K);
         } else if (name == "mtp.norm.weight") {
-            if (!check_mtp_1d(d, Qwen35Model::HIDDEN)) { shape_ok = false; break; }
+            if (!check_mtp_1d(d, target->hidden)) { shape_ok = false; break; }
             mtp->norm = reinterpret_cast<const half*>(ptr);
         }
     }
@@ -361,8 +361,8 @@ MGTM_API int32_t magatama_mtp_load(
     size_t kv_scale_per_side = (size_t)max_ctx * Qwen35Model::KV_HEADS * 4;
     if (cudaMalloc(&mtp->d_kv_slab, 2ULL * kv_per_side * sizeof(int8_t)) != cudaSuccess ||
         cudaMalloc(&mtp->d_kv_scale_slab, 2ULL * kv_scale_per_side * sizeof(half)) != cudaSuccess ||
-        cudaMalloc(&mtp->d_mtp_emb, Qwen35Model::HIDDEN * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&mtp->d_mtp_x, Qwen35Model::HIDDEN * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&mtp->d_mtp_emb, (size_t)target->hidden * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&mtp->d_mtp_x, (size_t)target->hidden * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&mtp->d_arg_v2, 32 * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&mtp->d_out_margin, sizeof(float)) != cudaSuccess ||
         cudaMallocHost(&mtp->h_margin_pinned, sizeof(float)) != cudaSuccess ||
@@ -409,7 +409,7 @@ MGTM_API int32_t magatama_mtp_draft(
     int slot = target->tap_layer_to_slot[Qwen35Model::NUM_LAYERS - 1];
     if (slot < 0) slot = 0;
     const float* d_hid0 = target->d_tap_buf
-        + ((size_t)slot * Qwen35Model::MAX_BATCH + (size_t)tap_row_idx) * Qwen35Model::HIDDEN;
+        + ((size_t)slot * Qwen35Model::MAX_BATCH + (size_t)tap_row_idx) * (size_t)target->hidden;
 
     cudaSetDevice(target->device_id);
     cudaStream_t stream = target->stream;
@@ -441,11 +441,11 @@ MGTM_API int32_t magatama_mtp_draft(
         );
         launch_linear_prequant(target, mtp->q_proj, target->d_qkv);
         if (mtp->k_proj.dtype != mtp->q_proj.dtype) {
-            quantize_x(target, target->d_norm, Qwen35Model::HIDDEN, (mtp->k_proj.dtype == 10) ? 64 : 128);
+            quantize_x(target, target->d_norm, target->hidden, (mtp->k_proj.dtype == 10) ? 64 : 128);
         }
         launch_linear_prequant(target, mtp->k_proj, target->d_k);
         if (mtp->v_proj.dtype != mtp->k_proj.dtype) {
-            quantize_x(target, target->d_norm, Qwen35Model::HIDDEN, (mtp->v_proj.dtype == 10) ? 64 : 128);
+            quantize_x(target, target->d_norm, target->hidden, (mtp->v_proj.dtype == 10) ? 64 : 128);
         }
         launch_linear_prequant(target, mtp->v_proj, target->d_v);
 
@@ -486,10 +486,10 @@ MGTM_API int32_t magatama_mtp_draft(
         );
         launch_linear_prequant(target, mtp->gate_proj, target->d_mlp_gate);
         if (up_diff) {
-            quantize_x(target, target->d_norm, Qwen35Model::HIDDEN, (mtp->up_proj.dtype == 10) ? 64 : 128);
+            quantize_x(target, target->d_norm, target->hidden, (mtp->up_proj.dtype == 10) ? 64 : 128);
         }
         launch_linear_prequant(target, mtp->up_proj, target->d_mlp_up);
-        swiglu_quant_q8_kernel<<<Qwen35Model::INTER / g_dn, g_dn, 0, stream>>>(
+        swiglu_quant_q8_kernel<<<target->inter / g_dn, g_dn, 0, stream>>>(
             target->d_mlp_gate, target->d_mlp_up,
             reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s, g_dn
         );
@@ -521,7 +521,7 @@ MGTM_API int32_t magatama_mtp_draft(
         if (s == 0) {
             cudaMemcpyAsync(
                 mtp->d_mtp_x, d_hid0,
-                Qwen35Model::HIDDEN * sizeof(float),
+                (size_t)target->hidden * sizeof(float),
                 cudaMemcpyDeviceToDevice, stream
             );
         }

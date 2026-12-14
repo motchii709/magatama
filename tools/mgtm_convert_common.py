@@ -107,10 +107,15 @@ def parse_model_config(model_dir: Path) -> dict:
         except Exception:
             pass
 
+    tie_word_embeddings = bool(
+        tc.get("tie_word_embeddings", raw_cfg.get("tie_word_embeddings", False))
+    )
+
     return {
         "num_hidden_layers": num_layers,
         "hidden_size": hidden_size,
         "intermediate_size": intermediate_size,
+        "tie_word_embeddings": tie_word_embeddings,
         "max_ctx_supported": max_ctx,
         "full_attention_layers": full_attn_layers,
         "model_name": str(model_name),

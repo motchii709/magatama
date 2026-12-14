@@ -123,6 +123,7 @@ def convert_model(model_dir: Path, out_path: Path, body_dtype: MgtmDtype, embed_
     vram_tmp, host_tmp = stage_dir / "vram.bin", stage_dir / "host.bin"
     vram_recs, host_recs = [], []
     vram_cur = host_cur = done = 0
+    has_lm_head = ("lm_head.weight" in wmap)
     with open(vram_tmp, "wb") as fv, open(host_tmp, "wb") as fh:
         for shard_name in sorted(shard_to_names):
             with safe_open(str(model_dir / shard_name), framework="pt", device="cpu") as sf:
@@ -132,7 +133,6 @@ def convert_model(model_dir: Path, out_path: Path, body_dtype: MgtmDtype, embed_
                     shape = tuple(int(x) for x in t_pt.shape)
                     target_f = fv if loc == MgtmLocation.DEVICE_VRAM else fh
                     nb, sha = stream_encode_tensor(t_pt, dtype, target_f, stage_dir, chunk_rows=4096)
-                    del t_pt
                     padded = align_up(nb, MGTM_ALIGN_BYTES)
                     pad = padded - nb
                     if pad:
@@ -147,6 +147,22 @@ def convert_model(model_dir: Path, out_path: Path, body_dtype: MgtmDtype, embed_
                     done += 1
                     if done % 25 == 0 or done == total_tensors or nb > 50_000_000:
                         print(f"  [{done:3d}/{total_tensors}] {name:50s} {dtype.name:7s} {nb/1048576:6.1f} MiB | VRAM={vram_cur/1048576:6.1f} Host={host_cur/1048576:6.1f} ({time.time()-t0:.1f}s)", flush=True)
+                    # Tied embeddings support (e.g. Qwen3.5-4B): synthesize lm_head.weight from embed_tokens.weight
+                    if not has_lm_head and name.endswith("embed_tokens.weight"):
+                        lm_dtype, lm_loc, lm_role, lm_lidx = classify_tensor("lm_head.weight", body_dtype, embed_dtype)
+                        lm_nb, lm_sha = stream_encode_tensor(t_pt, lm_dtype, fv, stage_dir, chunk_rows=4096)
+                        lm_padded = align_up(lm_nb, MGTM_ALIGN_BYTES)
+                        lm_pad = lm_padded - lm_nb
+                        if lm_pad:
+                            fv.write(b"\x00" * lm_pad)
+                        vram_recs.append({
+                            "name": "lm_head.weight", "dtype": lm_dtype, "location": lm_loc,
+                            "role": lm_role, "layer_idx": lm_lidx, "shape": shape,
+                            "nbytes": lm_nb, "padded": lm_padded, "sha256": lm_sha, "rel_offset": vram_cur,
+                        })
+                        vram_cur += lm_padded
+                        print(f"  [TIED]    {'lm_head.weight':50s} {lm_dtype.name:7s} {lm_nb/1048576:6.1f} MiB | VRAM={vram_cur/1048576:6.1f} (from {name})", flush=True)
+                    del t_pt
             gc.collect()
     all_recs = vram_recs + host_recs
     text_cfg = hf_cfg.get("text_config", hf_cfg)

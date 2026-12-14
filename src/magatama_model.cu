@@ -114,8 +114,8 @@ struct Qwen35Layer {
 
 struct Qwen35Model {
     static constexpr int NUM_LAYERS = 32;
-    static constexpr int HIDDEN = 4096;
-    static constexpr int INTER = 12288;
+    static constexpr int MAX_HIDDEN = 4096;
+    static constexpr int MAX_INTER = 12288;
     static constexpr int VOCAB = 248320;
     static constexpr int HEAD_DIM = 256;
     static constexpr int Q_HEADS = 16;
@@ -126,6 +126,11 @@ struct Qwen35Model {
     static constexpr int MAX_BATCH = 16;
     static constexpr int LM_CHUNK = 4;
     static constexpr int MAX_TAPS = 9;
+
+    // Runtime model dimensions (auto-detected from .mgtm tensor shapes: 4B=2560/9216, 9B=4096/12288)
+    int hidden = MAX_HIDDEN;
+    int inter = MAX_INTER;
+    size_t embed_q8_row_bytes = (size_t)MAX_HIDDEN + (size_t)(MAX_HIDDEN / 32) * sizeof(uint16_t);
 
     int device_id = 0;
     int max_ctx = 4096;
@@ -178,7 +183,7 @@ struct Qwen35Model {
     float*  d_tap_buf = nullptr;
 
     // Activation scratch buffers
-    static constexpr size_t EMBED_Q8_ROW_BYTES = (size_t)HIDDEN + (size_t)(HIDDEN / 32) * sizeof(uint16_t); // 4352 B
+    static constexpr size_t MAX_EMBED_Q8_ROW_BYTES = (size_t)MAX_HIDDEN + (size_t)(MAX_HIDDEN / 32) * sizeof(uint16_t); // 4352 B
     float* h_embed_pinned = nullptr; // [MB * 4096]
     uint8_t* h_embed_q8_pinned = nullptr; // [MB * 4352] (Issue #94)
     uint8_t* d_embed_q8 = nullptr;        // [MB * 4352] (Issue #94)
@@ -339,17 +344,19 @@ static inline void swap_destroy_batch_graphs(Qwen35Model* m) {
     m->tree_graph_m = 0;
 }
 
-// Issue #94: GPU-side Q8_0 embedding dequantization (4352 B/token instead of 16384 B/token H2D + zero CPU loop)
+// Issue #94: GPU-side Q8_0 embedding dequantization (row_bytes/token instead of hidden*4 H2D + zero CPU loop)
 __global__ void dequant_embed_q8_kernel(
     const uint8_t* __restrict__ q8_rows,
-    float* __restrict__ out
+    float* __restrict__ out,
+    int hidden,
+    size_t row_bytes
 ) {
     const int t = blockIdx.y;
     const int idx = blockIdx.x * 256 + threadIdx.x;
-    const uint8_t* row = q8_rows + static_cast<size_t>(t) * Qwen35Model::EMBED_Q8_ROW_BYTES;
+    const uint8_t* row = q8_rows + static_cast<size_t>(t) * row_bytes;
     const int8_t q = reinterpret_cast<const int8_t*>(row)[idx];
-    const __half s = reinterpret_cast<const __half*>(row + Qwen35Model::HIDDEN)[idx >> 5];
-    out[static_cast<size_t>(t) * Qwen35Model::HIDDEN + idx] = static_cast<float>(q) * __half2float(s);
+    const __half s = reinterpret_cast<const __half*>(row + hidden)[idx >> 5];
+    out[static_cast<size_t>(t) * hidden + idx] = static_cast<float>(q) * __half2float(s);
 }
 
 // Issue #93: Stream-ordered device scalar write (eliminates pinned-host hazard & cudaEventSynchronize)
@@ -364,20 +371,21 @@ static inline void launch_embed_q8_async(
     float* d_out,
     cudaStream_t stream
 ) {
-    constexpr size_t Q_BYTES = static_cast<size_t>(Qwen35Model::HIDDEN);
-    constexpr size_t S_BYTES = static_cast<size_t>(Qwen35Model::HIDDEN / 32) * sizeof(uint16_t);
+    const size_t Q_BYTES = static_cast<size_t>(m->hidden);
+    const size_t S_BYTES = static_cast<size_t>(m->hidden / 32) * sizeof(uint16_t);
+    const size_t ROW_BYTES = m->embed_q8_row_bytes;
     for (int t = 0; t < M; ++t) {
         const size_t tid = static_cast<size_t>(token_ids[t]);
-        uint8_t* dst = m->h_embed_q8_pinned + static_cast<size_t>(t) * Qwen35Model::EMBED_Q8_ROW_BYTES;
-        std::memcpy(dst, m->h_embed_q + tid * Qwen35Model::HIDDEN, Q_BYTES);
-        std::memcpy(dst + Q_BYTES, m->h_embed_s + tid * (Qwen35Model::HIDDEN / 32), S_BYTES);
+        uint8_t* dst = m->h_embed_q8_pinned + static_cast<size_t>(t) * ROW_BYTES;
+        std::memcpy(dst, m->h_embed_q + tid * (size_t)m->hidden, Q_BYTES);
+        std::memcpy(dst + Q_BYTES, m->h_embed_s + tid * (size_t)(m->hidden / 32), S_BYTES);
     }
     cudaMemcpyAsync(
         m->d_embed_q8, m->h_embed_q8_pinned,
-        static_cast<size_t>(M) * Qwen35Model::EMBED_Q8_ROW_BYTES,
+        static_cast<size_t>(M) * ROW_BYTES,
         cudaMemcpyHostToDevice, stream
     );
-    dequant_embed_q8_kernel<<<dim3(Qwen35Model::HIDDEN / 256, M), 256, 0, stream>>>(m->d_embed_q8, d_out);
+    dequant_embed_q8_kernel<<<dim3(m->hidden / 256, M), 256, 0, stream>>>(m->d_embed_q8, d_out, m->hidden, ROW_BYTES);
 }
 
 static inline void swap_ensure_target_all(Qwen35Model* m) {
@@ -536,7 +544,7 @@ __global__ void quantize_act_q8_kernel(
 // Fused [optional residual_add] + Gemma RMSNorm + Q8 quantization (+ optional FP32 norm write)
 // Issue #39: Single-pass float4/half2/char4 vectorized with barrier-free warp/half-warp Q8 quant
 // (cuts 50 __syncthreads() down to 2 __syncthreads() per call; 64 calls/token).
-// Single block of 256 threads; dim == 4096; G is 64 or 128.
+// Single block of 256 threads; dim <= 4096 (multiple of 256 -> warp-uniform); G is 64 or 128.
 template <int G>
 __global__ void rmsnorm_gemma_quant_q8_kernel(
     float* __restrict__ x,
@@ -550,6 +558,7 @@ __global__ void rmsnorm_gemma_quant_q8_kernel(
 ) {
     __shared__ float ssum[8];
     const int tid = threadIdx.x; // 0..255
+    const int dim4 = dim >> 2;   // multiple of 64 -> warp-uniform
 
     float4*       x4 = reinterpret_cast<float4*>(x);
     const float4* a4 = add_src ? reinterpret_cast<const float4*>(add_src) : nullptr;
@@ -562,17 +571,19 @@ __global__ void rmsnorm_gemma_quant_q8_kernel(
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
         int idx4 = k * 256 + tid;
-        float4 v = x4[idx4];
-        if (a4) {
-            float4 av = a4[idx4];
-            v.x += av.x; v.y += av.y; v.z += av.z; v.w += av.w;
-            x4[idx4] = v;
+        if (idx4 < dim4) {
+            float4 v = x4[idx4];
+            if (a4) {
+                float4 av = a4[idx4];
+                v.x += av.x; v.y += av.y; v.z += av.z; v.w += av.w;
+                x4[idx4] = v;
+            }
+            vals[k] = v;
+            sum = fmaf(v.x, v.x, sum);
+            sum = fmaf(v.y, v.y, sum);
+            sum = fmaf(v.z, v.z, sum);
+            sum = fmaf(v.w, v.w, sum);
         }
-        vals[k] = v;
-        sum = fmaf(v.x, v.x, sum);
-        sum = fmaf(v.y, v.y, sum);
-        sum = fmaf(v.z, v.z, sum);
-        sum = fmaf(v.w, v.w, sum);
     }
     sum = warp_reduce_sum(sum);
     if ((tid & 31) == 0) ssum[tid >> 5] = sum;
@@ -588,35 +599,37 @@ __global__ void rmsnorm_gemma_quant_q8_kernel(
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
         int idx4 = k * 256 + tid;
-        float2 w01 = __half22float2(__ldg(w2 + idx4 * 2));
-        float2 w23 = __half22float2(__ldg(w2 + idx4 * 2 + 1));
-        float4 o;
-        o.x = vals[k].x * inv_rms * (1.0f + w01.x);
-        o.y = vals[k].y * inv_rms * (1.0f + w01.y);
-        o.z = vals[k].z * inv_rms * (1.0f + w23.x);
-        o.w = vals[k].w * inv_rms * (1.0f + w23.y);
-        if (y4) y4[idx4] = o;
+        if (idx4 < dim4) {
+            float2 w01 = __half22float2(__ldg(w2 + idx4 * 2));
+            float2 w23 = __half22float2(__ldg(w2 + idx4 * 2 + 1));
+            float4 o;
+            o.x = vals[k].x * inv_rms * (1.0f + w01.x);
+            o.y = vals[k].y * inv_rms * (1.0f + w01.y);
+            o.z = vals[k].z * inv_rms * (1.0f + w23.x);
+            o.w = vals[k].w * inv_rms * (1.0f + w23.y);
+            if (y4) y4[idx4] = o;
 
-        float amax = fmaxf(fmaxf(fabsf(o.x), fabsf(o.y)), fmaxf(fabsf(o.z), fabsf(o.w)));
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-        if constexpr (G == 128) {
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
+            float amax = fmaxf(fmaxf(fabsf(o.x), fabsf(o.y)), fmaxf(fabsf(o.z), fabsf(o.w)));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            if constexpr (G == 128) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
+            }
+            const float sc = fmaxf(amax / 127.0f, 1e-8f);
+            if constexpr (G == 128) {
+                if ((tid & 31) == 0) x_s[k * 8 + (tid >> 5)] = sc;
+            } else {
+                if ((tid & 15) == 0) x_s[k * 16 + (tid >> 4)] = sc;
+            }
+            const float inv_sc = 1.0f / sc;
+            auto q8 = [&](float fv) -> int8_t {
+                int qi = __float2int_rn(fv * inv_sc);
+                return static_cast<int8_t>(max(-127, min(127, qi)));
+            };
+            q4[idx4] = make_char4(q8(o.x), q8(o.y), q8(o.z), q8(o.w));
         }
-        const float sc = fmaxf(amax / 127.0f, 1e-8f);
-        if constexpr (G == 128) {
-            if ((tid & 31) == 0) x_s[k * 8 + (tid >> 5)] = sc;
-        } else {
-            if ((tid & 15) == 0) x_s[k * 16 + (tid >> 4)] = sc;
-        }
-        const float inv_sc = 1.0f / sc;
-        auto q8 = [&](float fv) -> int8_t {
-            int qi = __float2int_rn(fv * inv_sc);
-            return static_cast<int8_t>(max(-127, min(127, qi)));
-        };
-        q4[idx4] = make_char4(q8(o.x), q8(o.y), q8(o.z), q8(o.w));
     }
 }
 
@@ -2115,23 +2128,33 @@ MGTM_API int32_t magatama_model_load_on_device(
         m->layer_vram_exclusive[l] = false;
     }
 
+    auto strip_model_prefix = [](const std::string& name) -> std::string {
+        if (name.rfind("model.language_model.", 0) == 0) return name.substr(21);
+        if (name.rfind("model.", 0) == 0) return name.substr(6);
+        return name;
+    };
+
     for (const auto& d : descs) {
         std::string name(strtab.data() + d.name_offset, d.name_len);
+        std::string rel_name = strip_model_prefix(name);
         const uint8_t* ptr = (d.location == 0)
             ? (m->d_vram_slab + (d.data_offset - hdr.vram_offset))
             : (m->h_host_slab + (d.data_offset - hdr.host_offset));
         int N = (int)d.shape[0];
         int K = (d.ndim >= 2) ? (int)d.shape[1] : 1;
 
-        if (name == "model.language_model.embed_tokens.weight") {
+        if (rel_name == "embed_tokens.weight") {
             m->h_embed_q = reinterpret_cast<const int8_t*>(ptr);
             m->h_embed_s = reinterpret_cast<const uint16_t*>(ptr + (size_t)N * (size_t)K);
-        } else if (name == "model.language_model.norm.weight") {
+            if (K > 0) m->hidden = K;
+        } else if (rel_name == "norm.weight") {
             m->d_final_norm = reinterpret_cast<const half*>(ptr);
+            if (N > 0 && m->hidden == Qwen35Model::MAX_HIDDEN) m->hidden = N;
         } else if (name == "lm_head.weight") {
             m->lm_head = make_quant_linear(ptr, d.dtype, N, K);
-        } else if (name.rfind("model.language_model.layers.", 0) == 0) {
-            const char* p = name.c_str() + 28;
+            if (K > 0) m->hidden = K;
+        } else if (rel_name.rfind("layers.", 0) == 0) {
+            const char* p = rel_name.c_str() + 7;
             char* endp = nullptr;
             int l = (int)std::strtol(p, &endp, 10);
             if (l < 0 || l >= Qwen35Model::NUM_LAYERS || !endp || *endp != '.') continue;
@@ -2160,11 +2183,23 @@ MGTM_API int32_t magatama_model_load_on_device(
             else if (sub == "self_attn.o_proj.weight")        L.o_proj      = make_quant_linear(ptr, d.dtype, N, K);
             else if (sub == "self_attn.q_norm.weight")        L.q_norm      = reinterpret_cast<const half*>(ptr);
             else if (sub == "self_attn.k_norm.weight")        L.k_norm      = reinterpret_cast<const half*>(ptr);
-            else if (sub == "mlp.gate_proj.weight")           L.gate_proj   = make_quant_linear(ptr, d.dtype, N, K);
+            else if (sub == "mlp.gate_proj.weight") {
+                L.gate_proj = make_quant_linear(ptr, d.dtype, N, K);
+                if (l == 0 && N > 0) m->inter = N;
+            }
             else if (sub == "mlp.up_proj.weight")             L.up_proj     = make_quant_linear(ptr, d.dtype, N, K);
             else if (sub == "mlp.down_proj.weight")           L.down_proj   = make_quant_linear(ptr, d.dtype, N, K);
         }
     }
+
+    if (m->hidden <= 0 || m->hidden > Qwen35Model::MAX_HIDDEN || (m->hidden % 256) != 0 ||
+        m->inter <= 0 || m->inter > Qwen35Model::MAX_INTER || (m->inter % 256) != 0) {
+        std::fprintf(stderr, "[MGTM-LOAD] Unsupported Qwen3.5 dimensions: hidden=%d inter=%d (must be multiples of 256, <= %d/%d)\n",
+                     m->hidden, m->inter, Qwen35Model::MAX_HIDDEN, Qwen35Model::MAX_INTER);
+        magatama_model_free(m);
+        return -13;
+    }
+    m->embed_q8_row_bytes = static_cast<size_t>(m->hidden) + static_cast<size_t>(m->hidden / 32) * sizeof(uint16_t);
 
     // Verify per-layer VRAM spans are exclusive (no non-layer or other-layer tensor overlaps)
     for (int l = 0; l < Qwen35Model::NUM_LAYERS; ++l) {
@@ -2175,9 +2210,10 @@ MGTM_API int32_t magatama_model_load_on_device(
     for (const auto& d : descs) {
         if (d.location != 0) continue;
         std::string name(strtab.data() + d.name_offset, d.name_len);
+        std::string rel_name = strip_model_prefix(name);
         int owner_l = -1;
-        if (name.rfind("model.language_model.layers.", 0) == 0) {
-            const char* p = name.c_str() + 28;
+        if (rel_name.rfind("layers.", 0) == 0) {
+            const char* p = rel_name.c_str() + 7;
             char* endp = nullptr;
             int l = (int)std::strtol(p, &endp, 10);
             if (l >= 0 && l < Qwen35Model::NUM_LAYERS && endp && *endp == '.') owner_l = l;
@@ -2246,14 +2282,15 @@ MGTM_API int32_t magatama_model_load_on_device(
     // Allocate scratch buffers (sized for MAX_BATCH=16, lm_head chunked by LM_CHUNK=4) with full error checks (Issue #16)
     constexpr size_t MB = Qwen35Model::MAX_BATCH;
     constexpr size_t LC = Qwen35Model::LM_CHUNK;
-    MGTM_LOAD_CUDA(cudaMallocHost(&m->h_embed_pinned, MB * Qwen35Model::HIDDEN * sizeof(float)), -20, "cudaMallocHost(h_embed_pinned)");
-    MGTM_LOAD_CUDA(cudaMallocHost(&m->h_embed_q8_pinned, MB * Qwen35Model::EMBED_Q8_ROW_BYTES), -20, "cudaMallocHost(h_embed_q8_pinned)");
-    MGTM_LOAD_CUDA(cudaMalloc(&m->d_embed_q8, MB * Qwen35Model::EMBED_Q8_ROW_BYTES), -20, "cudaMalloc(d_embed_q8)");
+    const size_t x_q8_k = static_cast<size_t>((m->inter > 4096) ? m->inter : 4096);
+    MGTM_LOAD_CUDA(cudaMallocHost(&m->h_embed_pinned, MB * (size_t)m->hidden * sizeof(float)), -20, "cudaMallocHost(h_embed_pinned)");
+    MGTM_LOAD_CUDA(cudaMallocHost(&m->h_embed_q8_pinned, MB * m->embed_q8_row_bytes), -20, "cudaMallocHost(h_embed_q8_pinned)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_embed_q8, MB * m->embed_q8_row_bytes), -20, "cudaMalloc(d_embed_q8)");
     MGTM_LOAD_CUDA(cudaMallocHost(&m->h_tok_pinned, MB * sizeof(int32_t)), -20, "cudaMallocHost(h_tok_pinned)");
     MGTM_LOAD_CUDA(cudaMallocHost(&m->h_pos_pinned, sizeof(int32_t)), -20, "cudaMallocHost(h_pos_pinned)");
     MGTM_LOAD_CUDA(cudaMalloc(&m->d_pos, sizeof(int32_t)), -20, "cudaMalloc(d_pos)");
-    MGTM_LOAD_CUDA(cudaMalloc(&m->d_x, MB * Qwen35Model::HIDDEN * sizeof(float)), -20, "cudaMalloc(d_x)");
-    MGTM_LOAD_CUDA(cudaMalloc(&m->d_norm, MB * Qwen35Model::HIDDEN * sizeof(float)), -20, "cudaMalloc(d_norm)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_x, MB * (size_t)m->hidden * sizeof(float)), -20, "cudaMalloc(d_x)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_norm, MB * (size_t)m->hidden * sizeof(float)), -20, "cudaMalloc(d_norm)");
     MGTM_LOAD_CUDA(cudaMalloc(&m->d_qkv, MB * 8192 * sizeof(float)), -20, "cudaMalloc(d_qkv)");
     MGTM_LOAD_CUDA(cudaMalloc(&m->d_z, MB * 4096 * sizeof(float)), -20, "cudaMalloc(d_z)");
     MGTM_LOAD_CUDA(cudaMalloc(&m->d_k, MB * 1024 * sizeof(float)), -20, "cudaMalloc(d_k)");
@@ -2262,11 +2299,11 @@ MGTM_API int32_t magatama_model_load_on_device(
     MGTM_LOAD_CUDA(cudaMalloc(&m->d_b, MB * 32 * sizeof(float)), -20, "cudaMalloc(d_b)");
     MGTM_LOAD_CUDA(cudaMalloc(&m->d_attn_out, MB * 4096 * sizeof(float)), -20, "cudaMalloc(d_attn_out)");
     MGTM_LOAD_CUDA(cudaMalloc(&m->d_proj, MB * 4096 * sizeof(float)), -20, "cudaMalloc(d_proj)");
-    MGTM_LOAD_CUDA(cudaMalloc(&m->d_mlp_gate, MB * Qwen35Model::INTER * sizeof(float)), -20, "cudaMalloc(d_mlp_gate)");
-    MGTM_LOAD_CUDA(cudaMalloc(&m->d_mlp_up, MB * Qwen35Model::INTER * sizeof(float)), -20, "cudaMalloc(d_mlp_up)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_mlp_gate, MB * (size_t)m->inter * sizeof(float)), -20, "cudaMalloc(d_mlp_gate)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_mlp_up, MB * (size_t)m->inter * sizeof(float)), -20, "cudaMalloc(d_mlp_up)");
     MGTM_LOAD_CUDA(cudaMalloc(&m->d_logits, LC * Qwen35Model::VOCAB * sizeof(float)), -20, "cudaMalloc(d_logits)");
-    MGTM_LOAD_CUDA(cudaMalloc(&m->d_x_q8, MB * (Qwen35Model::INTER / 16) * sizeof(int4)), -20, "cudaMalloc(d_x_q8)");
-    MGTM_LOAD_CUDA(cudaMalloc(&m->d_x_s, MB * (Qwen35Model::INTER / 64) * sizeof(float)), -20, "cudaMalloc(d_x_s)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_x_q8, MB * (x_q8_k / 16) * sizeof(int4)), -20, "cudaMalloc(d_x_q8)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_x_s, MB * (x_q8_k / 64) * sizeof(float)), -20, "cudaMalloc(d_x_s)");
     MGTM_LOAD_CUDA(cudaMalloc(&m->d_arg_v, MB * magatama::ARGMAX_MAX_BLKS * sizeof(float)), -20, "cudaMalloc(d_arg_v)");
     MGTM_LOAD_CUDA(cudaMalloc(&m->d_arg_i, MB * magatama::ARGMAX_MAX_BLKS * sizeof(int32_t)), -20, "cudaMalloc(d_arg_i)");
     MGTM_LOAD_CUDA(cudaMalloc(&m->d_arg_v2, MB * magatama::ARGMAX_MAX_BLKS * sizeof(float)), -20, "cudaMalloc(d_arg_v2)");
@@ -2304,7 +2341,7 @@ MGTM_API int32_t magatama_model_load_on_device(
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
         out_info->num_layers = Qwen35Model::NUM_LAYERS;
-        out_info->hidden_size = Qwen35Model::HIDDEN;
+        out_info->hidden_size = m->hidden;
         out_info->vocab_size = Qwen35Model::VOCAB;
         out_info->max_ctx = max_ctx;
         out_info->vram_weights_bytes = m->vram_slab_bytes;
@@ -2537,12 +2574,12 @@ static inline void launch_rmsnorm_quant(
     if (G == 64) {
         rmsnorm_gemma_quant_q8_kernel<64><<<1, 256, 0, m->stream>>>(
             m->d_x, add_src, w, y_fp32, reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s,
-            Qwen35Model::HIDDEN, Qwen35Model::RMS_EPS
+            m->hidden, Qwen35Model::RMS_EPS
         );
     } else {
         rmsnorm_gemma_quant_q8_kernel<128><<<1, 256, 0, m->stream>>>(
             m->d_x, add_src, w, y_fp32, reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s,
-            Qwen35Model::HIDDEN, Qwen35Model::RMS_EPS
+            m->hidden, Qwen35Model::RMS_EPS
         );
     }
 }
@@ -2628,11 +2665,11 @@ static void record_forward_kernels(magatama::Qwen35Model* m, bool compute_logits
             launch_rmsnorm_quant(m, prev_proj, L.input_layernorm, m->d_norm, g_qkv);
             launch_linear_prequant(m, L.in_proj_qkv, m->d_qkv);
             if (L.in_proj_z.dtype != L.in_proj_qkv.dtype) {
-                quantize_x(m, m->d_norm, Qwen35Model::HIDDEN, (L.in_proj_z.dtype == 10) ? 64 : 128);
+                quantize_x(m, m->d_norm, m->hidden, (L.in_proj_z.dtype == 10) ? 64 : 128);
             }
             launch_linear_prequant(m, L.in_proj_z, m->d_z);
             fp16_matvec_ab_kernel<<<32, 32, 0, m->stream>>>(
-                L.in_proj_a, L.in_proj_b, m->d_norm, m->d_a, m->d_b, 32, Qwen35Model::HIDDEN
+                L.in_proj_a, L.in_proj_b, m->d_norm, m->d_a, m->d_b, 32, m->hidden
             );
 
             deltanet_conv_silu_kernel<<<8192 / 256, 256, 0, m->stream>>>(
@@ -2656,11 +2693,11 @@ static void record_forward_kernels(magatama::Qwen35Model* m, bool compute_logits
             launch_rmsnorm_quant(m, prev_proj, L.input_layernorm, kv_diff ? m->d_norm : nullptr, g_q);
             launch_linear_prequant(m, L.q_proj, m->d_qkv);
             if (g_k != g_q) {
-                quantize_x(m, m->d_norm, Qwen35Model::HIDDEN, g_k);
+                quantize_x(m, m->d_norm, m->hidden, g_k);
             }
             launch_linear_prequant(m, L.k_proj, m->d_k);
             if (g_v != g_k) {
-                quantize_x(m, m->d_norm, Qwen35Model::HIDDEN, g_v);
+                quantize_x(m, m->d_norm, m->hidden, g_v);
             }
             launch_linear_prequant(m, L.v_proj, m->d_v);
 
@@ -2692,12 +2729,12 @@ static void record_forward_kernels(magatama::Qwen35Model* m, bool compute_logits
         launch_rmsnorm_quant(m, m->d_proj, L.post_attn_layernorm, (g_up != g_mlp) ? m->d_norm : nullptr, g_mlp);
         launch_linear_prequant(m, L.gate_proj, m->d_mlp_gate);
         if (g_up != g_mlp) {
-            quantize_x(m, m->d_norm, Qwen35Model::HIDDEN, g_up);
+            quantize_x(m, m->d_norm, m->hidden, g_up);
         }
         launch_linear_prequant(m, L.up_proj, m->d_mlp_up);
 
         int g_dn = (L.down_proj.dtype == 10) ? 64 : 128;
-        swiglu_quant_q8_kernel<<<Qwen35Model::INTER / g_dn, g_dn, 0, m->stream>>>(
+        swiglu_quant_q8_kernel<<<m->inter / g_dn, g_dn, 0, m->stream>>>(
             m->d_mlp_gate, m->d_mlp_up, reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_dn
         );
         launch_linear_prequant(m, L.down_proj, m->d_proj);
@@ -3069,7 +3106,7 @@ MGTM_API int32_t magatama_model_set_tap_layers(
         tmp_slot[lid] = i;
     }
     if (num_taps > 0 && !m->d_tap_buf) {
-        size_t bytes = (size_t)Qwen35Model::MAX_TAPS * Qwen35Model::MAX_BATCH * Qwen35Model::HIDDEN * sizeof(float);
+        size_t bytes = (size_t)Qwen35Model::MAX_TAPS * Qwen35Model::MAX_BATCH * (size_t)m->hidden * sizeof(float);
         if (cudaMalloc(&m->d_tap_buf, bytes) != cudaSuccess) return -4;
     }
 
@@ -3092,9 +3129,9 @@ MGTM_API int32_t magatama_model_get_tapped_hidden(
     auto* m = static_cast<Qwen35Model*>(handle);
     if (m->num_taps <= 0 || !m->d_tap_buf || M < 1 || M > Qwen35Model::MAX_BATCH) return -2;
     for (int s = 0; s < m->num_taps; ++s) {
-        const float* src = m->d_tap_buf + (size_t)s * Qwen35Model::MAX_BATCH * Qwen35Model::HIDDEN;
-        float* dst = out_host_f32 + (size_t)s * M * Qwen35Model::HIDDEN;
-        cudaMemcpyAsync(dst, src, (size_t)M * Qwen35Model::HIDDEN * sizeof(float), cudaMemcpyDeviceToHost, m->stream);
+        const float* src = m->d_tap_buf + (size_t)s * Qwen35Model::MAX_BATCH * (size_t)m->hidden;
+        float* dst = out_host_f32 + (size_t)s * M * (size_t)m->hidden;
+        cudaMemcpyAsync(dst, src, (size_t)M * (size_t)m->hidden * sizeof(float), cudaMemcpyDeviceToHost, m->stream);
     }
     cudaStreamSynchronize(m->stream);
     return 0;
@@ -3111,11 +3148,11 @@ static inline void launch_rmsnorm_quant_batch(
     using namespace magatama;
     if (G == 64) {
         rmsnorm_gemma_quant_q8_batch_kernel<64><<<M, 256, 0, m->stream>>>(
-            m->d_x, add_src, w, y_fp32, reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s
+            m->d_x, add_src, w, y_fp32, reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, m->hidden
         );
     } else {
         rmsnorm_gemma_quant_q8_batch_kernel<128><<<M, 256, 0, m->stream>>>(
-            m->d_x, add_src, w, y_fp32, reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s
+            m->d_x, add_src, w, y_fp32, reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, m->hidden
         );
     }
 }
@@ -3178,7 +3215,7 @@ static void record_forward_batch_range(
             launch_rmsnorm_quant_batch(m, prev_proj, L.input_layernorm, m->d_norm, M, g_qkv);
             launch_linear_prequant_m(m, L.in_proj_qkv, m->d_x_q8, m->d_x_s, m->d_qkv, M);
             if (L.in_proj_z.dtype != L.in_proj_qkv.dtype) {
-                quantize_x_batch(m, m->d_norm, M, Qwen35Model::HIDDEN, (L.in_proj_z.dtype == 10) ? 64 : 128);
+                quantize_x_batch(m, m->d_norm, M, m->hidden, (L.in_proj_z.dtype == 10) ? 64 : 128);
             }
             launch_linear_prequant_m(m, L.in_proj_z, m->d_x_q8, m->d_x_s, m->d_z, M);
 
@@ -3193,7 +3230,7 @@ static void record_forward_batch_range(
                 : nullptr;
 
             fp16_matvec_ab_batch_kernel<<<dim3(32, M), 32, 0, m->stream>>>(
-                L.in_proj_a, L.in_proj_b, m->d_norm, m->d_a, m->d_b, a_save, b_save, 32, Qwen35Model::HIDDEN
+                L.in_proj_a, L.in_proj_b, m->d_norm, m->d_a, m->d_b, a_save, b_save, 32, m->hidden
             );
             int g_out = (L.out_proj.dtype == 10) ? 64 : 128;
             if (is_tree) {
@@ -3226,11 +3263,11 @@ static void record_forward_batch_range(
             launch_rmsnorm_quant_batch(m, prev_proj, L.input_layernorm, kv_diff ? m->d_norm : nullptr, M, g_q);
             launch_linear_prequant_m(m, L.q_proj, m->d_x_q8, m->d_x_s, m->d_qkv, M);
             if (g_k != g_q) {
-                quantize_x_batch(m, m->d_norm, M, Qwen35Model::HIDDEN, g_k);
+                quantize_x_batch(m, m->d_norm, M, m->hidden, g_k);
             }
             launch_linear_prequant_m(m, L.k_proj, m->d_x_q8, m->d_x_s, m->d_k, M);
             if (g_v != g_k) {
-                quantize_x_batch(m, m->d_norm, M, Qwen35Model::HIDDEN, g_v);
+                quantize_x_batch(m, m->d_norm, M, m->hidden, g_v);
             }
             launch_linear_prequant_m(m, L.v_proj, m->d_x_q8, m->d_x_s, m->d_v, M);
             int g_o = (L.o_proj.dtype == 10) ? 64 : 128;
@@ -3261,20 +3298,20 @@ static void record_forward_batch_range(
         launch_rmsnorm_quant_batch(m, m->d_proj, L.post_attn_layernorm, (g_up != g_mlp) ? m->d_norm : nullptr, M, g_mlp);
         launch_linear_prequant_m(m, L.gate_proj, m->d_x_q8, m->d_x_s, m->d_mlp_gate, M);
         if (g_up != g_mlp) {
-            quantize_x_batch(m, m->d_norm, M, Qwen35Model::HIDDEN, g_up);
+            quantize_x_batch(m, m->d_norm, M, m->hidden, g_up);
         }
         launch_linear_prequant_m(m, L.up_proj, m->d_x_q8, m->d_x_s, m->d_mlp_up, M);
 
         int g_dn = (L.down_proj.dtype == 10) ? 64 : 128;
-        swiglu_quant_q8_batch_kernel<<<dim3(Qwen35Model::INTER / 1024, M), 256, 0, m->stream>>>(
-            m->d_mlp_gate, m->d_mlp_up, reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_dn
+        swiglu_quant_q8_batch_kernel<<<dim3((m->inter + 1023) / 1024, M), 256, 0, m->stream>>>(
+            m->d_mlp_gate, m->d_mlp_up, reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, m->inter, g_dn
         );
         launch_linear_prequant_m(m, L.down_proj, m->d_x_q8, m->d_x_s, m->d_proj, M);
 
         int tap_slot = m->tap_layer_to_slot[l];
         if (tap_slot >= 0 && m->d_tap_buf) {
-            float* tap_dst = m->d_tap_buf + (size_t)tap_slot * Qwen35Model::MAX_BATCH * Qwen35Model::HIDDEN;
-            add_and_tap_batch_kernel<<<M, 256, 0, m->stream>>>(m->d_x, m->d_proj, tap_dst, Qwen35Model::HIDDEN);
+            float* tap_dst = m->d_tap_buf + (size_t)tap_slot * Qwen35Model::MAX_BATCH * (size_t)m->hidden;
+            add_and_tap_batch_kernel<<<M, 256, 0, m->stream>>>(m->d_x, m->d_proj, tap_dst, m->hidden);
             has_pending_proj = false;
         } else {
             has_pending_proj = true;

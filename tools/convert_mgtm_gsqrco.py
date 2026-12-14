@@ -500,6 +500,33 @@ def main() -> int:
             plan.append(rec)
             plan_by_name[k] = rec
 
+    # Detect tensor prefix ("model.language_model" for VL-packaged Qwen3.5 vs "model" for text-only checkpoints)
+    if "model.language_model.embed_tokens.weight" in plan_by_name:
+        model_pfx = "model.language_model"
+    elif "model.embed_tokens.weight" in plan_by_name:
+        model_pfx = "model"
+    else:
+        raise KeyError("Could not find embed_tokens.weight under 'model.language_model.' or 'model.'")
+
+    # Tied embeddings support (e.g. Qwen3.5-4B, DR-Tulu2-4B): synthesize lm_head.weight from embed_tokens.weight
+    tied_lm_head = False
+    if "lm_head.weight" not in plan_by_name:
+        emb_src = plan_by_name[f"{model_pfx}.embed_tokens.weight"]
+        cls = classify_tensor("lm_head.weight", emb_src["shape"], args.profile)
+        assert cls is not None
+        dt, loc, role, lidx = cls
+        nbytes = calc_tensor_bytes(dt, emb_src["shape"])
+        lm_rec = {
+            "name": "lm_head.weight", "shard": emb_src["shard"], "st_dtype": emb_src["st_dtype"],
+            "src_off": emb_src["src_off"], "src_len": emb_src["src_len"],
+            "dtype": dt, "shape": emb_src["shape"], "location": loc, "role": role,
+            "layer_index": lidx, "data_bytes": nbytes, "padded_bytes": align_up(nbytes),
+        }
+        plan.append(lm_rec)
+        plan_by_name["lm_head.weight"] = lm_rec
+        tied_lm_head = True
+        print(f"[PLAN] tie_word_embeddings=True: synthesizing lm_head.weight ({dt.name}) from {emb_src['name']}", flush=True)
+
     vram_items = sorted([p for p in plan if p["location"] == MgtmLocation.DEVICE_VRAM], key=lambda x: x["name"])
     host_items = sorted([p for p in plan if p["location"] == MgtmLocation.HOST_PINNED], key=lambda x: x["name"])
     ordered = vram_items + host_items
@@ -510,6 +537,8 @@ def main() -> int:
         "calibration_method": "AWM-RCO (Activation-Weighted Clipped Scale + Blocked Cholesky Compensation)",
         "num_hidden_layers": num_layers,
         "hidden_size": hidden_size,
+        "intermediate_size": intermediate_size,
+        "tie_word_embeddings": tied_lm_head or model_cfg.get("tie_word_embeddings", False),
         "max_ctx_supported": model_cfg["max_ctx_supported"],
         "eos_token_ids": model_cfg["eos_token_ids"],
         "vision_excluded": True,
@@ -565,8 +594,8 @@ def main() -> int:
     with open(args.output, "wb") as fout:
         fout.truncate(file_size)
 
-        # 1. Embed tokens (Q8_0) + extract calibration hidden states [S, L, 4096]
-        emb_rec = plan_by_name["model.language_model.embed_tokens.weight"]
+        # 1. Embed tokens (Q8_0) + extract calibration hidden states [S, L, hidden_size]
+        emb_rec = plan_by_name[f"{model_pfx}.embed_tokens.weight"]
         print("  [embed] packing Q8_0 + loading calibration embeddings...", flush=True)
         write_rec(fout, emb_rec, pack_q8_0_embed(args.model_dir, emb_rec, device))
         hidden_dim = emb_rec["shape"][1]
@@ -624,7 +653,7 @@ def main() -> int:
         # 2. Stream layers 0..num_layers-1 sequentially (derived from config.json)
         for l in range(num_layers):
             tl = time.perf_counter()
-            pfx = f"model.language_model.layers.{l}"
+            pfx = f"{model_pfx}.layers.{l}"
             if f"{pfx}.input_layernorm.weight" not in plan_by_name:
                 raise KeyError(f"Expected layer {l} tensor {pfx}.input_layernorm.weight missing from safetensors index (config num_hidden_layers={num_layers})")
             in_ln = load_t(f"{pfx}.input_layernorm.weight")
@@ -696,7 +725,7 @@ def main() -> int:
             del X_n1, X_n1_fp, proj, proj_fp
             X_n2 = gemma_rmsnorm(X_mid, post_ln)
             X_n2_fp = gemma_rmsnorm(X_mid_fp, post_ln) if X_mid_fp is not None else None
-            h_d2, Hinv2, L2 = build_hessian_inv(X_n2.reshape(-1, 4096))
+            h_d2, Hinv2, L2 = build_hessian_inv(X_n2.reshape(-1, hidden_size))
             g_out, g_out_fp = quant_and_project(f"{pfx}.mlp.gate_proj.weight", X_n2, X_n2_fp, h_d2, Hinv2, L2)
             u_out, u_out_fp = quant_and_project(f"{pfx}.mlp.up_proj.weight", X_n2, X_n2_fp, h_d2, Hinv2, L2)
             X_swi = F.silu(g_out) * u_out
@@ -704,7 +733,7 @@ def main() -> int:
             del X_n2, X_n2_fp, g_out, g_out_fp, u_out, u_out_fp, h_d2, Hinv2, L2
             torch.cuda.empty_cache()
 
-            h_dn, Hinv_dn, L_dn = build_hessian_inv(X_swi.reshape(-1, 12288))
+            h_dn, Hinv_dn, L_dn = build_hessian_inv(X_swi.reshape(-1, intermediate_size))
             dn_out, dn_out_fp = quant_and_project(f"{pfx}.mlp.down_proj.weight", X_swi, X_swi_fp, h_dn, Hinv_dn, L_dn)
             X_hidden = X_mid + dn_out
             X_hidden_fp = (X_mid_fp + dn_out_fp) if X_mid_fp is not None else None
@@ -714,8 +743,8 @@ def main() -> int:
             print(f"  [layer {l:02d}/{num_layers-1:02d}] AWM-RCO{qep_tag} done in {time.perf_counter()-tl:.1f}s (total {time.perf_counter()-t0:.1f}s)", flush=True)
 
         # 3. Final norm + chunked lm_head AWM-RCO
-        final_norm = load_t("model.language_model.norm.weight")
-        save_fp("model.language_model.norm.weight", final_norm)
+        final_norm = load_t(f"{model_pfx}.norm.weight")
+        save_fp(f"{model_pfx}.norm.weight", final_norm)
         X_fin = gemma_rmsnorm(X_hidden, final_norm)
         h_fin, Hinv_fin, _ = build_hessian_inv(X_fin.reshape(-1, hidden_size))
         lm_rec = plan_by_name["lm_head.weight"]

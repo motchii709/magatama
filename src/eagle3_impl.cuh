@@ -15,8 +15,8 @@ struct Eagle3Drafter {
     int kv_len = 0;
 
     // Architecture parameters (parsed from .mgtm meta_json + tensor shapes)
-    int target_hidden = Qwen35Model::HIDDEN;
-    int draft_hidden = Qwen35Model::HIDDEN;
+    int target_hidden = Qwen35Model::MAX_HIDDEN;
+    int draft_hidden = Qwen35Model::MAX_HIDDEN;
     int num_q_heads = 16;
     int num_kv_heads = 4;
     int head_dim = 128;
@@ -159,11 +159,11 @@ static inline void launch_e3_concat3_quant(
 ) {
     if (G == 64) {
         eagle3_concat3_quant_kernel<64><<<1, 256, 0, target->stream>>>(
-            h0, h1, h2, reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s, Qwen35Model::HIDDEN
+            h0, h1, h2, reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s, target->hidden
         );
     } else {
         eagle3_concat3_quant_kernel<128><<<1, 256, 0, target->stream>>>(
-            h0, h1, h2, reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s, Qwen35Model::HIDDEN
+            h0, h1, h2, reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s, target->hidden
         );
     }
 }
@@ -586,8 +586,8 @@ MGTM_API int32_t magatama_eagle3_load(
         magatama_eagle3_free(e3);
         return -15;
     }
-    if (e3->target_hidden != Qwen35Model::HIDDEN || (e3->draft_hidden % 256) != 0 ||
-        e3->draft_hidden > Qwen35Model::HIDDEN) {
+    if (e3->target_hidden != target->hidden || (e3->draft_hidden % 256) != 0 ||
+        e3->draft_hidden > target->hidden) {
         magatama_eagle3_free(e3);
         return -16;
     }
@@ -603,15 +603,15 @@ MGTM_API int32_t magatama_eagle3_load(
     e3->num_kv_heads = e3->k_proj.N / e3->head_dim;
     if (e3->num_q_heads <= 0 || e3->num_kv_heads <= 0 ||
         (e3->num_q_heads % e3->num_kv_heads) != 0 ||
-        e3->q_proj.N > 8192 || e3->k_proj.N > 1024 || e3->inter_size > Qwen35Model::INTER) {
+        e3->q_proj.N > 8192 || e3->k_proj.N > 1024 || e3->inter_size > target->inter) {
         magatama_eagle3_free(e3);
         return -19;
     }
     if (e3->rotary_dim <= 0 || e3->rotary_dim > e3->head_dim) {
         e3->rotary_dim = e3->head_dim;
     }
-    if (e3->draft_vocab_size == 0 && e3->draft_hidden != Qwen35Model::HIDDEN) {
-        // Sharing target lm_head requires draft_hidden == 4096
+    if (e3->draft_vocab_size == 0 && e3->draft_hidden != target->hidden) {
+        // Sharing target lm_head requires draft_hidden == target->hidden
         magatama_eagle3_free(e3);
         return -20;
     }
@@ -621,7 +621,7 @@ MGTM_API int32_t magatama_eagle3_load(
     const size_t kv_sc_per_side = (size_t)max_ctx * e3->num_kv_heads * (e3->head_dim / 64);
     if (cudaMalloc(&e3->d_kv_slab, 2ULL * kv_per_side * sizeof(int8_t)) != cudaSuccess ||
         cudaMalloc(&e3->d_kv_scale_slab, 2ULL * kv_sc_per_side * sizeof(half)) != cudaSuccess ||
-        cudaMalloc(&e3->d_emb_raw, (size_t)Qwen35Model::HIDDEN * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&e3->d_emb_raw, (size_t)target->hidden * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&e3->d_emb, (size_t)e3->draft_hidden * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&e3->d_hid, (size_t)e3->draft_hidden * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&e3->d_out_margin, sizeof(float)) != cudaSuccess ||
@@ -685,7 +685,7 @@ MGTM_API int32_t magatama_eagle3_draft(
         int lid = e3->tap_layers[t];
         int slot = (lid >= 0 && lid < Qwen35Model::NUM_LAYERS) ? target->tap_layer_to_slot[lid] : -1;
         if (slot < 0) slot = t;
-        d_h[t] = target->d_tap_buf + ((size_t)slot * Qwen35Model::MAX_BATCH + (size_t)tap_row_idx) * Qwen35Model::HIDDEN;
+        d_h[t] = target->d_tap_buf + ((size_t)slot * Qwen35Model::MAX_BATCH + (size_t)tap_row_idx) * (size_t)target->hidden;
     }
 
     cudaSetDevice(target->device_id);
@@ -715,7 +715,7 @@ MGTM_API int32_t magatama_eagle3_draft(
         // 1. Optional embed projection (4096 -> draft_hidden)
         const float* emb_in = e3->d_emb_raw;
         if (e3->embed_proj.dtype != 0) {
-            quantize_x(target, e3->d_emb_raw, Qwen35Model::HIDDEN, g_ep);
+            quantize_x(target, e3->d_emb_raw, target->hidden, g_ep);
             launch_linear_prequant(target, e3->embed_proj, e3->d_emb);
             emb_in = e3->d_emb;
         }
@@ -920,7 +920,7 @@ MGTM_API int32_t magatama_eagle3_draft_tree(
         int lid = e3->tap_layers[t];
         int slot = (lid >= 0 && lid < Qwen35Model::NUM_LAYERS) ? target->tap_layer_to_slot[lid] : -1;
         if (slot < 0) slot = t;
-        d_h[t] = target->d_tap_buf + ((size_t)slot * Qwen35Model::MAX_BATCH + (size_t)tap_row_idx) * Qwen35Model::HIDDEN;
+        d_h[t] = target->d_tap_buf + ((size_t)slot * Qwen35Model::MAX_BATCH + (size_t)tap_row_idx) * (size_t)target->hidden;
     }
 
     cudaStream_t stream = target->stream;
@@ -943,7 +943,7 @@ MGTM_API int32_t magatama_eagle3_draft_tree(
     auto emit_e3_tree_step = [&](bool is_top2) {
         const float* emb_in = e3->d_emb_raw;
         if (e3->embed_proj.dtype != 0) {
-            quantize_x(target, e3->d_emb_raw, Qwen35Model::HIDDEN, g_ep);
+            quantize_x(target, e3->d_emb_raw, target->hidden, g_ep);
             launch_linear_prequant(target, e3->embed_proj, e3->d_emb);
             emb_in = e3->d_emb;
         }
