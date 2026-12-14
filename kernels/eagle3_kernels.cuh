@@ -558,6 +558,7 @@ __global__ void eagle3_map_d2t_kernel(
 }
 
 // 1-warp/head Q8_64 online-softmax decode for EAGLE-3 Tree Drafting (prefix + masked tree slots).
+// d_tree_params: [0]=rope_pos, [1]=cache_pos, [2]=prefix_len, [3]=tree_slot_mask, [4]=num_tree_slots
 template <int HEAD_DIM>
 __global__ void eagle3_attn_decode_tree_kernel(
     const float* __restrict__ q_buf,    // [num_q_heads, HEAD_DIM]
@@ -570,12 +571,13 @@ __global__ void eagle3_attn_decode_tree_kernel(
     int num_q_heads,
     int num_kv_heads,
     int group_size,
-    int prefix_len,
-    uint32_t tree_slot_mask,
-    int num_tree_slots
+    const int32_t* __restrict__ d_tree_params
 ) {
     static_assert(HEAD_DIM == 128 || HEAD_DIM == 256, "HEAD_DIM must be 128 or 256");
     constexpr int NG = HEAD_DIM / 64;
+    const int prefix_len = d_tree_params[2];
+    const uint32_t tree_slot_mask = static_cast<uint32_t>(d_tree_params[3]);
+    const int num_tree_slots = d_tree_params[4];
     const int qh = blockIdx.x;
     const int lane = threadIdx.x;
     const int kh = qh / (num_q_heads / num_kv_heads);

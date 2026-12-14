@@ -704,9 +704,12 @@ public:
             return 0;
         }
 
-        // Model-Agnostic Tree Speculative Verification (EAGLE3_TREE, M=8 DFS tree, max emit = 5)
+        // Model-Agnostic Tree Speculative Verification (EAGLE3_TREE, M=4 or M=8 DFS tree)
         if (cfg_.mode == SpecMode::EAGLE3_TREE) {
-            if (!target_.supports_tree() || !mtp_.supports_tree() || ctx_room < 8 || max_tokens_this_round < 5) {
+            const bool use_m8 = (cfg_.eagle3_m >= 8);
+            const int32_t need_m = use_m8 ? 8 : 4;
+            const int32_t max_emit = use_m8 ? 5 : 3;
+            if (!target_.supports_tree() || !mtp_.supports_tree() || ctx_room < need_m || max_tokens_this_round < max_emit) {
                 const int32_t rc = run_baseline_step(&rep);
                 if (rc != 0) return rc;
                 const double wall_ms = elapsed_ms(round_t0, Clock::now());
@@ -715,7 +718,7 @@ public:
                 return 0;
             }
 
-            SpecTree tree = SpecTree::make_default_m8_template();
+            SpecTree tree = use_m8 ? SpecTree::make_default_m8_template() : SpecTree::make_default_m4_template();
             float draft_ms_f = 0.0f;
             const auto d_t0 = Clock::now();
             const int32_t d_rc = mtp_.draft_tree(

@@ -142,6 +142,16 @@ int main() {
         auto ev_c = magatama::evaluate_spec_tree(t, target_c);
         assert(ev_c.num_accepted == 5);
         assert(ev_c.emitted_tokens[4] == 666 && ev_c.tap_row_idx == 4);
+
+        // M=4 template: 0 -> 1 -> 2, 0 -> 3 (1 branch slot, 2 internal steps)
+        magatama::SpecTree t4 = magatama::SpecTree::make_default_m4_template();
+        assert(t4.num_nodes == 4 && t4.num_branch_slots == 1);
+        assert(t4.branch_save_slot[0] == 0 && t4.branch_load_slot[3] == 0 && t4.branch_load_slot[1] == -1);
+        const int32_t toks4[4] = {10, 11, 12, 23};
+        for (int i = 0; i < 4; ++i) t4.tokens[i] = toks4[i];
+        const int32_t target4[4] = {23, 12, 99, 77};
+        auto ev4 = magatama::evaluate_spec_tree(t4, target4);
+        assert(ev4.num_accepted == 2 && ev4.accepted_nodes[1] == 3 && ev4.emitted_tokens[1] == 77);
     }
 
     std::printf("[PASS] test_mgtm_cpp: ABI, format, scheduler, mmap, suffix, HTTP, and SpecTree checks succeeded.\n");

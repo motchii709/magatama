@@ -83,6 +83,19 @@ struct SpecTree {
         return true;
     }
 
+    // Default M=4 DFS tree (memory-bound verify parity with M=4 chain on low-VRAM GPUs):
+    //   0 (root, d=0) -> 1 (top1, d=1) -> 2 (top1, d=2)
+    //                 \-> 3 (top2 of 0, d=1)
+    // Properties:
+    //   - Same memory-bound M=4 verify cost as Chain M=4, but only 2 internal EAGLE-3 steps (vs 3)
+    //   - Only 1 branch point (node 0) -> 1 recurrent state slot
+    static SpecTree make_default_m4_template() noexcept {
+        SpecTree t;
+        static constexpr int32_t kParents[4] = { -1, 0, 1, 0 };
+        t.build_from_parents(kParents, 4);
+        return t;
+    }
+
     // Default M=8 DFS tree:
     //   0 (root, d=0) -> 1 (top1, d=1) -> 2 (top1, d=2) -> 3 (top1, d=3) -> 4 (top1, d=4)
     //                 \                 \-> 5 (top2 of 1, d=2)
