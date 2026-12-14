@@ -220,7 +220,7 @@ def gsq_rco_quantize_matrix(
             err = (w_col - wh_col) * inv_d[j]
             Err_blk[:, j] = err
             if j + 1 < group_size:
-                W_blk[:, j + 1:].addr_(-1.0, err, H_blk[j, j + 1:])
+                W_blk[:, j + 1:].addr_(err, H_blk[j, j + 1:], alpha=-1.0)
         Q_all[:, j0:j1] = Q_blk
 
         if j1 < K:
@@ -417,7 +417,7 @@ def quantize_lm_head_rco_chunked(
                     err = (w_col - wh_col) * inv_d[j]
                     Err_blk[:, j] = err
                     if j + 1 < G:
-                        W_blk[:, j + 1:].addr_(-1.0, err, H_blk[j, j + 1:])
+                        W_blk[:, j + 1:].addr_(err, H_blk[j, j + 1:], alpha=-1.0)
                 Q_all[:, j0:j1] = Q_blk
                 if j1 < cols:
                     W[:, j1:].addmm_(Err_blk, Hinv_u[j0:j1, j1:], beta=1.0, alpha=-1.0)
