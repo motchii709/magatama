@@ -272,6 +272,25 @@ struct Qwen35Model {
     bool            rollback_graph_failed = false;
     bool            batch_swap_graph_failed = false;
 
+    // Lazy Tree Speculative Verification scratch (allocated only on first step_tree: ~4.25 MiB for 2 slots)
+    float*    d_dn_branch_ssm       = nullptr;
+    float*    d_dn_branch_conv      = nullptr;
+    int       dn_branch_slots_cap   = 0;
+    int32_t*  d_tree_depth          = nullptr;
+    uint32_t* d_tree_ancestor_mask  = nullptr;
+    int32_t*  d_tree_branch_load    = nullptr;
+    int32_t*  d_tree_branch_save    = nullptr;
+    int32_t*  d_tree_accepted_nodes = nullptr;
+    int       tree_graph_m          = 0;
+    bool      tree_graph_want_logits = false;
+    bool      tree_graph_has_taps   = false;
+    bool      tree_graph_save_dn    = false;
+    bool      tree_graph_failed     = false;
+    cudaGraphExec_t tree_graph_exec = nullptr;
+    cudaGraphExec_t tree_swap_prefix_graph = nullptr;
+    cudaGraphExec_t tree_swap_layer_graph[MAX_SWAP_LAYERS] = {};
+    cudaGraphExec_t tree_swap_suffix_graph = nullptr;
+
     std::atomic<bool> embed_preload_stop{false};
     std::thread       embed_preload_thread;
 };
@@ -311,6 +330,13 @@ static inline void swap_destroy_batch_graphs(Qwen35Model* m) {
             }
         }
     }
+    if (m->tree_graph_exec) { cudaGraphExecDestroy(m->tree_graph_exec); m->tree_graph_exec = nullptr; }
+    if (m->tree_swap_prefix_graph) { cudaGraphExecDestroy(m->tree_swap_prefix_graph); m->tree_swap_prefix_graph = nullptr; }
+    for (int s = 0; s < Qwen35Model::MAX_SWAP_LAYERS; ++s) {
+        if (m->tree_swap_layer_graph[s]) { cudaGraphExecDestroy(m->tree_swap_layer_graph[s]); m->tree_swap_layer_graph[s] = nullptr; }
+    }
+    if (m->tree_swap_suffix_graph) { cudaGraphExecDestroy(m->tree_swap_suffix_graph); m->tree_swap_suffix_graph = nullptr; }
+    m->tree_graph_m = 0;
 }
 
 // Issue #94: GPU-side Q8_0 embedding dequantization (4352 B/token instead of 16384 B/token H2D + zero CPU loop)
@@ -2428,6 +2454,13 @@ MGTM_API void magatama_model_free(void* handle) {
     if (m->ev_replay_n_done) cudaEventDestroy(m->ev_replay_n_done);
     if (m->d_replay_n) cudaFree(m->d_replay_n);
     if (m->h_replay_n_pin) cudaFreeHost(m->h_replay_n_pin);
+    if (m->d_dn_branch_ssm) cudaFree(m->d_dn_branch_ssm);
+    if (m->d_dn_branch_conv) cudaFree(m->d_dn_branch_conv);
+    if (m->d_tree_depth) cudaFree(m->d_tree_depth);
+    if (m->d_tree_ancestor_mask) cudaFree(m->d_tree_ancestor_mask);
+    if (m->d_tree_branch_load) cudaFree(m->d_tree_branch_load);
+    if (m->d_tree_branch_save) cudaFree(m->d_tree_branch_save);
+    if (m->d_tree_accepted_nodes) cudaFree(m->d_tree_accepted_nodes);
     if (m->d_dn_ptrs) cudaFree(m->d_dn_ptrs);
     if (m->h_dn_ptrs_pin) cudaFreeHost(m->h_dn_ptrs_pin);
     if (m->rollback_graph_exec) cudaGraphExecDestroy(m->rollback_graph_exec);
@@ -3130,7 +3163,8 @@ static void record_forward_batch_range(
     int l_end,
     int M,
     bool want_logits,
-    bool save_dn
+    bool save_dn,
+    bool is_tree = false
 ) {
     using namespace magatama;
     bool has_pending_proj = (l_begin > 0) && !(m->tap_layer_to_slot[l_begin - 1] >= 0 && m->d_tap_buf != nullptr);
@@ -3161,14 +3195,26 @@ static void record_forward_batch_range(
             fp16_matvec_ab_batch_kernel<<<dim3(32, M), 32, 0, m->stream>>>(
                 L.in_proj_a, L.in_proj_b, m->d_norm, m->d_a, m->d_b, a_save, b_save, 32, Qwen35Model::HIDDEN
             );
-            deltanet_conv_silu_batch_kernel<<<8192 / 256, 256, 0, m->stream>>>(
-                m->d_qkv, L.conv1d_w, m->d_dn_ptrs, lin_idx, raw_qkv_save, 8192, M
-            );
             int g_out = (L.out_proj.dtype == 10) ? 64 : 128;
-            deltanet_recurrence_gated_norm_batch_kernel<<<32, 512, 0, m->stream>>>(
-                m->d_qkv, m->d_z, m->d_a, m->d_b, L.A_log, L.dt_bias, L.lin_norm, m->d_dn_ptrs, lin_idx,
-                reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_out, M
-            );
+            if (is_tree) {
+                deltanet_conv_silu_tree_kernel<<<8192 / 256, 256, 0, m->stream>>>(
+                    m->d_qkv, L.conv1d_w, m->d_dn_ptrs, lin_idx, raw_qkv_save,
+                    m->d_dn_branch_conv, m->d_tree_branch_load, m->d_tree_branch_save, 8192, M
+                );
+                deltanet_recurrence_gated_norm_tree_kernel<<<32, 512, 0, m->stream>>>(
+                    m->d_qkv, m->d_z, m->d_a, m->d_b, L.A_log, L.dt_bias, L.lin_norm, m->d_dn_ptrs, lin_idx,
+                    m->d_dn_branch_ssm, m->d_tree_branch_load, m->d_tree_branch_save,
+                    reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_out, M
+                );
+            } else {
+                deltanet_conv_silu_batch_kernel<<<8192 / 256, 256, 0, m->stream>>>(
+                    m->d_qkv, L.conv1d_w, m->d_dn_ptrs, lin_idx, raw_qkv_save, 8192, M
+                );
+                deltanet_recurrence_gated_norm_batch_kernel<<<32, 512, 0, m->stream>>>(
+                    m->d_qkv, m->d_z, m->d_a, m->d_b, L.A_log, L.dt_bias, L.lin_norm, m->d_dn_ptrs, lin_idx,
+                    reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_out, M
+                );
+            }
             launch_linear_prequant_m(m, L.out_proj, m->d_x_q8, m->d_x_s, m->d_proj, M);
             lin_idx++;
         } else {
@@ -3187,14 +3233,26 @@ static void record_forward_batch_range(
                 quantize_x_batch(m, m->d_norm, M, Qwen35Model::HIDDEN, g_v);
             }
             launch_linear_prequant_m(m, L.v_proj, m->d_x_q8, m->d_x_s, m->d_v, M);
-            full_attn_qknorm_rope_cache_batch_kernel<<<dim3(20, M), 256, 0, m->stream>>>(
-                m->d_qkv, m->d_k, m->d_v, L.q_norm, L.k_norm, L.k_cache, L.v_cache, L.k_scale, L.v_scale, m->d_pos
-            );
             int g_o = (L.o_proj.dtype == 10) ? 64 : 128;
-            full_attn_decode_batch_kernel<<<dim3(16, M), 32, 0, m->stream>>>(
-                m->d_qkv, L.k_cache, L.v_cache, L.k_scale, L.v_scale,
-                reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_o, m->d_pos
-            );
+            if (is_tree) {
+                full_attn_qknorm_rope_cache_tree_kernel<<<dim3(20, M), 256, 0, m->stream>>>(
+                    m->d_qkv, m->d_k, m->d_v, L.q_norm, L.k_norm, L.k_cache, L.v_cache, L.k_scale, L.v_scale,
+                    m->d_pos, m->d_tree_depth
+                );
+                full_attn_decode_tree_kernel<<<dim3(16, M), 32, 0, m->stream>>>(
+                    m->d_qkv, L.k_cache, L.v_cache, L.k_scale, L.v_scale,
+                    reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_o,
+                    m->d_pos, m->d_tree_ancestor_mask, M
+                );
+            } else {
+                full_attn_qknorm_rope_cache_batch_kernel<<<dim3(20, M), 256, 0, m->stream>>>(
+                    m->d_qkv, m->d_k, m->d_v, L.q_norm, L.k_norm, L.k_cache, L.v_cache, L.k_scale, L.v_scale, m->d_pos
+                );
+                full_attn_decode_batch_kernel<<<dim3(16, M), 32, 0, m->stream>>>(
+                    m->d_qkv, L.k_cache, L.v_cache, L.k_scale, L.v_scale,
+                    reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_o, m->d_pos
+                );
+            }
             launch_linear_prequant_m(m, L.o_proj, m->d_x_q8, m->d_x_s, m->d_proj, M);
         }
 
@@ -3532,6 +3590,333 @@ MGTM_API int32_t magatama_model_step_batch(
         for (int t = 0; t < M; ++t) out_next_tokens[t] = want_logits ? m->h_tok_pinned[t] : -1;
     }
     return 0;
+}
+
+static int32_t ensure_tree_scratch(magatama::Qwen35Model* m, int32_t num_branch_slots) {
+    using namespace magatama;
+    if (num_branch_slots < 1) num_branch_slots = 1;
+    if (num_branch_slots > 4) return -2;
+
+    if (!m->d_tree_depth) {
+        if (cudaMalloc(&m->d_tree_depth, Qwen35Model::MAX_BATCH * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc(&m->d_tree_ancestor_mask, Qwen35Model::MAX_BATCH * sizeof(uint32_t)) != cudaSuccess ||
+            cudaMalloc(&m->d_tree_branch_load, Qwen35Model::MAX_BATCH * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc(&m->d_tree_branch_save, Qwen35Model::MAX_BATCH * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc(&m->d_tree_accepted_nodes, Qwen35Model::MAX_BATCH * sizeof(int32_t)) != cudaSuccess) {
+            return -12;
+        }
+    }
+    if (num_branch_slots > m->dn_branch_slots_cap) {
+        if (m->d_dn_branch_ssm) { cudaFree(m->d_dn_branch_ssm); m->d_dn_branch_ssm = nullptr; }
+        if (m->d_dn_branch_conv) { cudaFree(m->d_dn_branch_conv); m->d_dn_branch_conv = nullptr; }
+        const size_t ssm_b  = (size_t)num_branch_slots * 32ULL * 16384 * sizeof(float);
+        const size_t conv_b = (size_t)num_branch_slots * 8192ULL * 4 * sizeof(float);
+        if (cudaMalloc(&m->d_dn_branch_ssm, ssm_b) != cudaSuccess ||
+            cudaMalloc(&m->d_dn_branch_conv, conv_b) != cudaSuccess) {
+            if (m->d_dn_branch_ssm) { cudaFree(m->d_dn_branch_ssm); m->d_dn_branch_ssm = nullptr; }
+            if (m->d_dn_branch_conv) { cudaFree(m->d_dn_branch_conv); m->d_dn_branch_conv = nullptr; }
+            m->dn_branch_slots_cap = 0;
+            return -12;
+        }
+        m->dn_branch_slots_cap = num_branch_slots;
+    }
+    return 0;
+}
+
+MGTM_API int32_t magatama_model_step_tree(
+    void* handle,
+    const int32_t* token_ids,
+    const int32_t* depth,
+    const uint32_t* ancestor_mask,
+    const int32_t* branch_load_slot,
+    const int32_t* branch_save_slot,
+    int32_t num_branch_slots,
+    int32_t M,
+    int32_t pos0,
+    int32_t compute_logits,
+    int32_t* out_next_tokens,
+    float* out_step_ms
+) {
+    using namespace magatama;
+    if (!handle || !token_ids || !depth || !ancestor_mask || !branch_load_slot || !branch_save_slot) return -1;
+    if (M != 2 && M != 4 && M != 8 && M != 16) return -2;
+
+    auto* m = static_cast<Qwen35Model*>(handle);
+    if (pos0 < 0 || pos0 + M > m->max_ctx) return -3;
+    for (int t = 0; t < M; ++t) {
+        if (token_ids[t] < 0 || token_ids[t] >= Qwen35Model::VOCAB) return -4;
+    }
+
+    int32_t rc = ensure_tree_scratch(m, num_branch_slots);
+    if (rc != 0) return rc;
+
+    *(m->h_pos_pinned) = pos0;
+    const bool want_logits = (compute_logits != 0);
+    const bool has_taps    = (m->num_taps > 0 && m->d_tap_buf != nullptr);
+    const bool save_dn     = (m->d_dn_qkv_save != nullptr && m->d_dn_ab_save != nullptr);
+
+    // Lazy CUDA Graph capture for step_tree (eliminates WDDM ~400-kernel launch overhead per verify!)
+    if (!m->tree_graph_failed &&
+        (m->tree_graph_m != M || m->tree_graph_want_logits != want_logits ||
+         m->tree_graph_has_taps != has_taps || m->tree_graph_save_dn != save_dn)) {
+        if (m->tree_graph_exec) { cudaGraphExecDestroy(m->tree_graph_exec); m->tree_graph_exec = nullptr; }
+        if (m->tree_swap_prefix_graph) { cudaGraphExecDestroy(m->tree_swap_prefix_graph); m->tree_swap_prefix_graph = nullptr; }
+        for (int s = 0; s < Qwen35Model::MAX_SWAP_LAYERS; ++s) {
+            if (m->tree_swap_layer_graph[s]) { cudaGraphExecDestroy(m->tree_swap_layer_graph[s]); m->tree_swap_layer_graph[s] = nullptr; }
+        }
+        if (m->tree_swap_suffix_graph) { cudaGraphExecDestroy(m->tree_swap_suffix_graph); m->tree_swap_suffix_graph = nullptr; }
+
+        auto capture_range = [&](int lb, int le, bool wl, cudaGraphExec_t& out_exec) -> bool {
+            cudaGraph_t g = nullptr;
+            if (cudaStreamBeginCapture(m->stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return false;
+            record_forward_batch_range(m, lb, le, M, wl, save_dn, /*is_tree=*/true);
+            if (cudaStreamEndCapture(m->stream, &g) != cudaSuccess || !g) return false;
+            cudaError_t ie = cudaGraphInstantiate(&out_exec, g, nullptr, nullptr, 0);
+            cudaGraphDestroy(g);
+            return (ie == cudaSuccess && out_exec != nullptr);
+        };
+
+        bool ok = true;
+        if (m->swap_k <= 0) {
+            ok = capture_range(0, Qwen35Model::NUM_LAYERS, want_logits, m->tree_graph_exec);
+        } else {
+            const int sb = m->swap_base;
+            const int se = sb + m->swap_k;
+            if (sb > 0) ok = ok && capture_range(0, sb, false, m->tree_swap_prefix_graph);
+            for (int s = 0; s < m->swap_k; ++s) {
+                ok = ok && capture_range(sb + s, sb + s + 1, false, m->tree_swap_layer_graph[s]);
+            }
+            ok = ok && capture_range(se, Qwen35Model::NUM_LAYERS, want_logits, m->tree_swap_suffix_graph);
+        }
+        if (ok) {
+            m->tree_graph_m = M;
+            m->tree_graph_want_logits = want_logits;
+            m->tree_graph_has_taps = has_taps;
+            m->tree_graph_save_dn = save_dn;
+        } else {
+            m->tree_graph_failed = true;
+            cudaGetLastError();
+        }
+    }
+
+    int in_bank = m->dn_active_bank;
+    int out_bank = m->dn_active_bank;
+    if (m->dn_pingpong_active && m->dn_spec_armed) {
+        in_bank = m->dn_snapshot_bank;
+        out_bank = 1 - in_bank;
+    }
+
+    if (want_logits && m->sampling.temperature > 0.0f) {
+        *(m->h_sample_step_pin) = m->sample_step;
+        m->sample_step += static_cast<uint64_t>(M);
+        cudaMemcpyAsync(m->d_sample_step, m->h_sample_step_pin, sizeof(uint64_t), cudaMemcpyHostToDevice, m->stream);
+    }
+
+    // Upload tiny tree metadata (<= 256 bytes)
+    cudaMemcpyAsync(m->d_tree_depth, depth, (size_t)M * sizeof(int32_t), cudaMemcpyHostToDevice, m->stream);
+    cudaMemcpyAsync(m->d_tree_ancestor_mask, ancestor_mask, (size_t)M * sizeof(uint32_t), cudaMemcpyHostToDevice, m->stream);
+    cudaMemcpyAsync(m->d_tree_branch_load, branch_load_slot, (size_t)M * sizeof(int32_t), cudaMemcpyHostToDevice, m->stream);
+    cudaMemcpyAsync(m->d_tree_branch_save, branch_save_slot, (size_t)M * sizeof(int32_t), cudaMemcpyHostToDevice, m->stream);
+
+    if (m->swap_k <= 0) {
+        cudaEventRecord(m->ev0, m->stream);
+        sync_dn_ptrs_async(m, in_bank, out_bank);
+        launch_embed_q8_async(m, token_ids, M, m->d_x, m->stream);
+        cudaMemcpyAsync(m->d_pos, m->h_pos_pinned, sizeof(int32_t), cudaMemcpyHostToDevice, m->stream);
+        if (m->tree_graph_exec) {
+            cudaGraphLaunch(m->tree_graph_exec, m->stream);
+        } else {
+            record_forward_batch_range(m, 0, Qwen35Model::NUM_LAYERS, M, want_logits, save_dn, /*is_tree=*/true);
+        }
+    } else {
+        const int sb = m->swap_base;
+        const int se = sb + m->swap_k;
+        if (!m->target_restore_inflight && m->dflash_owns_swap) {
+            if (m->dflash_prefetch_inflight) {
+                cudaStreamWaitEvent(m->copy_stream, m->ev_dflash_layer_ready[m->swap_k - 1], 0);
+                m->dflash_prefetch_inflight = false;
+            }
+            cudaEventRecord(m->ev_dflash_layer_done[0], m->stream);
+            cudaStreamWaitEvent(m->copy_stream, m->ev_dflash_layer_done[0], 0);
+            for (int s = 0; s < m->swap_k; ++s) {
+                cudaMemcpyAsync(
+                    m->swap_vram[s], m->h_target_swap_src[s],
+                    m->swap_target_bytes[s], cudaMemcpyHostToDevice, m->copy_stream
+                );
+                cudaEventRecord(m->ev_target_layer_ready[s], m->copy_stream);
+            }
+            m->target_restore_inflight = true;
+        }
+
+        cudaEventRecord(m->ev0, m->stream);
+        sync_dn_ptrs_async(m, in_bank, out_bank);
+        launch_embed_q8_async(m, token_ids, M, m->d_x, m->stream);
+        cudaMemcpyAsync(m->d_pos, m->h_pos_pinned, sizeof(int32_t), cudaMemcpyHostToDevice, m->stream);
+
+        if (sb > 0) {
+            if (m->tree_swap_prefix_graph) {
+                cudaGraphLaunch(m->tree_swap_prefix_graph, m->stream);
+            } else {
+                record_forward_batch_range(m, 0, sb, M, false, save_dn, /*is_tree=*/true);
+            }
+        }
+        for (int s = 0; s < m->swap_k; ++s) {
+            if (m->target_restore_inflight) {
+                cudaStreamWaitEvent(m->stream, m->ev_target_layer_ready[s], 0);
+            }
+            if (m->tree_swap_layer_graph[s]) {
+                cudaGraphLaunch(m->tree_swap_layer_graph[s], m->stream);
+            } else {
+                record_forward_batch_range(m, sb + s, sb + s + 1, M, false, save_dn, /*is_tree=*/true);
+            }
+            if (want_logits && m->h_dflash_swap_src[s] && m->swap_dflash_bytes[s] > 0) {
+                cudaEventRecord(m->ev_target_layer_done[s], m->stream);
+                cudaStreamWaitEvent(m->copy_stream, m->ev_target_layer_done[s], 0);
+                cudaMemcpyAsync(
+                    m->swap_vram[s], m->h_dflash_swap_src[s],
+                    m->swap_dflash_bytes[s], cudaMemcpyHostToDevice, m->copy_stream
+                );
+                cudaEventRecord(m->ev_dflash_layer_ready[s], m->copy_stream);
+            }
+        }
+        m->target_restore_inflight = false;
+        if (want_logits) {
+            m->dflash_owns_swap = true;
+            m->dflash_prefetch_inflight = true;
+        } else {
+            m->dflash_owns_swap = false;
+            m->dflash_prefetch_inflight = false;
+        }
+        if (m->tree_swap_suffix_graph) {
+            cudaGraphLaunch(m->tree_swap_suffix_graph, m->stream);
+        } else {
+            record_forward_batch_range(m, se, Qwen35Model::NUM_LAYERS, M, want_logits, save_dn, /*is_tree=*/true);
+        }
+    }
+
+    if (m->dn_pingpong_active) {
+        if (m->dn_spec_armed) {
+            m->dn_active_bank = out_bank;
+            m->dn_spec_armed = false;
+            m->dn_has_shadow = true;
+        } else {
+            m->dn_has_shadow = false;
+        }
+    }
+
+    cudaError_t launch_err = cudaGetLastError();
+    if (launch_err != cudaSuccess) {
+        std::fprintf(stderr, "[MGTM-STEP-TREE] CUDA launch error (M=%d): %s\n", M, cudaGetErrorString(launch_err));
+        return -10;
+    }
+    cudaEventRecord(m->ev1, m->stream);
+    cudaError_t sync_err = cudaEventSynchronize(m->ev1);
+    if (sync_err != cudaSuccess) {
+        std::fprintf(stderr, "[MGTM-STEP-TREE] CUDA sync error (M=%d): %s\n", M, cudaGetErrorString(sync_err));
+        return -11;
+    }
+    float ms = 0.0f;
+    cudaEventElapsedTime(&ms, m->ev0, m->ev1);
+    if (out_step_ms) *out_step_ms = ms;
+    if (out_next_tokens) {
+        for (int t = 0; t < M; ++t) out_next_tokens[t] = want_logits ? m->h_tok_pinned[t] : -1;
+    }
+    return 0;
+}
+
+MGTM_API int32_t magatama_model_commit_tree_path(
+    void* handle,
+    int32_t pos0,
+    const int32_t* accepted_nodes,
+    int32_t num_accepted
+) {
+    using namespace magatama;
+    if (!handle || !accepted_nodes) return -1;
+    auto* m = static_cast<Qwen35Model*>(handle);
+    if (num_accepted <= 0 || num_accepted > Qwen35Model::MAX_BATCH) return -2;
+    if (!m->d_tree_accepted_nodes) return -3;
+
+    // 1. Compact Full-Attention KV cache slots if any accepted node index differs from its contiguous slot k.
+    bool need_kv_compact = false;
+    for (int k = 0; k < num_accepted; ++k) {
+        if (accepted_nodes[k] != k) { need_kv_compact = true; break; }
+    }
+    cudaMemcpyAsync(m->d_tree_accepted_nodes, accepted_nodes, (size_t)num_accepted * sizeof(int32_t),
+                    cudaMemcpyHostToDevice, m->stream);
+
+    if (need_kv_compact) {
+        for (int l = 0; l < Qwen35Model::NUM_LAYERS; ++l) {
+            const auto& L = m->layers[l];
+            if (!L.is_full_attn) continue;
+            full_attn_compact_kv_tree_kernel<<<4, 256, 0, m->stream>>>(
+                L.k_cache, L.v_cache, L.k_scale, L.v_scale, pos0, m->d_tree_accepted_nodes, num_accepted
+            );
+        }
+    }
+
+    // 2. Commit / replay DeltaNet recurrent state along accepted_nodes[0..num_accepted-1].
+    if (!m->d_ssm_backup || !m->d_conv_backup || !m->d_dn_qkv_save || !m->d_dn_ab_save) return -4;
+
+    if (m->dn_pingpong_active) {
+        if (num_accepted <= 1) {
+            if (m->dn_has_shadow) {
+                m->dn_active_bank = m->dn_snapshot_bank;
+                m->dn_has_shadow = false;
+            }
+            m->dn_spec_armed = false;
+            return 0;
+        }
+        // Node 0 is already checkpointed in dn_snapshot_bank; replay accepted_nodes[1..num_accepted-1].
+        int in_bank = m->dn_snapshot_bank;
+        int out_bank = m->dn_has_shadow ? m->dn_active_bank : (1 - in_bank);
+        sync_dn_ptrs_async(m, in_bank, out_bank);
+        const int replay_cnt = num_accepted - 1;
+        const int32_t* d_nodes_tail = m->d_tree_accepted_nodes + 1;
+        int lin_idx = 0;
+        for (int l = 0; l < Qwen35Model::NUM_LAYERS; ++l) {
+            const auto& L = m->layers[l];
+            if (L.is_full_attn) continue;
+            const float* raw_qkv = m->d_dn_qkv_save + (size_t)lin_idx * Qwen35Model::MAX_BATCH * 8192;
+            const float* a_save  = m->d_dn_ab_save  + (size_t)(lin_idx * 2)     * Qwen35Model::MAX_BATCH * 32;
+            const float* b_save  = m->d_dn_ab_save  + (size_t)(lin_idx * 2 + 1) * Qwen35Model::MAX_BATCH * 32;
+            deltanet_conv_silu_tree_replay_kernel<<<8192 / 256, 256, 0, m->stream>>>(
+                raw_qkv, m->d_qkv, L.conv1d_w, m->d_dn_ptrs, lin_idx, 8192, d_nodes_tail, replay_cnt
+            );
+            deltanet_ssm_tree_replay_only_kernel<<<32, 512, 0, m->stream>>>(
+                m->d_qkv, a_save, b_save, L.A_log, L.dt_bias, m->d_dn_ptrs, lin_idx, d_nodes_tail, replay_cnt
+            );
+            lin_idx++;
+        }
+        m->dn_active_bank = out_bank;
+        m->dn_has_shadow = false;
+        m->dn_spec_armed = false;
+        return (cudaGetLastError() == cudaSuccess) ? 0 : -10;
+    }
+
+    // Host-fallback path: restore pre-verify DeltaNet snapshot and replay accepted_nodes[0..num_accepted-1].
+    const size_t ssm_bytes = 24ULL * 32 * 128 * 128 * sizeof(float);
+    const size_t conv_bytes = 24ULL * 8192 * 4 * sizeof(float);
+    auto kind = m->backup_on_host ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
+    cudaMemcpyAsync(m->d_ssm_slab, m->d_ssm_backup, ssm_bytes, kind, m->stream);
+    cudaMemcpyAsync(m->d_conv_slab, m->d_conv_backup, conv_bytes, kind, m->stream);
+    sync_dn_ptrs_async(m, 0, 0);
+
+    int lin_idx = 0;
+    for (int l = 0; l < Qwen35Model::NUM_LAYERS; ++l) {
+        const auto& L = m->layers[l];
+        if (L.is_full_attn) continue;
+        const float* raw_qkv = m->d_dn_qkv_save + (size_t)lin_idx * Qwen35Model::MAX_BATCH * 8192;
+        const float* a_save  = m->d_dn_ab_save  + (size_t)(lin_idx * 2)     * Qwen35Model::MAX_BATCH * 32;
+        const float* b_save  = m->d_dn_ab_save  + (size_t)(lin_idx * 2 + 1) * Qwen35Model::MAX_BATCH * 32;
+        deltanet_conv_silu_tree_replay_kernel<<<8192 / 256, 256, 0, m->stream>>>(
+            raw_qkv, m->d_qkv, L.conv1d_w, m->d_dn_ptrs, lin_idx, 8192, m->d_tree_accepted_nodes, num_accepted
+        );
+        deltanet_ssm_tree_replay_only_kernel<<<32, 512, 0, m->stream>>>(
+            m->d_qkv, a_save, b_save, L.A_log, L.dt_bias, m->d_dn_ptrs, lin_idx, m->d_tree_accepted_nodes, num_accepted
+        );
+        lin_idx++;
+    }
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -10;
 }
 
 } // extern "C"

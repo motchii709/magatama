@@ -151,6 +151,33 @@ MGTM_API int32_t magatama_model_step_batch(
     float* out_step_ms
 );
 
+// Model-agnostic Tree Speculative Verification (M in {2, 4, 8, 16})
+// Works for both Pure Transformers (depth + ancestor_mask) and Hybrid Recurrent/SSM models
+// (branch_load_slot / branch_save_slot / num_branch_slots).
+MGTM_API int32_t magatama_model_step_tree(
+    void* handle,
+    const int32_t* token_ids,
+    const int32_t* depth,
+    const uint32_t* ancestor_mask,
+    const int32_t* branch_load_slot,
+    const int32_t* branch_save_slot,
+    int32_t num_branch_slots,
+    int32_t M,
+    int32_t pos0,
+    int32_t compute_logits,
+    int32_t* out_next_tokens,
+    float* out_step_ms
+);
+
+// Commit accepted tree path: compacts KV cache slots [pos0 + accepted_nodes[k]] -> [pos0 + k]
+// and commits/replays recurrent state along accepted_nodes[0..num_accepted-1].
+MGTM_API int32_t magatama_model_commit_tree_path(
+    void* handle,
+    int32_t pos0,
+    const int32_t* accepted_nodes,
+    int32_t num_accepted
+);
+
 // DeltaNet + conv state snapshot / restore / fast DeltaNet-only rollback for lossless speculative decoding
 MGTM_API int32_t magatama_model_snapshot_state(void* handle);
 MGTM_API int32_t magatama_model_restore_state(void* handle);
@@ -265,6 +292,24 @@ MGTM_API int32_t magatama_eagle3_draft(
     int32_t* out_draft_tokens,
     float* out_draft_margins,
     float* out_draft_ms
+);
+MGTM_API int32_t magatama_eagle3_draft_tree(
+    void* target_handle,
+    void* eagle3_handle,
+    int32_t last_token,
+    int32_t pos,
+    int32_t tap_row_idx,
+    int32_t num_nodes,
+    const int32_t* parent,
+    const int32_t* depth,
+    int32_t* out_tokens,
+    float* out_draft_ms
+);
+MGTM_API int32_t magatama_eagle3_commit_tree_kv(
+    void* eagle3_handle,
+    int32_t base_kv_pos,
+    const int32_t* accepted_nodes,
+    int32_t num_accepted
 );
 
 #ifdef __cplusplus

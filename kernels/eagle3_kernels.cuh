@@ -557,4 +557,305 @@ __global__ void eagle3_map_d2t_kernel(
     }
 }
 
+// 1-warp/head Q8_64 online-softmax decode for EAGLE-3 Tree Drafting (prefix + masked tree slots).
+template <int HEAD_DIM>
+__global__ void eagle3_attn_decode_tree_kernel(
+    const float* __restrict__ q_buf,    // [num_q_heads, HEAD_DIM]
+    const int8_t* __restrict__ k_cache, // [max_ctx, num_kv_heads, HEAD_DIM]
+    const int8_t* __restrict__ v_cache, // [max_ctx, num_kv_heads, HEAD_DIM]
+    const half* __restrict__ k_scale,   // [max_ctx, num_kv_heads, HEAD_DIM/64]
+    const half* __restrict__ v_scale,   // [max_ctx, num_kv_heads, HEAD_DIM/64]
+    int8_t* __restrict__ x_q8,          // [num_q_heads * HEAD_DIM]
+    float* __restrict__ x_s,            // [num_q_heads * HEAD_DIM / group_size]
+    int num_q_heads,
+    int num_kv_heads,
+    int group_size,
+    int prefix_len,
+    uint32_t tree_slot_mask,
+    int num_tree_slots
+) {
+    static_assert(HEAD_DIM == 128 || HEAD_DIM == 256, "HEAD_DIM must be 128 or 256");
+    constexpr int NG = HEAD_DIM / 64;
+    const int qh = blockIdx.x;
+    const int lane = threadIdx.x;
+    const int kh = qh / (num_q_heads / num_kv_heads);
+    const float scale = (HEAD_DIM == 128) ? 0.0883883476f : 0.0625f;
+
+    if constexpr (HEAD_DIM == 128) {
+        const int grp = lane >> 4;
+        const float4 qv = __ldg(reinterpret_cast<const float4*>(q_buf + (size_t)qh * 128) + lane);
+        float m_max = -1e30f;
+        float l_sum = 0.0f;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+        for (int t = 0; t < prefix_len; ++t) {
+            const size_t base = ((size_t)t * num_kv_heads + kh) * 128;
+            const size_t sc_off = ((size_t)t * num_kv_heads + kh) * NG + grp;
+            const uint32_t ku = __ldg(reinterpret_cast<const uint32_t*>(k_cache + base) + lane);
+            const float k_sc = __half2float(__ldg(k_scale + sc_off));
+            const float4 k0 = mgtm_unpack_s8x4_f4(ku);
+            float dot = (qv.x * k0.x + qv.y * k0.y + qv.z * k0.z + qv.w * k0.w) * k_sc;
+            dot = warp_reduce_sum(dot);
+            const float score = __shfl_sync(0xffffffffu, dot, 0) * scale;
+            const float m_new = fmaxf(m_max, score);
+            const float exp_old = expf(m_max - m_new);
+            const float exp_new = expf(score - m_new);
+            const uint32_t vu = __ldg(reinterpret_cast<const uint32_t*>(v_cache + base) + lane);
+            const float v_sc = __half2float(__ldg(v_scale + sc_off));
+            const float ev = exp_new * v_sc;
+            const float4 v0 = mgtm_unpack_s8x4_f4(vu);
+            a0 = a0 * exp_old + ev * v0.x;
+            a1 = a1 * exp_old + ev * v0.y;
+            a2 = a2 * exp_old + ev * v0.z;
+            a3 = a3 * exp_old + ev * v0.w;
+            l_sum = l_sum * exp_old + exp_new;
+            m_max = m_new;
+        }
+        for (int j = 0; j < num_tree_slots; ++j) {
+            if (!((tree_slot_mask >> j) & 1u)) continue;
+            const int t = prefix_len + j;
+            const size_t base = ((size_t)t * num_kv_heads + kh) * 128;
+            const size_t sc_off = ((size_t)t * num_kv_heads + kh) * NG + grp;
+            const uint32_t ku = __ldg(reinterpret_cast<const uint32_t*>(k_cache + base) + lane);
+            const float k_sc = __half2float(__ldg(k_scale + sc_off));
+            const float4 k0 = mgtm_unpack_s8x4_f4(ku);
+            float dot = (qv.x * k0.x + qv.y * k0.y + qv.z * k0.z + qv.w * k0.w) * k_sc;
+            dot = warp_reduce_sum(dot);
+            const float score = __shfl_sync(0xffffffffu, dot, 0) * scale;
+            const float m_new = fmaxf(m_max, score);
+            const float exp_old = expf(m_max - m_new);
+            const float exp_new = expf(score - m_new);
+            const uint32_t vu = __ldg(reinterpret_cast<const uint32_t*>(v_cache + base) + lane);
+            const float v_sc = __half2float(__ldg(v_scale + sc_off));
+            const float ev = exp_new * v_sc;
+            const float4 v0 = mgtm_unpack_s8x4_f4(vu);
+            a0 = a0 * exp_old + ev * v0.x;
+            a1 = a1 * exp_old + ev * v0.y;
+            a2 = a2 * exp_old + ev * v0.z;
+            a3 = a3 * exp_old + ev * v0.w;
+            l_sum = l_sum * exp_old + exp_new;
+            m_max = m_new;
+        }
+
+        const float inv_l = 1.0f / l_sum;
+        const float o0 = a0 * inv_l, o1 = a1 * inv_l, o2 = a2 * inv_l, o3 = a3 * inv_l;
+        float amax = fmaxf(fmaxf(fabsf(o0), fabsf(o1)), fmaxf(fabsf(o2), fabsf(o3)));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        if (group_size == 128) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
+        const float sc = fmaxf(amax / 127.0f, 1e-8f);
+        if (group_size == 128) {
+            if (lane == 0) x_s[qh] = sc;
+        } else {
+            if ((lane & 15) == 0) x_s[qh * 2 + (lane >> 4)] = sc;
+        }
+        const float inv_sc = 1.0f / sc;
+        char4 c0 = make_char4(
+            mgtm_quant_q8_elem(o0, inv_sc), mgtm_quant_q8_elem(o1, inv_sc),
+            mgtm_quant_q8_elem(o2, inv_sc), mgtm_quant_q8_elem(o3, inv_sc)
+        );
+        reinterpret_cast<char4*>(x_q8 + (size_t)qh * 128)[lane] = c0;
+    } else {
+        const int grp = lane >> 3;
+        const float4* q4 = reinterpret_cast<const float4*>(q_buf + (size_t)qh * 256);
+        const float4 qv0 = __ldg(q4 + lane * 2);
+        const float4 qv1 = __ldg(q4 + lane * 2 + 1);
+        float m_max = -1e30f;
+        float l_sum = 0.0f;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+        for (int t = 0; t < prefix_len; ++t) {
+            const size_t base = ((size_t)t * num_kv_heads + kh) * 256;
+            const size_t sc_off = ((size_t)t * num_kv_heads + kh) * NG + grp;
+            const uint2 ku = __ldg(reinterpret_cast<const uint2*>(k_cache + base) + lane);
+            const float k_sc = __half2float(__ldg(k_scale + sc_off));
+            const float4 k0 = mgtm_unpack_s8x4_f4(ku.x);
+            const float4 k1 = mgtm_unpack_s8x4_f4(ku.y);
+            float dot = (qv0.x * k0.x + qv0.y * k0.y + qv0.z * k0.z + qv0.w * k0.w
+                       + qv1.x * k1.x + qv1.y * k1.y + qv1.z * k1.z + qv1.w * k1.w) * k_sc;
+            dot = warp_reduce_sum(dot);
+            const float score = __shfl_sync(0xffffffffu, dot, 0) * scale;
+            const float m_new = fmaxf(m_max, score);
+            const float exp_old = expf(m_max - m_new);
+            const float exp_new = expf(score - m_new);
+            const uint2 vu = __ldg(reinterpret_cast<const uint2*>(v_cache + base) + lane);
+            const float v_sc = __half2float(__ldg(v_scale + sc_off));
+            const float ev = exp_new * v_sc;
+            const float4 v0 = mgtm_unpack_s8x4_f4(vu.x);
+            const float4 v1 = mgtm_unpack_s8x4_f4(vu.y);
+            a0 = a0 * exp_old + ev * v0.x; a1 = a1 * exp_old + ev * v0.y;
+            a2 = a2 * exp_old + ev * v0.z; a3 = a3 * exp_old + ev * v0.w;
+            a4 = a4 * exp_old + ev * v1.x; a5 = a5 * exp_old + ev * v1.y;
+            a6 = a6 * exp_old + ev * v1.z; a7 = a7 * exp_old + ev * v1.w;
+            l_sum = l_sum * exp_old + exp_new;
+            m_max = m_new;
+        }
+        for (int j = 0; j < num_tree_slots; ++j) {
+            if (!((tree_slot_mask >> j) & 1u)) continue;
+            const int t = prefix_len + j;
+            const size_t base = ((size_t)t * num_kv_heads + kh) * 256;
+            const size_t sc_off = ((size_t)t * num_kv_heads + kh) * NG + grp;
+            const uint2 ku = __ldg(reinterpret_cast<const uint2*>(k_cache + base) + lane);
+            const float k_sc = __half2float(__ldg(k_scale + sc_off));
+            const float4 k0 = mgtm_unpack_s8x4_f4(ku.x);
+            const float4 k1 = mgtm_unpack_s8x4_f4(ku.y);
+            float dot = (qv0.x * k0.x + qv0.y * k0.y + qv0.z * k0.z + qv0.w * k0.w
+                       + qv1.x * k1.x + qv1.y * k1.y + qv1.z * k1.z + qv1.w * k1.w) * k_sc;
+            dot = warp_reduce_sum(dot);
+            const float score = __shfl_sync(0xffffffffu, dot, 0) * scale;
+            const float m_new = fmaxf(m_max, score);
+            const float exp_old = expf(m_max - m_new);
+            const float exp_new = expf(score - m_new);
+            const uint2 vu = __ldg(reinterpret_cast<const uint2*>(v_cache + base) + lane);
+            const float v_sc = __half2float(__ldg(v_scale + sc_off));
+            const float ev = exp_new * v_sc;
+            const float4 v0 = mgtm_unpack_s8x4_f4(vu.x);
+            const float4 v1 = mgtm_unpack_s8x4_f4(vu.y);
+            a0 = a0 * exp_old + ev * v0.x; a1 = a1 * exp_old + ev * v0.y;
+            a2 = a2 * exp_old + ev * v0.z; a3 = a3 * exp_old + ev * v0.w;
+            a4 = a4 * exp_old + ev * v1.x; a5 = a5 * exp_old + ev * v1.y;
+            a6 = a6 * exp_old + ev * v1.z; a7 = a7 * exp_old + ev * v1.w;
+            l_sum = l_sum * exp_old + exp_new;
+            m_max = m_new;
+        }
+
+        const float inv_l = 1.0f / l_sum;
+        const float o0 = a0 * inv_l, o1 = a1 * inv_l, o2 = a2 * inv_l, o3 = a3 * inv_l;
+        const float o4 = a4 * inv_l, o5 = a5 * inv_l, o6 = a6 * inv_l, o7 = a7 * inv_l;
+        float amax = fmaxf(
+            fmaxf(fmaxf(fabsf(o0), fabsf(o1)), fmaxf(fabsf(o2), fabsf(o3))),
+            fmaxf(fmaxf(fabsf(o4), fabsf(o5)), fmaxf(fabsf(o6), fabsf(o7)))
+        );
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        if (group_size == 128) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+        const float sc = fmaxf(amax / 127.0f, 1e-8f);
+        if (group_size == 128) {
+            if ((lane & 15) == 0) x_s[qh * 2 + (lane >> 4)] = sc;
+        } else {
+            if ((lane & 7) == 0) x_s[qh * 4 + (lane >> 3)] = sc;
+        }
+        const float inv_sc = 1.0f / sc;
+        char4 c0 = make_char4(
+            mgtm_quant_q8_elem(o0, inv_sc), mgtm_quant_q8_elem(o1, inv_sc),
+            mgtm_quant_q8_elem(o2, inv_sc), mgtm_quant_q8_elem(o3, inv_sc)
+        );
+        char4 c1 = make_char4(
+            mgtm_quant_q8_elem(o4, inv_sc), mgtm_quant_q8_elem(o5, inv_sc),
+            mgtm_quant_q8_elem(o6, inv_sc), mgtm_quant_q8_elem(o7, inv_sc)
+        );
+        char4* out4 = reinterpret_cast<char4*>(x_q8 + (size_t)qh * 256);
+        out4[lane * 2] = c0;
+        out4[lane * 2 + 1] = c1;
+    }
+}
+
+// 1-block top-2 argmax over logits[vocab_n] with optional d2t mapping -> out_top2[0..1].
+// Grid: 1 block, Block: 256 threads.
+__global__ void eagle3_logits_top2_kernel(
+    const float* __restrict__ logits,
+    int vocab_n,
+    const int32_t* __restrict__ d2t,
+    int draft_vocab_size,
+    int target_vocab_size,
+    int32_t* __restrict__ out_top2
+) {
+    const int tid = threadIdx.x;
+    __shared__ float sv1[256];
+    __shared__ int32_t si1[256];
+    __shared__ float sv2[256];
+    __shared__ int32_t si2[256];
+
+    float b1 = -1e30f, b2 = -1e30f;
+    int32_t i1 = 0, i2 = 1;
+    for (int idx = tid; idx < vocab_n; idx += 256) {
+        float v = logits[idx];
+        if (v > b1) {
+            b2 = b1; i2 = i1;
+            b1 = v;  i1 = idx;
+        } else if (v > b2) {
+            b2 = v;  i2 = idx;
+        }
+    }
+    sv1[tid] = b1; si1[tid] = i1;
+    sv2[tid] = b2; si2[tid] = i2;
+    __syncthreads();
+
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            float av1 = sv1[tid], av2 = sv2[tid];
+            int32_t ai1 = si1[tid], ai2 = si2[tid];
+            float bv1 = sv1[tid + stride], bv2 = sv2[tid + stride];
+            int32_t bi1 = si1[tid + stride], bi2 = si2[tid + stride];
+            // Merge (a1, a2) and (b1, b2) into top-2
+            if (bv1 > av1) {
+                av2 = (av1 > bv2) ? av1 : bv2;
+                ai2 = (av1 > bv2) ? ai1 : bi2;
+                av1 = bv1; ai1 = bi1;
+            } else if (bv1 > av2) {
+                av2 = bv1; ai2 = bi1;
+            }
+            sv1[tid] = av1; si1[tid] = ai1;
+            sv2[tid] = av2; si2[tid] = ai2;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        int32_t t0 = si1[0];
+        int32_t t1 = si2[0];
+        if (d2t && draft_vocab_size > 0) {
+            if (t0 >= 0 && t0 < draft_vocab_size) {
+                int32_t m0 = t0 + d2t[t0];
+                if (m0 >= 0 && m0 < target_vocab_size) t0 = m0;
+            }
+            if (t1 >= 0 && t1 < draft_vocab_size) {
+                int32_t m1 = t1 + d2t[t1];
+                if (m1 >= 0 && m1 < target_vocab_size) t1 = m1;
+            }
+        }
+        out_top2[0] = t0;
+        out_top2[1] = t1;
+    }
+}
+
+// Compact EAGLE-3 KV cache slots after tree commit: [base_kv + src_slot[k]] -> [base_kv + k].
+// Grid: num_kv_heads blocks, Block: head_dim threads (128 or 256).
+__global__ void eagle3_compact_kv_kernel(
+    int8_t* __restrict__ k_cache,
+    int8_t* __restrict__ v_cache,
+    half* __restrict__ k_scale,
+    half* __restrict__ v_scale,
+    int num_kv_heads,
+    int head_dim,
+    int base_kv,
+    const int32_t* __restrict__ d_src_slots,
+    int num_slots
+) {
+    const int kh = blockIdx.x;
+    const int d  = threadIdx.x;
+    const int ng = head_dim >> 6;
+    for (int k = 0; k < num_slots; ++k) {
+        const int src = base_kv + d_src_slots[k];
+        const int dst = base_kv + k;
+        if (src != dst) {
+            const size_t src_off = ((size_t)src * num_kv_heads + kh) * head_dim + d;
+            const size_t dst_off = ((size_t)dst * num_kv_heads + kh) * head_dim + d;
+            k_cache[dst_off] = k_cache[src_off];
+            v_cache[dst_off] = v_cache[src_off];
+            if (d < ng) {
+                const size_t src_sc = ((size_t)src * num_kv_heads + kh) * ng + d;
+                const size_t dst_sc = ((size_t)dst * num_kv_heads + kh) * ng + d;
+                k_scale[dst_sc] = k_scale[src_sc];
+                v_scale[dst_sc] = v_scale[src_sc];
+            }
+        }
+        __syncthreads();
+    }
+}
+
 } // namespace magatama

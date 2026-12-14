@@ -20,6 +20,8 @@
 #include <limits>
 #include <vector>
 
+#include "magatama_spec_tree.hpp"
+
 namespace magatama {
 
 // ----------------------------------------------------------------------------
@@ -27,25 +29,27 @@ namespace magatama {
 // ----------------------------------------------------------------------------
 
 enum class SpecMode : int32_t {
-    BASELINE = 0,
-    MTP      = 1,
-    DFLASH   = 2,
-    DSPARK   = 3,
-    DFLY     = 4,
-    SUFFIX   = 5,
-    EAGLE3   = 6
+    BASELINE    = 0,
+    MTP         = 1,
+    DFLASH      = 2,
+    DSPARK      = 3,
+    DFLY        = 4,
+    SUFFIX      = 5,
+    EAGLE3      = 6,
+    EAGLE3_TREE = 7
 };
 
 inline const char* spec_mode_name(SpecMode mode) noexcept {
     switch (mode) {
-        case SpecMode::BASELINE: return "BASELINE";
-        case SpecMode::MTP:      return "MTP";
-        case SpecMode::DFLASH:   return "DFLASH";
-        case SpecMode::DSPARK:   return "DSPARK";
-        case SpecMode::DFLY:     return "DFLY";
-        case SpecMode::SUFFIX:   return "SUFFIX";
-        case SpecMode::EAGLE3:   return "EAGLE3";
-        default:                 return "UNKNOWN";
+        case SpecMode::BASELINE:    return "BASELINE";
+        case SpecMode::MTP:         return "MTP";
+        case SpecMode::DFLASH:      return "DFLASH";
+        case SpecMode::DSPARK:      return "DSPARK";
+        case SpecMode::DFLY:        return "DFLY";
+        case SpecMode::SUFFIX:      return "SUFFIX";
+        case SpecMode::EAGLE3:      return "EAGLE3";
+        case SpecMode::EAGLE3_TREE: return "EAGLE3-TREE";
+        default:                    return "UNKNOWN";
     }
 }
 
@@ -102,6 +106,29 @@ struct TargetCallbacks {
     // Optional 0.6 ms bit-exact DeltaNet-only rollback (replaces restore_state + full-model replay)
     std::function<int32_t(void* handle, int32_t accepted_tokens)> rollback_deltanet;
 
+    // Optional model-agnostic Tree Speculative Verification callbacks
+    std::function<int32_t(
+        void* handle,
+        const int32_t* token_ids,
+        const int32_t* depth,
+        const uint32_t* ancestor_mask,
+        const int32_t* branch_load_slot,
+        const int32_t* branch_save_slot,
+        int32_t num_branch_slots,
+        int32_t M,
+        int32_t pos0,
+        int32_t compute_logits,
+        int32_t* out_next_tokens,
+        float* out_step_ms
+    )> step_tree;
+
+    std::function<int32_t(
+        void* handle,
+        int32_t pos0,
+        const int32_t* accepted_nodes,
+        int32_t num_accepted
+    )> commit_tree_path;
+
     bool valid() const noexcept {
         return static_cast<bool>(step) || static_cast<bool>(step_batch);
     }
@@ -110,6 +137,12 @@ struct TargetCallbacks {
         return static_cast<bool>(step_batch)
             && static_cast<bool>(snapshot_state)
             && (static_cast<bool>(rollback_deltanet) || static_cast<bool>(restore_state));
+    }
+
+    bool supports_tree() const noexcept {
+        return static_cast<bool>(step_tree)
+            && static_cast<bool>(commit_tree_path)
+            && static_cast<bool>(snapshot_state);
     }
 };
 
@@ -192,9 +225,29 @@ struct DrafterCallbacks {
         int32_t tap_batch_m
     )> on_commit;
 
+    // Optional Tree Speculative Drafting callbacks (model-agnostic SpecTree)
+    std::function<int32_t(
+        void* user_data,
+        int32_t last_token,
+        int32_t pos,
+        int32_t tap_row_idx,
+        SpecTree* tree,
+        float* out_draft_ms
+    )> draft_tree;
+
+    std::function<void(
+        void* user_data,
+        const int32_t* accepted_nodes,
+        int32_t num_accepted
+    )> on_commit_tree;
+
     bool valid() const noexcept {
         return kind != DrafterKind::NONE
-            && (static_cast<bool>(draft_block) || static_cast<bool>(draft_step));
+            && (static_cast<bool>(draft_block) || static_cast<bool>(draft_step) || static_cast<bool>(draft_tree));
+    }
+
+    bool supports_tree() const noexcept {
+        return kind != DrafterKind::NONE && static_cast<bool>(draft_tree);
     }
 };
 
@@ -647,6 +700,101 @@ public:
             if (rc != 0) return rc;
             const double wall_ms = elapsed_ms(round_t0, Clock::now());
             record_round_stats(rep, wall_ms, 0, false);
+            if (out_report) *out_report = rep;
+            return 0;
+        }
+
+        // Model-Agnostic Tree Speculative Verification (EAGLE3_TREE, M=8 DFS tree, max emit = 5)
+        if (cfg_.mode == SpecMode::EAGLE3_TREE) {
+            if (!target_.supports_tree() || !mtp_.supports_tree() || ctx_room < 8 || max_tokens_this_round < 5) {
+                const int32_t rc = run_baseline_step(&rep);
+                if (rc != 0) return rc;
+                const double wall_ms = elapsed_ms(round_t0, Clock::now());
+                record_round_stats(rep, wall_ms, 0, false);
+                if (out_report) *out_report = rep;
+                return 0;
+            }
+
+            SpecTree tree = SpecTree::make_default_m8_template();
+            float draft_ms_f = 0.0f;
+            const auto d_t0 = Clock::now();
+            const int32_t d_rc = mtp_.draft_tree(
+                mtp_.user_data, last_token_, pos_, tap_row_idx_, &tree, &draft_ms_f
+            );
+            const auto d_t1 = Clock::now();
+            if (d_rc != 0) return d_rc;
+            rep.draft_ms = (draft_ms_f > 0.0f) ? static_cast<double>(draft_ms_f) : elapsed_ms(d_t0, d_t1);
+
+            const int32_t snap_rc = target_.snapshot_state(target_.handle);
+            if (snap_rc != 0) return snap_rc;
+
+            int32_t target_out[SpecTree::MAX_NODES] = {};
+            float verify_ms_f = 0.0f;
+            const auto v_t0 = Clock::now();
+            const int32_t v_rc = target_.step_tree(
+                target_.handle,
+                tree.tokens,
+                tree.depth,
+                tree.ancestor_mask,
+                tree.branch_load_slot,
+                tree.branch_save_slot,
+                tree.num_branch_slots,
+                tree.num_nodes,
+                pos_,
+                1,
+                target_out,
+                &verify_ms_f
+            );
+            const auto v_t1 = Clock::now();
+            if (v_rc != 0) {
+                if (target_.restore_state) target_.restore_state(target_.handle);
+                return v_rc;
+            }
+            rep.verify_ms = (verify_ms_f > 0.0f) ? static_cast<double>(verify_ms_f) : elapsed_ms(v_t0, v_t1);
+            rep.verify_m = tree.num_nodes;
+            rep.drafter_used = mtp_.kind;
+
+            const SpecTreeEvalResult ev = evaluate_spec_tree(tree, target_out);
+            rep.n_emitted  = ev.num_accepted;
+            rep.n_accepted = ev.num_accepted - 1;
+            for (int32_t i = 0; i < ev.num_accepted; ++i) {
+                rep.emitted_tokens[i] = ev.emitted_tokens[i];
+            }
+
+            if (cfg_.eos_token >= 0) {
+                for (int32_t i = 0; i < rep.n_emitted; ++i) {
+                    if (rep.emitted_tokens[i] == cfg_.eos_token) {
+                        rep.n_emitted = i + 1;
+                        rep.hit_eos = true;
+                        break;
+                    }
+                }
+            }
+
+            // Commit winning path in target (KV compaction + recurrent state path replay)
+            const auto rb_t0 = Clock::now();
+            const int32_t c_rc = target_.commit_tree_path(
+                target_.handle, pos_, ev.accepted_nodes, ev.num_accepted
+            );
+            const auto rb_t1 = Clock::now();
+            if (c_rc != 0) {
+                unrecoverable_ = true;
+                return c_rc;
+            }
+            rep.rolled_back = true;
+            rep.rollback_ms = elapsed_ms(rb_t0, rb_t1);
+
+            if (mtp_.on_commit_tree) {
+                mtp_.on_commit_tree(mtp_.user_data, ev.accepted_nodes, ev.num_accepted);
+            }
+
+            last_token_  = ev.emitted_tokens[ev.num_accepted - 1];
+            pos_        += ev.num_accepted;
+            tap_row_idx_ = ev.tap_row_idx;
+            tap_batch_m_ = tree.num_nodes;
+
+            const double wall_ms = elapsed_ms(round_t0, Clock::now());
+            record_round_stats(rep, wall_ms, tree.num_nodes - 1, false);
             if (out_report) *out_report = rep;
             return 0;
         }

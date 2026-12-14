@@ -1203,9 +1203,10 @@ int main(int argc, char** argv) {
     else if (mode_str == "dspark")   spec_mode = magatama::SpecMode::DSPARK;
     else if (mode_str == "dfly")     spec_mode = magatama::SpecMode::DFLY;
     else if (mode_str == "suffix")   spec_mode = magatama::SpecMode::SUFFIX;
-    else if (mode_str == "eagle3")   spec_mode = magatama::SpecMode::EAGLE3;
+    else if (mode_str == "eagle3")      spec_mode = magatama::SpecMode::EAGLE3;
+    else if (mode_str == "eagle3-tree") spec_mode = magatama::SpecMode::EAGLE3_TREE;
     else {
-        std::fprintf(stderr, "[ERROR] Unknown --mode: %s (expected baseline|mtp|dflash|dspark|dfly|suffix|eagle3)\n", mode_str.c_str());
+        std::fprintf(stderr, "[ERROR] Unknown --mode: %s (expected baseline|mtp|dflash|dspark|dfly|suffix|eagle3|eagle3-tree)\n", mode_str.c_str());
         return 1;
     }
 
@@ -1328,6 +1329,7 @@ int main(int argc, char** argv) {
     };
 
     const bool want_eagle3 = (spec_mode == magatama::SpecMode::EAGLE3)
+                          || (spec_mode == magatama::SpecMode::EAGLE3_TREE)
                           || (spec_mode == magatama::SpecMode::DSPARK && !eagle3_path.empty());
     const bool want_mtp = (spec_mode == magatama::SpecMode::MTP)
                        || (spec_mode == magatama::SpecMode::DFLY)
@@ -1823,6 +1825,8 @@ int main(int argc, char** argv) {
         target_cb.snapshot_state    = magatama_model_snapshot_state;
         target_cb.restore_state     = magatama_model_restore_state;
         target_cb.rollback_deltanet = magatama_model_rollback_deltanet;
+        target_cb.step_tree         = magatama_model_step_tree;
+        target_cb.commit_tree_path  = magatama_model_commit_tree_path;
 
         magatama::DrafterCallbacks mtp_cb;
         if (eagle3_handle) {
@@ -1850,6 +1854,19 @@ int main(int argc, char** argv) {
                 auto* r = static_cast<SpecRuntime*>(ud);
                 int32_t adv = (n_emitted < r->last_draft_count) ? n_emitted : r->last_draft_count;
                 magatama_eagle3_sync_kv_pos(r->eagle3, r->mtp_saved_kv_pos + adv);
+            };
+            mtp_cb.draft_tree = [](void* ud, int32_t last_tok, int32_t p, int32_t tap_row,
+                                   magatama::SpecTree* tree, float* out_ms) -> int32_t {
+                auto* r = static_cast<SpecRuntime*>(ud);
+                r->mtp_saved_kv_pos = magatama_eagle3_get_kv_pos(r->eagle3);
+                return magatama_eagle3_draft_tree(
+                    r->target, r->eagle3, last_tok, p, tap_row,
+                    tree->num_nodes, tree->parent, tree->depth, tree->tokens, out_ms
+                );
+            };
+            mtp_cb.on_commit_tree = [](void* ud, const int32_t* accepted_nodes, int32_t num_accepted) {
+                auto* r = static_cast<SpecRuntime*>(ud);
+                magatama_eagle3_commit_tree_kv(r->eagle3, r->mtp_saved_kv_pos, accepted_nodes, num_accepted);
             };
         } else if (mtp_handle) {
             mtp_cb.kind = magatama::DrafterKind::MTP;

@@ -102,6 +102,48 @@ int main() {
     // 7. Verify HTTP JSON escaping
     assert(magatama::http::json_escape("a\"b\nc") == "a\\\"b\\nc");
 
-    std::printf("[PASS] test_mgtm_cpp: ABI, format, scheduler, mmap, suffix, and HTTP checks succeeded.\n");
+    // 8. Verify Model-Agnostic SpecTree topology, branch slots, and longest-match evaluation
+    {
+        magatama::SpecTree t = magatama::SpecTree::make_default_m8_template();
+        assert(t.num_nodes == 8);
+        assert(t.num_branch_slots == 2); // Only nodes 0 and 1 have non-contiguous children
+        assert(t.depth[0] == 0 && t.depth[4] == 4 && t.depth[5] == 2 && t.depth[6] == 1 && t.depth[7] == 2);
+        // Ancestor masks: node 5 (0->1->5) = bits 0,1,5; node 7 (0->6->7) = bits 0,6,7
+        assert(t.ancestor_mask[5] == ((1u << 0) | (1u << 1) | (1u << 5)));
+        assert(t.ancestor_mask[7] == ((1u << 0) | (1u << 6) | (1u << 7)));
+        // Branch save/load slots
+        assert(t.branch_save_slot[0] >= 0 && t.branch_save_slot[1] >= 0);
+        assert(t.branch_load_slot[5] == t.branch_save_slot[1]);
+        assert(t.branch_load_slot[6] == t.branch_save_slot[0]);
+        assert(t.branch_load_slot[1] == -1 && t.branch_load_slot[7] == -1);
+
+        // Assign tokens: 0:100 -> 1:101 -> 2:102 -> 3:103 -> 4:104; 1->5:205; 0->6:206 -> 7:207
+        const int32_t toks[8] = {100, 101, 102, 103, 104, 205, 206, 207};
+        for (int i = 0; i < 8; ++i) t.tokens[i] = toks[i];
+
+        // Case A: Target chooses top-2 branch at node 0 (206 -> 207 -> bonus 999)
+        const int32_t target_a[8] = {206, 102, 103, 104, 888, 777, 207, 999};
+        auto ev_a = magatama::evaluate_spec_tree(t, target_a);
+        assert(ev_a.num_accepted == 3);
+        assert(ev_a.accepted_nodes[0] == 0 && ev_a.accepted_nodes[1] == 6 && ev_a.accepted_nodes[2] == 7);
+        assert(ev_a.emitted_tokens[0] == 206 && ev_a.emitted_tokens[1] == 207 && ev_a.emitted_tokens[2] == 999);
+        assert(ev_a.tap_row_idx == 7);
+
+        // Case B: Target chooses top-2 branch at node 1 (101 -> 205 -> bonus 555)
+        const int32_t target_b[8] = {101, 205, 103, 104, 888, 555, 207, 999};
+        auto ev_b = magatama::evaluate_spec_tree(t, target_b);
+        assert(ev_b.num_accepted == 3);
+        assert(ev_b.accepted_nodes[0] == 0 && ev_b.accepted_nodes[1] == 1 && ev_b.accepted_nodes[2] == 5);
+        assert(ev_b.emitted_tokens[0] == 101 && ev_b.emitted_tokens[1] == 205 && ev_b.emitted_tokens[2] == 555);
+        assert(ev_b.tap_row_idx == 5);
+
+        // Case C: Full depth-4 spine (5 tokens emitted!)
+        const int32_t target_c[8] = {101, 102, 103, 104, 666, 555, 207, 999};
+        auto ev_c = magatama::evaluate_spec_tree(t, target_c);
+        assert(ev_c.num_accepted == 5);
+        assert(ev_c.emitted_tokens[4] == 666 && ev_c.tap_row_idx == 4);
+    }
+
+    std::printf("[PASS] test_mgtm_cpp: ABI, format, scheduler, mmap, suffix, HTTP, and SpecTree checks succeeded.\n");
     return 0;
 }

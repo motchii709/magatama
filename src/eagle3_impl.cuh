@@ -77,6 +77,12 @@ struct Eagle3Drafter {
     cudaGraphExec_t graph_exec[2] = { nullptr, nullptr };
     bool            graph_failed[2] = { false, false };
 
+    // Lazy Tree Drafting scratch (~256 KiB, allocated only on first draft_tree call)
+    float*       d_tree_hid = nullptr;        // [16, draft_hidden]
+    int32_t*     d_tree_kv_src = nullptr;     // [16]
+    int32_t      tree_node_kv_slot[16] = {};
+    cudaStream_t tree_stream = nullptr;
+
     cudaEvent_t ev0 = nullptr;
     cudaEvent_t ev1 = nullptr;
 };
@@ -233,6 +239,8 @@ MGTM_API void magatama_eagle3_free(void* eagle3_handle) {
     if (e3->d_pos_pair) cudaFree(e3->d_pos_pair);
     if (e3->h_pos_pair_pin) cudaFreeHost(e3->h_pos_pair_pin);
     if (e3->d_rope_inv_freq) cudaFree(e3->d_rope_inv_freq);
+    if (e3->d_tree_hid) cudaFree(e3->d_tree_hid);
+    if (e3->d_tree_kv_src) cudaFree(e3->d_tree_kv_src);
     delete e3;
 }
 
@@ -832,6 +840,260 @@ MGTM_API int32_t magatama_eagle3_draft(
         cudaEventElapsedTime(&ms, e3->ev0, e3->ev1);
         *out_draft_ms = ms;
     }
+    return 0;
+}
+
+MGTM_API int32_t magatama_eagle3_draft_tree(
+    void* target_handle,
+    void* eagle3_handle,
+    int32_t last_token,
+    int32_t pos,
+    int32_t tap_row_idx,
+    int32_t num_nodes,
+    const int32_t* parent,
+    const int32_t* depth,
+    int32_t* out_tokens,
+    float* out_draft_ms
+) {
+    using namespace magatama;
+    if (!target_handle || !eagle3_handle || !parent || !depth || !out_tokens) return -1;
+    if (last_token < 0 || last_token >= Qwen35Model::VOCAB) return -2;
+    if (pos < 0 || num_nodes < 2 || num_nodes > 16) return -3;
+
+    auto* target = static_cast<Qwen35Model*>(target_handle);
+    auto* e3     = static_cast<Eagle3Drafter*>(eagle3_handle);
+
+    if (!target->d_tap_buf || target->num_taps < 3) return -4;
+    if (tap_row_idx < 0 || tap_row_idx >= Qwen35Model::MAX_BATCH) return -5;
+
+    // Build children lists (up to 2 children per internal node: rank 0 = top-1, rank 1 = top-2)
+    int32_t children[16][2] = {};
+    int32_t n_children[16]  = {};
+    int32_t num_internal = 0;
+    for (int i = 1; i < num_nodes; ++i) {
+        int p = parent[i];
+        if (p < 0 || p >= i) return -6;
+        if (n_children[p] >= 2) return -7;
+        children[p][n_children[p]++] = i;
+    }
+    for (int i = 0; i < num_nodes; ++i) {
+        if (n_children[i] > 0) num_internal++;
+    }
+    if (e3->kv_len + num_internal > e3->max_ctx) return -8;
+
+    cudaSetDevice(target->device_id);
+    if (!e3->d_tree_hid) {
+        if (cudaMalloc(&e3->d_tree_hid, 16ULL * (size_t)e3->draft_hidden * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&e3->d_tree_kv_src, 16ULL * sizeof(int32_t)) != cudaSuccess) {
+            return -9;
+        }
+    }
+
+    const float* d_h[3] = { nullptr, nullptr, nullptr };
+    for (int t = 0; t < 3; ++t) {
+        int lid = e3->tap_layers[t];
+        int slot = (lid >= 0 && lid < Qwen35Model::NUM_LAYERS) ? target->tap_layer_to_slot[lid] : -1;
+        if (slot < 0) slot = t;
+        d_h[t] = target->d_tap_buf + ((size_t)slot * Qwen35Model::MAX_BATCH + (size_t)tap_row_idx) * Qwen35Model::HIDDEN;
+    }
+
+    cudaStream_t stream = target->stream;
+    e3->tree_stream = stream;
+    cudaEventRecord(e3->ev0, stream);
+    if (e3->swap_k > 0) {
+        swap_ensure_dflash_all(target);
+    }
+
+    const int g_fc  = (e3->fc.dtype == 10) ? 64 : 128;
+    const int g_ep  = (e3->embed_proj.dtype == 10) ? 64 : 128;
+    const int g_q   = (e3->q_proj.dtype == 10) ? 64 : 128;
+    const int g_o   = (e3->o_proj.dtype == 10) ? 64 : 128;
+    const int g_mlp = (e3->gate_proj.dtype == 10) ? 64 : 128;
+    const int g_dn  = (e3->down_proj.dtype == 10) ? 64 : 128;
+    const QuantLinear& lm = (e3->draft_vocab_size > 0) ? e3->lm_head : target->lm_head;
+    const int vocab_n = (e3->draft_vocab_size > 0) ? e3->draft_vocab_size : Qwen35Model::VOCAB;
+    const int g_lm  = (lm.dtype == 10) ? 64 : 128;
+
+    // Step 0 preamble: fuse 3 target hidden taps -> fc -> e3->d_hid
+    launch_e3_concat3_quant(target, d_h[0], d_h[1], d_h[2], g_fc);
+    launch_linear_prequant(target, e3->fc, e3->d_hid);
+
+    out_tokens[0] = last_token;
+    const int base_kv = e3->kv_len;
+    int kv_count = 0;
+    uint32_t node_kv_mask[16] = {};
+    for (int i = 0; i < 16; ++i) e3->tree_node_kv_slot[i] = -1;
+
+    int internal_seen = 0;
+    for (int u = 0; u < num_nodes; ++u) {
+        if (n_children[u] == 0) continue; // Leaf node: no forward needed
+        internal_seen++;
+
+        const int slot = kv_count++;
+        e3->tree_node_kv_slot[u] = slot;
+        node_kv_mask[u] = (u == 0) ? (1u << slot) : (node_kv_mask[parent[u]] | (1u << slot));
+
+        // Restore parent's output hidden state into e3->d_hid (node 0 already has fc(taps))
+        if (u > 0) {
+            cudaMemcpyAsync(
+                e3->d_hid,
+                e3->d_tree_hid + (size_t)parent[u] * e3->draft_hidden,
+                (size_t)e3->draft_hidden * sizeof(float),
+                cudaMemcpyDeviceToDevice, stream
+            );
+        }
+
+        int32_t tok_u = out_tokens[u];
+        if (tok_u < 0 || tok_u >= Qwen35Model::VOCAB) tok_u = 0;
+        launch_embed_q8_async(target, &tok_u, 1, e3->d_emb_raw, stream);
+
+        e3->h_pos_pair_pin[0] = pos + depth[u];
+        e3->h_pos_pair_pin[1] = base_kv + slot;
+        cudaMemcpyAsync(e3->d_pos_pair, e3->h_pos_pair_pin, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+
+        const float* emb_in = e3->d_emb_raw;
+        if (e3->embed_proj.dtype != 0) {
+            quantize_x(target, e3->d_emb_raw, Qwen35Model::HIDDEN, g_ep);
+            launch_linear_prequant(target, e3->embed_proj, e3->d_emb);
+            emb_in = e3->d_emb;
+        }
+
+        launch_e3_dual_norm_concat_quant(target, e3, emb_in, e3->d_hid, g_q);
+        launch_linear_prequant(target, e3->q_proj, target->d_qkv);
+        launch_linear_prequant(target, e3->k_proj, target->d_k);
+        launch_linear_prequant(target, e3->v_proj, target->d_v);
+
+        eagle3_qk_rope_cache_kernel<<<e3->num_q_heads + e3->num_kv_heads, e3->head_dim, 0, stream>>>(
+            target->d_qkv, target->d_k, target->d_v,
+            e3->q_norm, e3->k_norm,
+            e3->d_k_cache, e3->d_v_cache, e3->d_k_scale, e3->d_v_scale,
+            e3->num_q_heads, e3->num_kv_heads, e3->head_dim,
+            e3->rotary_dim, e3->d_rope_inv_freq, e3->rms_eps, e3->gemma_norm,
+            e3->d_pos_pair
+        );
+        if (e3->head_dim == 128) {
+            eagle3_attn_decode_tree_kernel<128><<<e3->num_q_heads, 32, 0, stream>>>(
+                target->d_qkv, e3->d_k_cache, e3->d_v_cache, e3->d_k_scale, e3->d_v_scale,
+                reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s,
+                e3->num_q_heads, e3->num_kv_heads, g_o,
+                base_kv, node_kv_mask[u], kv_count
+            );
+        } else {
+            eagle3_attn_decode_tree_kernel<256><<<e3->num_q_heads, 32, 0, stream>>>(
+                target->d_qkv, e3->d_k_cache, e3->d_v_cache, e3->d_k_scale, e3->d_v_scale,
+                reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s,
+                e3->num_q_heads, e3->num_kv_heads, g_o,
+                base_kv, node_kv_mask[u], kv_count
+            );
+        }
+        launch_linear_prequant(target, e3->o_proj, target->d_proj);
+
+        launch_e3_rmsnorm_quant(target, e3, e3->d_hid, target->d_proj, e3->post_attn_layernorm, nullptr, g_mlp);
+        launch_linear_prequant(target, e3->gate_proj, target->d_mlp_gate);
+        launch_linear_prequant(target, e3->up_proj, target->d_mlp_up);
+        eagle3_swiglu_quant_kernel<<<e3->inter_size / 256, 256, 0, stream>>>(
+            target->d_mlp_gate, target->d_mlp_up,
+            reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s, g_dn
+        );
+        launch_linear_prequant(target, e3->down_proj, target->d_proj);
+
+        launch_e3_rmsnorm_quant(target, e3, e3->d_hid, target->d_proj, e3->norm, nullptr, g_lm);
+
+        // Save updated e3->d_hid for any children of u
+        cudaMemcpyAsync(
+            e3->d_tree_hid + (size_t)u * e3->draft_hidden,
+            e3->d_hid,
+            (size_t)e3->draft_hidden * sizeof(float),
+            cudaMemcpyDeviceToDevice, stream
+        );
+
+        if (n_children[u] == 2) {
+            launch_linear_prequant(target, lm, target->d_logits);
+            eagle3_logits_top2_kernel<<<1, 256, 0, stream>>>(
+                target->d_logits, vocab_n, e3->d_d2t, e3->draft_vocab_size, Qwen35Model::VOCAB, target->d_next_tok
+            );
+            cudaMemcpyAsync(target->h_tok_pinned, target->d_next_tok, 2 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+        } else {
+            launch_linear_prequant_m_argmax(target, lm, target->d_x_q8, target->d_x_s, target->d_next_tok, 1);
+            if (e3->draft_vocab_size > 0 && e3->d_d2t) {
+                eagle3_map_d2t_kernel<<<1, 1, 0, stream>>>(
+                    target->d_next_tok, e3->d_d2t, e3->draft_vocab_size, Qwen35Model::VOCAB
+                );
+            }
+            cudaMemcpyAsync(target->h_tok_pinned, target->d_next_tok, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+        }
+
+        if (internal_seen == num_internal && out_draft_ms) {
+            cudaEventRecord(e3->ev1, stream);
+        }
+        if (cudaStreamSynchronize(stream) != cudaSuccess) return -11;
+
+        for (int c = 0; c < n_children[u]; ++c) {
+            int32_t tok_c = target->h_tok_pinned[c];
+            if (tok_c < 0 || tok_c >= Qwen35Model::VOCAB) tok_c = 0;
+            out_tokens[children[u][c]] = tok_c;
+        }
+    }
+
+    if (e3->swap_k > 0) {
+        for (int k = 0; k < target->swap_k; ++k) {
+            if (target->swap_target_bytes[k] > 0) {
+                cudaMemcpyAsync(
+                    target->swap_vram[k], target->h_target_swap_src[k],
+                    target->swap_target_bytes[k], cudaMemcpyHostToDevice, target->copy_stream
+                );
+            }
+            cudaEventRecord(target->ev_target_layer_ready[k], target->copy_stream);
+        }
+        target->target_restore_inflight = true;
+    }
+
+    e3->kv_len = base_kv + kv_count;
+    if (out_draft_ms) {
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, e3->ev0, e3->ev1);
+        *out_draft_ms = ms;
+    }
+    return 0;
+}
+
+MGTM_API int32_t magatama_eagle3_commit_tree_kv(
+    void* eagle3_handle,
+    int32_t base_kv_pos,
+    const int32_t* accepted_nodes,
+    int32_t num_accepted
+) {
+    using namespace magatama;
+    if (!eagle3_handle || !accepted_nodes || num_accepted <= 0) return -1;
+    auto* e3 = static_cast<Eagle3Drafter*>(eagle3_handle);
+    if (base_kv_pos < 0) base_kv_pos = 0;
+
+    int32_t src_slots[16] = {};
+    int32_t m = 0;
+    bool need_compact = false;
+    for (int k = 0; k < num_accepted && k < 16; ++k) {
+        int node = accepted_nodes[k];
+        if (node < 0 || node >= 16) continue;
+        int slot = e3->tree_node_kv_slot[node];
+        if (slot >= 0) {
+            src_slots[m] = slot;
+            if (slot != m) need_compact = true;
+            m++;
+        }
+    }
+
+    if (need_compact && m > 0 && e3->d_tree_kv_src) {
+        cudaStream_t stream = e3->tree_stream;
+        cudaMemcpyAsync(e3->d_tree_kv_src, src_slots, (size_t)m * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+        eagle3_compact_kv_kernel<<<e3->num_kv_heads, e3->head_dim, 0, stream>>>(
+            e3->d_k_cache, e3->d_v_cache, e3->d_k_scale, e3->d_v_scale,
+            e3->num_kv_heads, e3->head_dim, base_kv_pos, e3->d_tree_kv_src, m
+        );
+    }
+
+    int32_t new_kv = base_kv_pos + m;
+    if (new_kv > e3->max_ctx) new_kv = e3->max_ctx;
+    e3->kv_len = new_kv;
     return 0;
 }
 

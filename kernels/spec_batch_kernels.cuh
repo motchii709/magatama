@@ -723,3 +723,617 @@ __global__ void full_attn_decode_batch_kernel(
     out4[lane * 2] = c0;
     out4[lane * 2 + 1] = c1;
 }
+
+// ============================================================================
+// Model-Agnostic Tree Speculative Verification Kernels (Step 2)
+// ============================================================================
+
+__global__ void deltanet_conv_silu_tree_kernel(
+    float* __restrict__ qkv,              // [M, 8192]
+    const half* __restrict__ conv_w,      // [8192, 4]
+    float* const* __restrict__ d_dn_ptrs, // [4]: ssm_in, ssm_out, conv_in, conv_out
+    int lin_idx,
+    float* __restrict__ raw_qkv_save,     // [M, 8192] FP32 for exact path replay
+    float* __restrict__ d_branch_conv,    // [num_slots, 8192, 4] layer-reused branch scratch
+    const int32_t* __restrict__ d_branch_load, // [M] (-1 or slot idx)
+    const int32_t* __restrict__ d_branch_save, // [M] (-1 or slot idx)
+    int channels,
+    int M
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    const size_t layer_off = (size_t)lin_idx * ((size_t)channels * 4);
+    float*       st_in  = d_dn_ptrs[2] + layer_off + (size_t)c * 4;
+    float*       st_out = d_dn_ptrs[3] + layer_off + (size_t)c * 4;
+    const bool ckpt_m0  = (M > 1 && st_in != st_out);
+    float s0 = st_in[0], s1 = st_in[1], s2 = st_in[2], s3 = st_in[3];
+    const half* cw = conv_w + c * 4;
+    const float w0 = __half2float(__ldg(cw + 0));
+    const float w1 = __half2float(__ldg(cw + 1));
+    const float w2 = __half2float(__ldg(cw + 2));
+    const float w3 = __half2float(__ldg(cw + 3));
+    for (int t = 0; t < M; ++t) {
+        const int lslot = d_branch_load[t];
+        if (lslot >= 0) {
+            const float* bs = d_branch_conv + ((size_t)lslot * channels + c) * 4;
+            s0 = bs[0]; s1 = bs[1]; s2 = bs[2]; s3 = bs[3];
+        }
+        s0 = s1; s1 = s2; s2 = s3;
+        s3 = qkv[t * channels + c];
+        if (raw_qkv_save) raw_qkv_save[t * channels + c] = s3;
+        float v = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
+        qkv[t * channels + c] = v / (1.0f + expf(-v));
+        if (t == 0 && ckpt_m0) {
+            st_in[0] = s0; st_in[1] = s1; st_in[2] = s2; st_in[3] = s3;
+        }
+        const int sslot = d_branch_save[t];
+        if (sslot >= 0) {
+            float* bs = d_branch_conv + ((size_t)sslot * channels + c) * 4;
+            bs[0] = s0; bs[1] = s1; bs[2] = s2; bs[3] = s3;
+        }
+    }
+    st_out[0] = s0; st_out[1] = s1; st_out[2] = s2; st_out[3] = s3;
+}
+
+__global__ __launch_bounds__(512, 2)
+void deltanet_recurrence_gated_norm_tree_kernel(
+    const float* __restrict__ qkv,             // [M, 8192]
+    const float* __restrict__ z,               // [M, 4096]
+    const float* __restrict__ a,               // [M, 32]
+    const float* __restrict__ b,               // [M, 32]
+    const float* __restrict__ A_log,           // [32]
+    const float* __restrict__ dt_bias,         // [32]
+    const float* __restrict__ lin_norm,        // [128]
+    float* const* __restrict__ d_dn_ptrs,      // [4]: ssm_in, ssm_out, conv_in, conv_out
+    int lin_idx,
+    float* __restrict__ d_branch_ssm,          // [num_slots, 32, 16384] layer-reused branch scratch
+    const int32_t* __restrict__ d_branch_load, // [M]
+    const int32_t* __restrict__ d_branch_save, // [M]
+    int8_t* __restrict__ x_q8,                 // [M, 4096]
+    float* __restrict__ x_s,                   // [M, 4096 / group_size]
+    int group_size,
+    int M
+) {
+    const int h      = blockIdx.x;
+    const int tid    = threadIdx.x; // 0..511
+    const int j      = tid & 127;
+    const int p      = tid >> 7;
+    const int i_base = p * 32;
+    const int kh     = h >> 1;
+
+    __shared__ float sq[128];
+    __shared__ float sk[128];
+    __shared__ float s_vpart[4][128];
+    __shared__ float s_opart[4][128];
+    __shared__ float sbuf_q[4];
+    __shared__ float sbuf_k[4];
+    __shared__ float s_meta[2]; // [0]=exp_A, [1]=dt_bias (0 extra regs vs batch kernel)
+
+    if (tid == 0) {
+        s_meta[0] = expf(A_log[h]);
+        s_meta[1] = dt_bias[h];
+    }
+    const float ln_j = (p == 0) ? lin_norm[j] : 0.0f;
+    const int ng = 4096 / group_size;
+
+    float sr[32];
+    {
+        const float* Sh_in = d_dn_ptrs[0] + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            sr[r] = Sh_in[(i_base + r) * 128 + j];
+        }
+    }
+    __syncthreads();
+
+    for (int t = 0; t < M; ++t) {
+        const int lslot = d_branch_load[t];
+        if (lslot >= 0) {
+            const float* Sh_b = d_branch_ssm + (size_t)lslot * (32ULL * 16384) + (size_t)h * 16384;
+            #pragma unroll
+            for (int r = 0; r < 32; ++r) {
+                sr[r] = Sh_b[(i_base + r) * 128 + j];
+            }
+        }
+
+        const float* qkv_t = qkv + (size_t)t * 8192;
+        float qv = 0.0f, kv = 0.0f;
+        if (p == 0) {
+            qv = qkv_t[kh * 128 + j];
+            float q2 = warp_reduce_sum(qv * qv);
+            if ((j & 31) == 0) sbuf_q[j >> 5] = q2;
+        } else if (p == 1) {
+            kv = qkv_t[2048 + kh * 128 + j];
+            float k2 = warp_reduce_sum(kv * kv);
+            if ((j & 31) == 0) sbuf_k[j >> 5] = k2;
+        }
+        __syncthreads();
+        if (p == 0) {
+            float q_inv = rsqrtf((sbuf_q[0] + sbuf_q[1]) + (sbuf_q[2] + sbuf_q[3]) + 1e-6f) * 0.08838834764831845f;
+            sq[j] = qv * q_inv;
+        } else if (p == 1) {
+            float k_inv = rsqrtf((sbuf_k[0] + sbuf_k[1]) + (sbuf_k[2] + sbuf_k[3]) + 1e-6f);
+            sk[j] = kv * k_inv;
+        }
+        __syncthreads();
+
+        float ab = a[t * 32 + h] + s_meta[1];
+        float sp = (ab > 20.0f) ? ab : log1pf(expf(ab));
+        float alpha = expf(-s_meta[0] * sp);
+        float beta  = 1.0f / (1.0f + expf(-b[t * 32 + h]));
+
+        float v_part = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            v_part = fmaf(sr[r], sk[i_base + r], v_part);
+        }
+        s_vpart[p][j] = v_part;
+        __syncthreads();
+
+        float v_pred = ((s_vpart[0][j] + s_vpart[1][j]) + (s_vpart[2][j] + s_vpart[3][j])) * alpha;
+        float vh     = qkv_t[4096 + h * 128 + j];
+        float delta  = beta * (vh - v_pred);
+
+        float o_part = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            sr[r]  = fmaf(sk[i_base + r], delta, alpha * sr[r]);
+            o_part = fmaf(sr[r], sq[i_base + r], o_part);
+        }
+        if (t == 0 && M > 1 && d_dn_ptrs[0] != d_dn_ptrs[1]) {
+            float* Sh_ckpt = d_dn_ptrs[0] + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
+            #pragma unroll
+            for (int r = 0; r < 32; ++r) {
+                Sh_ckpt[(i_base + r) * 128 + j] = sr[r];
+            }
+        }
+        const int sslot = d_branch_save[t];
+        if (sslot >= 0) {
+            float* Sh_b = d_branch_ssm + (size_t)sslot * (32ULL * 16384) + (size_t)h * 16384;
+            #pragma unroll
+            for (int r = 0; r < 32; ++r) {
+                Sh_b[(i_base + r) * 128 + j] = sr[r];
+            }
+        }
+        s_opart[p][j] = o_part;
+        __syncthreads();
+
+        float out_j = 0.0f;
+        if (p == 0) {
+            out_j = (s_opart[0][j] + s_opart[1][j]) + (s_opart[2][j] + s_opart[3][j]);
+            float o2 = warp_reduce_sum(out_j * out_j);
+            if ((j & 31) == 0) sbuf_q[j >> 5] = o2;
+        }
+        __syncthreads();
+
+        float val = 0.0f;
+        if (p == 0) {
+            float o_inv = rsqrtf(((sbuf_q[0] + sbuf_q[1]) + (sbuf_q[2] + sbuf_q[3])) / 128.0f + 1e-6f);
+            float zv = z[t * 4096 + h * 128 + j];
+            float silu_z = zv / (1.0f + expf(-zv));
+            val = (out_j * o_inv * ln_j) * silu_z;
+
+            float amax = warp_reduce_max(fabsf(val));
+            if ((j & 31) == 0) sbuf_k[j >> 5] = amax;
+        }
+        __syncthreads();
+
+        if (p == 0) {
+            float sc;
+            if (group_size == 128) {
+                float mx = fmaxf(fmaxf(sbuf_k[0], sbuf_k[1]), fmaxf(sbuf_k[2], sbuf_k[3]));
+                sc = fmaxf(mx / 127.0f, 1e-8f);
+                if (j == 0) x_s[t * ng + h] = sc;
+            } else {
+                int half_id = j >> 6;
+                float mx = fmaxf(sbuf_k[half_id * 2], sbuf_k[half_id * 2 + 1]);
+                sc = fmaxf(mx / 127.0f, 1e-8f);
+                if ((j & 63) == 0) x_s[t * ng + h * 2 + half_id] = sc;
+            }
+            int q = __float2int_rn(val / sc);
+            q = max(-127, min(127, q));
+            x_q8[t * 4096 + h * 128 + j] = (int8_t)q;
+        }
+        __syncthreads();
+    }
+
+    {
+        float* Sh_out = d_dn_ptrs[1] + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            Sh_out[(i_base + r) * 128 + j] = sr[r];
+        }
+    }
+}
+
+__global__ void deltanet_conv_silu_tree_replay_kernel(
+    const float*   __restrict__ raw_qkv,    // [M, 8192]
+    float*         __restrict__ qkv_out,    // [num_nodes, 8192]
+    const half*    __restrict__ conv_w,     // [8192, 4]
+    float* const*  __restrict__ d_dn_ptrs,  // [4]: ssm_in, ssm_out, conv_in, conv_out
+    int lin_idx,
+    int channels,
+    const int32_t* __restrict__ d_node_ids, // [num_nodes]
+    int num_nodes
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    const size_t layer_off = (size_t)lin_idx * ((size_t)channels * 4);
+    const float* st_in  = d_dn_ptrs[2] + layer_off + (size_t)c * 4;
+    float*       st_out = d_dn_ptrs[3] + layer_off + (size_t)c * 4;
+    float s0 = st_in[0], s1 = st_in[1], s2 = st_in[2], s3 = st_in[3];
+    const half* cw = conv_w + c * 4;
+    const float w0 = __half2float(__ldg(cw + 0));
+    const float w1 = __half2float(__ldg(cw + 1));
+    const float w2 = __half2float(__ldg(cw + 2));
+    const float w3 = __half2float(__ldg(cw + 3));
+    for (int t = 0; t < num_nodes; ++t) {
+        const int node = d_node_ids[t];
+        s0 = s1; s1 = s2; s2 = s3;
+        s3 = raw_qkv[node * channels + c];
+        float v = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
+        qkv_out[t * channels + c] = v / (1.0f + expf(-v));
+    }
+    st_out[0] = s0; st_out[1] = s1; st_out[2] = s2; st_out[3] = s3;
+}
+
+__global__ __launch_bounds__(512, 2)
+void deltanet_ssm_tree_replay_only_kernel(
+    const float*   __restrict__ qkv,        // [num_nodes, 8192] (already compacted by conv_silu_tree_replay)
+    const float*   __restrict__ a,          // [M, 32]
+    const float*   __restrict__ b,          // [M, 32]
+    const float*   __restrict__ A_log,      // [32]
+    const float*   __restrict__ dt_bias,    // [32]
+    float* const*  __restrict__ d_dn_ptrs,  // [4]: ssm_in, ssm_out, conv_in, conv_out
+    int lin_idx,
+    const int32_t* __restrict__ d_node_ids, // [num_nodes]
+    int num_nodes
+) {
+    if (num_nodes <= 0) return;
+    const int h      = blockIdx.x;
+    const int tid    = threadIdx.x; // 0..511
+    const int j      = tid & 127;
+    const int p      = tid >> 7;
+    const int i_base = p * 32;
+
+    __shared__ float sk[128];
+    __shared__ float s_vpart[4][128];
+    __shared__ float sbuf[4];
+    __shared__ float s_meta[2];
+
+    if (tid == 0) {
+        s_meta[0] = expf(A_log[h]);
+        s_meta[1] = dt_bias[h];
+    }
+
+    float sr[32];
+    {
+        const float* Sh_in = d_dn_ptrs[0] + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            sr[r] = Sh_in[(i_base + r) * 128 + j];
+        }
+    }
+    __syncthreads();
+
+    for (int t = 0; t < num_nodes; ++t) {
+        const int node = d_node_ids[t];
+        const float* qkv_t = qkv + (size_t)t * 8192;
+        float kv = 0.0f;
+        if (p == 0) {
+            kv = qkv_t[2048 + (h >> 1) * 128 + j];
+            float k2 = warp_reduce_sum(kv * kv);
+            if ((j & 31) == 0) sbuf[j >> 5] = k2;
+        }
+        __syncthreads();
+        if (p == 0) {
+            float k_inv = rsqrtf((sbuf[0] + sbuf[1]) + (sbuf[2] + sbuf[3]) + 1e-6f);
+            sk[j] = kv * k_inv;
+        }
+        __syncthreads();
+
+        float ab = a[node * 32 + h] + s_meta[1];
+        float sp = (ab > 20.0f) ? ab : log1pf(expf(ab));
+        float alpha = expf(-s_meta[0] * sp);
+        float beta  = 1.0f / (1.0f + expf(-b[node * 32 + h]));
+
+        float v_part = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            v_part = fmaf(sr[r], sk[i_base + r], v_part);
+        }
+        s_vpart[p][j] = v_part;
+        __syncthreads();
+
+        float v_pred = ((s_vpart[0][j] + s_vpart[1][j]) + (s_vpart[2][j] + s_vpart[3][j])) * alpha;
+        float vh     = qkv_t[4096 + h * 128 + j];
+        float delta  = beta * (vh - v_pred);
+
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            sr[r] = fmaf(sk[i_base + r], delta, alpha * sr[r]);
+        }
+        __syncthreads();
+    }
+
+    {
+        float* Sh_out = d_dn_ptrs[1] + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            Sh_out[(i_base + r) * 128 + j] = sr[r];
+        }
+    }
+}
+
+__global__ void full_attn_qknorm_rope_cache_tree_kernel(
+    float* __restrict__ q_and_gate,  // [M, 16, 2, 256]
+    float* __restrict__ k_buf,       // [M, 4, 256]
+    const float* __restrict__ v_buf, // [M, 4, 256]
+    const half* __restrict__ q_norm_w,
+    const half* __restrict__ k_norm_w,
+    int8_t* __restrict__ k_cache,    // [max_ctx, 4, 256] Q8 (group=64)
+    int8_t* __restrict__ v_cache,    // [max_ctx, 4, 256] Q8 (group=64)
+    half* __restrict__ k_scale,      // [max_ctx, 4, 4]
+    half* __restrict__ v_scale,      // [max_ctx, 4, 4]
+    const int32_t* __restrict__ d_pos,
+    const int32_t* __restrict__ d_depth // [M]
+) {
+    const int b = blockIdx.x;
+    const int m = blockIdx.y;
+    const int pos0 = *d_pos;
+    const int rope_pos  = pos0 + d_depth[m];
+    const int cache_pos = pos0 + m;
+    const int d = threadIdx.x; // 0..255
+    __shared__ float ssum[8];
+    __shared__ float srot[64];
+
+    const bool is_q = (b < 16);
+    float* vec = is_q ? (q_and_gate + (size_t)m * 8192 + b * 512)
+                      : (k_buf + (size_t)m * 1024 + (b - 16) * 256);
+    const half* nw = is_q ? q_norm_w : k_norm_w;
+
+    float v = vec[d];
+    float v2 = warp_reduce_sum(v * v);
+    if ((d & 31) == 0) ssum[d >> 5] = v2;
+    __syncthreads();
+    if (d < 32) {
+        float s = (d < 8) ? ssum[d] : 0.0f;
+        s = warp_reduce_sum(s);
+        if (d == 0) ssum[0] = rsqrtf(s / 256.0f + 1e-6f);
+    }
+    __syncthreads();
+    float normed = v * ssum[0] * (1.0f + __half2float(__ldg(nw + d)));
+
+    if (d < 64) srot[d] = normed;
+    __syncthreads();
+    if (d < 64) {
+        int pair = d & 31;
+        float freq = expf((-2.0f / 64.0f * 16.11809565095832f) * (float)pair);
+        float ang = (float)rope_pos * freq;
+        float c = cosf(ang);
+        float s = sinf(ang);
+        float x0 = srot[pair];
+        float x1 = srot[pair + 32];
+        normed = (d < 32) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+    }
+
+    if (is_q) {
+        vec[d] = normed;
+        return;
+    }
+
+    const int kh = b - 16;
+    const float kv = normed;
+    const float vv = v_buf[(size_t)m * 1024 + kh * 256 + d];
+    float ak = fabsf(kv);
+    float av = fabsf(vv);
+    #pragma unroll
+    for (int off_s = 16; off_s > 0; off_s >>= 1) {
+        ak = fmaxf(ak, __shfl_xor_sync(0xffffffffu, ak, off_s));
+        av = fmaxf(av, __shfl_xor_sync(0xffffffffu, av, off_s));
+    }
+    __syncthreads();
+    if ((d & 31) == 0) {
+        const int w = d >> 5;
+        srot[w]     = ak;
+        srot[8 + w] = av;
+    }
+    __syncthreads();
+    const int g = d >> 6;
+    const float g_ak = fmaxf(srot[g * 2],     srot[g * 2 + 1]);
+    const float g_av = fmaxf(srot[8 + g * 2], srot[8 + g * 2 + 1]);
+    const float k_sc = fmaxf(g_ak / 127.0f, 1e-8f);
+    const float v_sc = fmaxf(g_av / 127.0f, 1e-8f);
+    const size_t off = ((size_t)cache_pos * 4 + kh) * 256 + d;
+    int qk = __float2int_rn(kv / k_sc);
+    int qv = __float2int_rn(vv / v_sc);
+    k_cache[off] = static_cast<int8_t>(max(-127, min(127, qk)));
+    v_cache[off] = static_cast<int8_t>(max(-127, min(127, qv)));
+    if ((d & 63) == 0) {
+        const size_t sc_off = ((size_t)cache_pos * 4 + kh) * 4 + g;
+        k_scale[sc_off] = __float2half(k_sc);
+        v_scale[sc_off] = __float2half(v_sc);
+    }
+}
+
+__global__ void full_attn_decode_tree_kernel(
+    const float* __restrict__ q_and_gate, // [M, 16, 2, 256]
+    const int8_t* __restrict__ k_cache,   // [max_ctx, 4, 256] Q8
+    const int8_t* __restrict__ v_cache,   // [max_ctx, 4, 256] Q8
+    const half* __restrict__ k_scale,     // [max_ctx, 4, 4]
+    const half* __restrict__ v_scale,     // [max_ctx, 4, 4]
+    int8_t* __restrict__ x_q8,            // [M, 4096]
+    float* __restrict__ x_s,              // [M, 4096 / group_size]
+    int group_size,
+    const int32_t* __restrict__ d_pos,
+    const uint32_t* __restrict__ d_ancestor_mask, // [M]
+    int M
+) {
+    const int qh = blockIdx.x;
+    const int m = blockIdx.y;
+    const int pos0 = *d_pos;
+    const uint32_t mask = d_ancestor_mask[m];
+    const int lane = threadIdx.x; // 0..31
+    const int grp = lane >> 3;    // 0..3
+    const int kh = qh >> 2;
+    const int ng = 4096 / group_size;
+
+    const float4* qg4 = reinterpret_cast<const float4*>(q_and_gate + (size_t)m * 8192 + qh * 512);
+    const float4 qv0 = __ldg(qg4 + lane * 2);
+    const float4 qv1 = __ldg(qg4 + lane * 2 + 1);
+    const float scale = 0.0625f;
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+    // 1. Prefix tokens [0 .. pos0 - 1] (zero branches inside long loop)
+    for (int t = 0; t < pos0; ++t) {
+        const size_t base = ((size_t)t * 4 + kh) * 256;
+        const size_t sc_off = ((size_t)t * 4 + kh) * 4 + grp;
+        const uint2 ku = __ldg(reinterpret_cast<const uint2*>(k_cache + base) + lane);
+        const float k_sc = __half2float(__ldg(k_scale + sc_off));
+        const float4 k0 = mgtm_unpack_s8x4_f4(ku.x);
+        const float4 k1 = mgtm_unpack_s8x4_f4(ku.y);
+
+        float dot = (qv0.x * k0.x + qv0.y * k0.y + qv0.z * k0.z + qv0.w * k0.w
+                   + qv1.x * k1.x + qv1.y * k1.y + qv1.z * k1.z + qv1.w * k1.w) * k_sc;
+        dot = warp_reduce_sum(dot);
+        float score = __shfl_sync(0xffffffffu, dot, 0) * scale;
+
+        float m_new = fmaxf(m_max, score);
+        float exp_old = expf(m_max - m_new);
+        float exp_new = expf(score - m_new);
+
+        const uint2 vu = __ldg(reinterpret_cast<const uint2*>(v_cache + base) + lane);
+        const float v_sc = __half2float(__ldg(v_scale + sc_off));
+        const float ev = exp_new * v_sc;
+        const float4 v0 = mgtm_unpack_s8x4_f4(vu.x);
+        const float4 v1 = mgtm_unpack_s8x4_f4(vu.y);
+
+        a0 = a0 * exp_old + ev * v0.x;
+        a1 = a1 * exp_old + ev * v0.y;
+        a2 = a2 * exp_old + ev * v0.z;
+        a3 = a3 * exp_old + ev * v0.w;
+        a4 = a4 * exp_old + ev * v1.x;
+        a5 = a5 * exp_old + ev * v1.y;
+        a6 = a6 * exp_old + ev * v1.z;
+        a7 = a7 * exp_old + ev * v1.w;
+        l_sum = l_sum * exp_old + exp_new;
+        m_max = m_new;
+    }
+
+    // 2. Tree ancestor nodes [pos0 .. pos0 + M - 1]
+    for (int j = 0; j < M; ++j) {
+        if (!((mask >> j) & 1u)) continue;
+        const int t = pos0 + j;
+        const size_t base = ((size_t)t * 4 + kh) * 256;
+        const size_t sc_off = ((size_t)t * 4 + kh) * 4 + grp;
+        const uint2 ku = __ldg(reinterpret_cast<const uint2*>(k_cache + base) + lane);
+        const float k_sc = __half2float(__ldg(k_scale + sc_off));
+        const float4 k0 = mgtm_unpack_s8x4_f4(ku.x);
+        const float4 k1 = mgtm_unpack_s8x4_f4(ku.y);
+
+        float dot = (qv0.x * k0.x + qv0.y * k0.y + qv0.z * k0.z + qv0.w * k0.w
+                   + qv1.x * k1.x + qv1.y * k1.y + qv1.z * k1.z + qv1.w * k1.w) * k_sc;
+        dot = warp_reduce_sum(dot);
+        float score = __shfl_sync(0xffffffffu, dot, 0) * scale;
+
+        float m_new = fmaxf(m_max, score);
+        float exp_old = expf(m_max - m_new);
+        float exp_new = expf(score - m_new);
+
+        const uint2 vu = __ldg(reinterpret_cast<const uint2*>(v_cache + base) + lane);
+        const float v_sc = __half2float(__ldg(v_scale + sc_off));
+        const float ev = exp_new * v_sc;
+        const float4 v0 = mgtm_unpack_s8x4_f4(vu.x);
+        const float4 v1 = mgtm_unpack_s8x4_f4(vu.y);
+
+        a0 = a0 * exp_old + ev * v0.x;
+        a1 = a1 * exp_old + ev * v0.y;
+        a2 = a2 * exp_old + ev * v0.z;
+        a3 = a3 * exp_old + ev * v0.w;
+        a4 = a4 * exp_old + ev * v1.x;
+        a5 = a5 * exp_old + ev * v1.y;
+        a6 = a6 * exp_old + ev * v1.z;
+        a7 = a7 * exp_old + ev * v1.w;
+        l_sum = l_sum * exp_old + exp_new;
+        m_max = m_new;
+    }
+
+    const float inv_l = 1.0f / l_sum;
+    const float4 gv0 = __ldg(qg4 + 64 + lane * 2);
+    const float4 gv1 = __ldg(qg4 + 64 + lane * 2 + 1);
+    float o0 = (a0 * inv_l) / (1.0f + expf(-gv0.x));
+    float o1 = (a1 * inv_l) / (1.0f + expf(-gv0.y));
+    float o2 = (a2 * inv_l) / (1.0f + expf(-gv0.z));
+    float o3 = (a3 * inv_l) / (1.0f + expf(-gv0.w));
+    float o4 = (a4 * inv_l) / (1.0f + expf(-gv1.x));
+    float o5 = (a5 * inv_l) / (1.0f + expf(-gv1.y));
+    float o6 = (a6 * inv_l) / (1.0f + expf(-gv1.z));
+    float o7 = (a7 * inv_l) / (1.0f + expf(-gv1.w));
+
+    float amax = fmaxf(
+        fmaxf(fmaxf(fabsf(o0), fabsf(o1)), fmaxf(fabsf(o2), fabsf(o3))),
+        fmaxf(fmaxf(fabsf(o4), fabsf(o5)), fmaxf(fabsf(o6), fabsf(o7)))
+    );
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    if (group_size == 128) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+    }
+    const float sc = fmaxf(amax / 127.0f, 1e-8f);
+    if (group_size == 128) {
+        if ((lane & 15) == 0) x_s[m * ng + qh * 2 + (lane >> 4)] = sc;
+    } else {
+        if ((lane & 7) == 0) x_s[m * ng + qh * 4 + (lane >> 3)] = sc;
+    }
+
+    const float inv_sc = 1.0f / sc;
+    char4 c0 = make_char4(
+        mgtm_quant_q8_elem(o0, inv_sc), mgtm_quant_q8_elem(o1, inv_sc),
+        mgtm_quant_q8_elem(o2, inv_sc), mgtm_quant_q8_elem(o3, inv_sc)
+    );
+    char4 c1 = make_char4(
+        mgtm_quant_q8_elem(o4, inv_sc), mgtm_quant_q8_elem(o5, inv_sc),
+        mgtm_quant_q8_elem(o6, inv_sc), mgtm_quant_q8_elem(o7, inv_sc)
+    );
+    char4* out4 = reinterpret_cast<char4*>(x_q8 + m * 4096 + qh * 256);
+    out4[lane * 2] = c0;
+    out4[lane * 2 + 1] = c1;
+}
+
+// Compact accepted Full-Attn KV slots in-place: [pos0 + node_ids[k]] -> [pos0 + k]
+// Ascending order is safe because node_ids[k] >= k for every accepted tree path.
+// Grid: 4 KV heads, Block: 256 threads.
+__global__ void full_attn_compact_kv_tree_kernel(
+    int8_t* __restrict__ k_cache,   // [max_ctx, 4, 256]
+    int8_t* __restrict__ v_cache,   // [max_ctx, 4, 256]
+    half* __restrict__ k_scale,     // [max_ctx, 4, 4]
+    half* __restrict__ v_scale,     // [max_ctx, 4, 4]
+    int pos0,
+    const int32_t* __restrict__ d_node_ids,
+    int num_nodes
+) {
+    const int kh = blockIdx.x;
+    const int d  = threadIdx.x; // 0..255
+    for (int k = 0; k < num_nodes; ++k) {
+        const int src_slot = pos0 + d_node_ids[k];
+        const int dst_slot = pos0 + k;
+        if (src_slot != dst_slot) {
+            const size_t src_off = ((size_t)src_slot * 4 + kh) * 256 + d;
+            const size_t dst_off = ((size_t)dst_slot * 4 + kh) * 256 + d;
+            k_cache[dst_off] = k_cache[src_off];
+            v_cache[dst_off] = v_cache[src_off];
+            if (d < 4) {
+                const size_t src_sc = ((size_t)src_slot * 4 + kh) * 4 + d;
+                const size_t dst_sc = ((size_t)dst_slot * 4 + kh) * 4 + d;
+                k_scale[dst_sc] = k_scale[src_sc];
+                v_scale[dst_sc] = v_scale[src_sc];
+            }
+        }
+        __syncthreads();
+    }
+}
