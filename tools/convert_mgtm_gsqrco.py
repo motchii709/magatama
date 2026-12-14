@@ -383,7 +383,7 @@ def quantize_lm_head_rco_chunked(
         raise ValueError(f"Unsupported lm_head safetensors dtype: {st_dtype}")
     chunk = 16384
     Z = float((1 << bits) - 1)
-    G = 128
+    G = 64 if bits == 2 else 128
     n_groups = cols // G
     ql_parts, qh_parts, sc_parts = [], [], []
 
@@ -422,24 +422,35 @@ def quantize_lm_head_rco_chunked(
                 if j1 < cols:
                     W[:, j1:].addmm_(Err_blk, Hinv_u[j0:j1, j1:], beta=1.0, alpha=-1.0)
 
-            q16 = Q_all.to(torch.int32).reshape(-1, 4, 4)
-            ql_bytes = (
-                (q16[:, 0, :] & 0x3)
-                | ((q16[:, 1, :] & 0x3) << 2)
-                | ((q16[:, 2, :] & 0x3) << 4)
-                | ((q16[:, 3, :] & 0x3) << 6)
-            ).to(torch.uint8)
-            hi_shifts = torch.arange(16, device=device, dtype=torch.int32)
-            qh = (((q16 >> 2) & 0x1).reshape(-1, 16) << hi_shifts).sum(dim=1, dtype=torch.int32)
-            ql_parts.append(ql_bytes.contiguous().cpu().numpy())
-            qh_parts.append(qh.to(torch.int16).cpu().numpy().view(np.uint16))
+            if bits == 4:
+                q8 = Q_all.to(torch.int32).reshape(-1, 2, 4)
+                q4_bytes = ((q8[:, 0, :] & 0xF) | ((q8[:, 1, :] & 0xF) << 4)).to(torch.uint8)
+                ql_parts.append(q4_bytes.contiguous().cpu().numpy())
+            else:
+                q16 = Q_all.to(torch.int32).reshape(-1, 4, 4)
+                ql_bytes = (
+                    (q16[:, 0, :] & 0x3)
+                    | ((q16[:, 1, :] & 0x3) << 2)
+                    | ((q16[:, 2, :] & 0x3) << 4)
+                    | ((q16[:, 3, :] & 0x3) << 6)
+                ).to(torch.uint8)
+                ql_parts.append(ql_bytes.contiguous().cpu().numpy())
+                if bits == 3:
+                    hi_shifts = torch.arange(16, device=device, dtype=torch.int32)
+                    qh = (((q16 >> 2) & 0x1).reshape(-1, 16) << hi_shifts).sum(dim=1, dtype=torch.int32)
+                    qh_parts.append(qh.to(torch.int16).cpu().numpy().view(np.uint16))
             sc_parts.append(S_all.reshape(-1).cpu().numpy())
             del W, Q_all, S_all
             torch.cuda.empty_cache()
 
+    if bits == 3:
+        return (
+            np.concatenate(ql_parts).tobytes()
+            + np.concatenate(qh_parts).tobytes()
+            + np.concatenate(sc_parts).tobytes()
+        )
     return (
         np.concatenate(ql_parts).tobytes()
-        + np.concatenate(qh_parts).tobytes()
         + np.concatenate(sc_parts).tobytes()
     )
 
@@ -448,12 +459,12 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-dir", type=Path, default=Path(r"E:\LLM\models\qwen3.5-9b"))
     ap.add_argument("--output", type=Path, default=Path(r"E:\LLM\models\qwen3.5-9b-magatama-q3-rco.mgtm"))
-    ap.add_argument("--profile", choices=["q3-rco", "q4m-rco", "qep-q2m"], default="q3-rco")
+    ap.add_argument("--profile", choices=["q3-rco", "q4m-rco", "qep-q2m", "qep-q2", "qep-q2-all"], default="q3-rco")
     ap.add_argument("--seq-len", type=int, default=48)
-    ap.add_argument("--qep-alpha", type=float, default=-1.0, help="QEP error-propagation alpha (default: 0.5 for qep-q2m, 0.0 otherwise)")
+    ap.add_argument("--qep-alpha", type=float, default=-1.0, help="QEP error-propagation alpha (default: 0.5 for qep-q2*, 0.0 otherwise)")
     ap.add_argument("--model-name", type=str, default=None, help="Override model_name written into metadata JSON")
     args = ap.parse_args()
-    qep_alpha = args.qep_alpha if args.qep_alpha >= 0.0 else (0.5 if args.profile == "qep-q2m" else 0.0)
+    qep_alpha = args.qep_alpha if args.qep_alpha >= 0.0 else (0.5 if args.profile.startswith("qep-q2") else 0.0)
 
     t0 = time.perf_counter()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -708,8 +719,9 @@ def main() -> int:
         X_fin = gemma_rmsnorm(X_hidden, final_norm)
         h_fin, Hinv_fin, _ = build_hessian_inv(X_fin.reshape(-1, hidden_size))
         lm_rec = plan_by_name["lm_head.weight"]
-        print("  [lm_head] running chunked AWM-RCO...", flush=True)
-        lm_payload = quantize_lm_head_rco_chunked(args.model_dir, lm_rec, h_fin, Hinv_fin, bits=3, device=device)
+        lm_bits = 4 if lm_rec["dtype"] == MgtmDtype.Q4_DP4A else (2 if lm_rec["dtype"] == MgtmDtype.Q2_DP4A else 3)
+        print(f"  [lm_head] running chunked AWM-RCO (Q{lm_bits})...", flush=True)
+        lm_payload = quantize_lm_head_rco_chunked(args.model_dir, lm_rec, h_fin, Hinv_fin, bits=lm_bits, device=device)
         write_rec(fout, lm_rec, lm_payload)
         del X_hidden, X_hidden_fp, X_fin, final_norm, h_fin, Hinv_fin
         torch.cuda.empty_cache()

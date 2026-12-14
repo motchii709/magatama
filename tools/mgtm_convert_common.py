@@ -124,7 +124,7 @@ def classify_tensor_profile(
     shape: Tuple[int, ...],
     profile: str,
 ) -> Optional[Tuple[MgtmDtype, MgtmLocation, MgtmTensorRole, int]]:
-    """Unified tensor classifier across `q3`, `q4h`, `q3-rco`, `q4m-rco`, and `qep-q2m` profiles."""
+    """Unified tensor classifier across `q3`, `q4h`, `q3-rco`, `q4m-rco`, `qep-q2m`, `qep-q2`, and `qep-q2-all` profiles."""
     if name.startswith("model.visual.") or ".visual." in name or name.startswith("mtp."):
         return None
     m = LAYER_RE.search(name)
@@ -132,13 +132,20 @@ def classify_tensor_profile(
     if name == "model.language_model.embed_tokens.weight" or name.endswith("embed_tokens.weight"):
         return (MgtmDtype.Q8_0, MgtmLocation.HOST_PINNED, MgtmTensorRole.EMBED_TOKENS, -1)
     if name == "lm_head.weight":
-        lm_dt = MgtmDtype.Q4_DP4A if profile == "q4h" else MgtmDtype.Q3_DP4A
+        if profile == "q4h":
+            lm_dt = MgtmDtype.Q4_DP4A
+        elif profile == "qep-q2-all":
+            lm_dt = MgtmDtype.Q2_DP4A
+        else:
+            lm_dt = MgtmDtype.Q3_DP4A
         return (lm_dt, MgtmLocation.DEVICE_VRAM, MgtmTensorRole.LM_HEAD, -1)
     if len(shape) == 2 and shape[0] >= 1024 and (shape[1] % 128 == 0):
         if profile == "q4h" and (".self_attn." in name or ".linear_attn." in name):
             return (MgtmDtype.Q4_DP4A, MgtmLocation.DEVICE_VRAM, MgtmTensorRole.BODY, layer_idx)
         if profile == "q4m-rco" and ".self_attn." in name:
             return (MgtmDtype.Q4_DP4A, MgtmLocation.DEVICE_VRAM, MgtmTensorRole.BODY, layer_idx)
+        if profile in ("qep-q2", "qep-q2-all"):
+            return (MgtmDtype.Q2_DP4A, MgtmLocation.DEVICE_VRAM, MgtmTensorRole.BODY, layer_idx)
         if profile == "qep-q2m" and (2 <= layer_idx <= 29) and ".mlp." in name:
             return (MgtmDtype.Q2_DP4A, MgtmLocation.DEVICE_VRAM, MgtmTensorRole.BODY, layer_idx)
         return (MgtmDtype.Q3_DP4A, MgtmLocation.DEVICE_VRAM, MgtmTensorRole.BODY, layer_idx)
