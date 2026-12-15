@@ -2569,17 +2569,15 @@ MGTM_API int32_t magatama_model_reset(void* handle) {
     if (m->d_kv_scale_slab && m->kv_scale_slab_bytes > 0) {
         check_ce(cudaMemsetAsync(m->d_kv_scale_slab, 0, m->kv_scale_slab_bytes, m->stream));
     }
-    if (m->dn_pingpong_active && m->d_ssm_backup && m->d_conv_backup) {
-        check_ce(cudaMemsetAsync(m->d_ssm_backup, 0, ssm_bytes, m->stream));
-        check_ce(cudaMemsetAsync(m->d_conv_backup, 0, conv_bytes, m->stream));
-    }
+    // Issue #162: backup ping-pong banks are never read before a snapshot writes them,
+    // and subsequent work on m->stream is stream-ordered after cudaMemsetAsync (no host stall needed).
     m->dn_active_bank = 0;
     m->dn_snapshot_bank = 0;
     m->dn_spec_armed = false;
     m->dn_has_shadow = false;
     m->sample_step = 0;
     sync_dn_ptrs_async(m, 0, 0);
-    check_ce(cudaStreamSynchronize(m->stream));
+    check_ce(cudaGetLastError());
     if (ce != cudaSuccess) {
         std::fprintf(stderr, "[MGTM-RESET] CUDA error: %s\n", cudaGetErrorString(ce));
         cudaGetLastError();
@@ -3413,9 +3411,15 @@ static void record_forward_batch_range(
                     reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_out, M
                 );
             } else {
-                deltanet_conv_silu_batch_kernel<<<8192 / 256, 256, 0, m->stream>>>(
-                    m->d_qkv, L.conv1d_w, m->d_dn_ptrs, lin_idx, raw_qkv_save, 8192, M
-                );
+                if (M == 1) {
+                    deltanet_conv_silu_batch_kernel<<<8192 / 256, 256, 0, m->stream>>>(
+                        m->d_qkv, L.conv1d_w, m->d_dn_ptrs, lin_idx, raw_qkv_save, 8192, 1
+                    );
+                } else {
+                    deltanet_conv_silu_batch_kernel<<<8192 / 16, dim3(16, M), 0, m->stream>>>(
+                        m->d_qkv, L.conv1d_w, m->d_dn_ptrs, lin_idx, raw_qkv_save, 8192, M
+                    );
+                }
                 deltanet_recurrence_gated_norm_batch_kernel<<<32, 512, 0, m->stream>>>(
                     m->d_qkv, m->d_z, m->d_a, m->d_b, L.A_log, L.dt_bias, L.lin_norm, m->d_dn_ptrs, lin_idx,
                     reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_out, M

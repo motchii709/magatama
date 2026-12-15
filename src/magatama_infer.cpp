@@ -424,7 +424,15 @@ struct JsonCursor {
         skip_ws();
         if (p >= end || *p != '"') return false;
         ++p;
-        out.clear();
+        // Issue #166: fast-path unescaped JSON strings with a single assign() instead of byte-by-byte push_back.
+        const char* start = p;
+        while (p < end && *p != '"' && *p != '\\') ++p;
+        if (p < end && *p == '"') {
+            out.assign(start, (size_t)(p - start));
+            ++p;
+            return true;
+        }
+        out.assign(start, (size_t)(p - start));
         while (p < end) {
             char c = *p++;
             if (c == '"') return true;
@@ -669,18 +677,31 @@ public:
                 missing_bytes, unk_token_id);
         }
 
-        // Build integer-ID merge table
+        // Build integer-ID merge table (Issue #166: reuse single scratch string across 248k merges)
         merges.reserve(raw_merges.size() * 2);
+        std::string ab;
+        ab.reserve(128);
         for (size_t rank = 0; rank < raw_merges.size(); ++rank) {
             auto it_a = vocab.find(raw_merges[rank].first);
+            if (it_a == vocab.end()) continue;
             auto it_b = vocab.find(raw_merges[rank].second);
-            if (it_a == vocab.end() || it_b == vocab.end()) continue;
-            std::string ab = raw_merges[rank].first + raw_merges[rank].second;
+            if (it_b == vocab.end()) continue;
+            ab.assign(raw_merges[rank].first);
+            ab.append(raw_merges[rank].second);
             auto it_ab = vocab.find(ab);
             if (it_ab == vocab.end()) continue;
             uint64_t k = pair_key(it_a->second, it_b->second);
-            if (merges.find(k) == merges.end()) {
-                merges.emplace(k, MergeTarget{(int32_t)rank, it_ab->second});
+            merges.emplace(k, MergeTarget{(int32_t)rank, it_ab->second});
+        }
+        // Issue #167: O(1) decode lookup tables (lazy byte decode cache + flat added-token flags)
+        raw_bytes_cache.assign(id_to_token.size(), std::string());
+        raw_bytes_ready.assign(id_to_token.size(), 0);
+        is_special_id.assign(id_to_token.size(), 0);
+        for (const auto& at : added_tokens) {
+            if (at.id >= 0 && (size_t)at.id < id_to_token.size()) {
+                raw_bytes_cache[(size_t)at.id] = at.content;
+                raw_bytes_ready[(size_t)at.id] = 1;
+                if (at.special) is_special_id[(size_t)at.id] = 1;
             }
         }
         return !vocab.empty();
@@ -768,26 +789,35 @@ public:
         return out;
     }
 
-    std::string decode_token_raw_bytes(int32_t id, bool skip_special = false) const {
-        auto it = id_to_added.find(id);
-        if (it != id_to_added.end()) {
-            if (skip_special && it->second.special) return std::string();
-            return it->second.content;
-        }
-        if (id < 0 || (size_t)id >= id_to_token.size()) return std::string();
-        const std::string& tok = id_to_token[(size_t)id];
-        std::string raw;
-        raw.reserve(tok.size());
-        size_t p = 0;
-        while (p < tok.size()) {
-            uint32_t cp = utf8_decode_one(tok, p);
-            if (cp < 512 && cp_to_byte[cp] >= 0) {
-                raw.push_back((char)(unsigned char)cp_to_byte[cp]);
-            } else {
-                utf8_append_cp(raw, cp);
+    mutable std::vector<std::string> raw_bytes_cache;
+    mutable std::vector<uint8_t> raw_bytes_ready;
+    std::vector<uint8_t> is_special_id;
+
+    const std::string& decode_token_raw_bytes_ref(int32_t id, bool skip_special = false) const {
+        static const std::string kEmpty;
+        if (id < 0 || (size_t)id >= id_to_token.size()) return kEmpty;
+        const size_t uid = (size_t)id;
+        if (skip_special && is_special_id[uid]) return kEmpty;
+        if (!raw_bytes_ready[uid]) {
+            const std::string& tok = id_to_token[uid];
+            std::string& raw = raw_bytes_cache[uid];
+            raw.reserve(tok.size());
+            size_t p = 0;
+            while (p < tok.size()) {
+                uint32_t cp = utf8_decode_one(tok, p);
+                if (cp < 512 && cp_to_byte[cp] >= 0) {
+                    raw.push_back((char)(unsigned char)cp_to_byte[cp]);
+                } else {
+                    utf8_append_cp(raw, cp);
+                }
             }
+            raw_bytes_ready[uid] = 1;
         }
-        return raw;
+        return raw_bytes_cache[uid];
+    }
+
+    std::string decode_token_raw_bytes(int32_t id, bool skip_special = false) const {
+        return decode_token_raw_bytes_ref(id, skip_special);
     }
 
     std::string decode(const std::vector<int32_t>& ids, bool skip_special = false) const {
@@ -800,7 +830,7 @@ public:
     // surrogates, and >U+10FFFF; replaces invalid bytes with U+FFFD while buffering
     // incomplete multi-byte sequences until complete.
     std::string decode_streaming(int32_t id, std::string& pending, bool skip_special = false) const {
-        pending += decode_token_raw_bytes(id, skip_special);
+        pending += decode_token_raw_bytes_ref(id, skip_special);
         std::string ready;
         ready.reserve(pending.size());
         size_t i = 0;

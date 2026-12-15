@@ -207,6 +207,8 @@ __global__ void fp16_matvec_ab_batch_kernel(
     }
 }
 
+// Issue #178: Parallelize 4-tap conv1d + SiLU over (channel, t) with 512 blocks when M > 1.
+// Launch with <<<channels/256, 256>>> for M==1, or <<<channels/16, dim3(16, M)>>> for 1 < M <= 16.
 __global__ void deltanet_conv_silu_batch_kernel(
     float* __restrict__ qkv,           // [M, 8192]
     const half* __restrict__ conv_w,   // [8192, 4]
@@ -216,30 +218,47 @@ __global__ void deltanet_conv_silu_batch_kernel(
     int channels,
     int M
 ) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= channels) return;
+    const int lc = threadIdx.x;
+    const int t  = threadIdx.y;
+    const int c  = blockIdx.x * blockDim.x + lc;
+    if (c >= channels || t >= M) return;
     const size_t layer_off = (size_t)lin_idx * ((size_t)channels * 4);
     float*       st_in  = d_dn_ptrs[2] + layer_off + (size_t)c * 4;
     float*       st_out = d_dn_ptrs[3] + layer_off + (size_t)c * 4;
-    const bool ckpt_m0  = (M > 1 && st_in != st_out);
-    float s0 = st_in[0], s1 = st_in[1], s2 = st_in[2], s3 = st_in[3];
     const half* cw = conv_w + c * 4;
     const float w0 = __half2float(__ldg(cw + 0));
     const float w1 = __half2float(__ldg(cw + 1));
     const float w2 = __half2float(__ldg(cw + 2));
     const float w3 = __half2float(__ldg(cw + 3));
-    for (int t = 0; t < M; ++t) {
-        s0 = s1; s1 = s2; s2 = s3;
-        s3 = qkv[t * channels + c];
-        if (raw_qkv_save) raw_qkv_save[t * channels + c] = s3;
-        float v = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
-        qkv[t * channels + c] = v / (1.0f + expf(-v));
-        if (t == 0 && ckpt_m0) {
-            // Issue #70: Zero-replay per-position checkpointing (m=0 is always accepted)
-            st_in[0] = s0; st_in[1] = s1; st_in[2] = s2; st_in[3] = s3;
-        }
+    if (M == 1) {
+        const float s0 = st_in[1], s1 = st_in[2], s2 = st_in[3];
+        const float s3 = qkv[c];
+        if (raw_qkv_save) raw_qkv_save[c] = s3;
+        const float v = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
+        qkv[c] = v / (1.0f + expf(-v));
+        st_out[0] = s0; st_out[1] = s1; st_out[2] = s2; st_out[3] = s3;
+        return;
     }
-    st_out[0] = s0; st_out[1] = s1; st_out[2] = s2; st_out[3] = s3;
+    __shared__ float sh_qkv[16][16];
+    const float raw_val = qkv[(size_t)t * channels + c];
+    sh_qkv[t][lc] = raw_val;
+    if (raw_qkv_save) raw_qkv_save[(size_t)t * channels + c] = raw_val;
+    __syncthreads();
+    const float s0 = (t >= 3) ? sh_qkv[t - 3][lc] : st_in[t + 1];
+    const float s1 = (t >= 2) ? sh_qkv[t - 2][lc] : st_in[t + 2];
+    const float s2 = (t >= 1) ? sh_qkv[t - 1][lc] : st_in[3];
+    const float s3 = raw_val;
+    const float v = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
+    qkv[(size_t)t * channels + c] = v / (1.0f + expf(-v));
+    const bool ckpt_m0 = (st_in != st_out);
+    // Ensure t=0..2 have finished reading st_in before t=0 checkpoints st_in or t=M-1 writes st_out.
+    __syncthreads();
+    if (t == 0 && ckpt_m0) {
+        st_in[0] = s0; st_in[1] = s1; st_in[2] = s2; st_in[3] = s3;
+    }
+    if (t == M - 1) {
+        st_out[0] = s0; st_out[1] = s1; st_out[2] = s2; st_out[3] = s3;
+    }
 }
 
 // Fast DeltaNet-only rollback kernels (bit-exact FP32; reads untouched ping-pong snapshot -> writes active bank)
