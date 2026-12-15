@@ -66,34 +66,42 @@ def quantize_odd_grid_np(w: np.ndarray, bits: int, group_size: int) -> Tuple[np.
 
 
 def pack_q2_sm75(q: np.ndarray, scales: np.ndarray) -> Tuple[bytes, bytes]:
-    """Pack Q2_SM75 (G=64): 4x 2-bit values per byte -> uint8[N, K/4], scales float16[N, K/64]."""
+    """Pack Q2_DP4A canonical SoA layout (G=64): 16x 2-bit values per uint32 word (Issue #144)."""
     N, K = q.shape
     assert K % 64 == 0
-    q4 = q.reshape(N, K // 4, 4)
-    packed = (q4[:, :, 0] | (q4[:, :, 1] << 2) | (q4[:, :, 2] << 4) | (q4[:, :, 3] << 6)).astype(np.uint8)
-    return packed.tobytes(), scales.astype(np.float16).tobytes()
+    q16 = q.reshape(-1, 4, 4).astype(np.uint32)
+    words = np.zeros(q16.shape[0], dtype=np.uint32)
+    for sub in range(4):
+        for lane in range(4):
+            words |= (q16[:, sub, lane] & 0x3) << (lane * 8 + sub * 2)
+    return words.tobytes(), np.ascontiguousarray(scales, dtype=np.float16).tobytes()
 
 
 def pack_q3_sm75(q: np.ndarray, scales: np.ndarray) -> Tuple[bytes, bytes, bytes]:
-    """Pack Q3_SM75 (G=128): low 2 bits in qlo[N, K/4], high 1 bit in qhi[N, K/8], scales float16[N, K/128]."""
+    """Pack Q3_DP4A canonical SoA layout (G=128): 16x low2 in uint32 + 16x high1 in uint16 (Issue #144)."""
     N, K = q.shape
     assert K % 128 == 0
-    qlo_vals = (q & 0x3).reshape(N, K // 4, 4)
-    qlo = (qlo_vals[:, :, 0] | (qlo_vals[:, :, 1] << 2) | (qlo_vals[:, :, 2] << 4) | (qlo_vals[:, :, 3] << 6)).astype(np.uint8)
-    qhi_vals = ((q >> 2) & 0x1).reshape(N, K // 8, 8)
-    qhi = np.zeros((N, K // 8), dtype=np.uint8)
-    for b in range(8):
-        qhi |= (qhi_vals[:, :, b] << b).astype(np.uint8)
-    return qlo.tobytes(), qhi.tobytes(), scales.astype(np.float16).tobytes()
+    q16 = q.reshape(-1, 4, 4).astype(np.uint32)
+    ql = np.zeros(q16.shape[0], dtype=np.uint32)
+    qh = np.zeros(q16.shape[0], dtype=np.uint16)
+    for sub in range(4):
+        for lane in range(4):
+            v = q16[:, sub, lane]
+            ql |= (v & 0x3) << (lane * 8 + sub * 2)
+            qh |= (((v >> 2) & 0x1) << (sub * 4 + lane)).astype(np.uint16)
+    return ql.tobytes(), qh.tobytes(), np.ascontiguousarray(scales, dtype=np.float16).tobytes()
 
 
 def pack_q4_sm75(q: np.ndarray, scales: np.ndarray) -> Tuple[bytes, bytes]:
-    """Pack Q4_SM75 (G=128): 2x 4-bit values per byte -> uint8[N, K/2], scales float16[N, K/128]."""
+    """Pack Q4_DP4A canonical SoA layout (G=128): 8x 4-bit values per uint32 word (Issue #144)."""
     N, K = q.shape
     assert K % 128 == 0
-    q2 = q.reshape(N, K // 2, 2)
-    packed = (q2[:, :, 0] | (q2[:, :, 1] << 4)).astype(np.uint8)
-    return packed.tobytes(), scales.astype(np.float16).tobytes()
+    q8 = q.reshape(-1, 2, 4).astype(np.uint32)
+    words = np.zeros(q8.shape[0], dtype=np.uint32)
+    for sub in range(2):
+        for lane in range(4):
+            words |= (q8[:, sub, lane] & 0xF) << (lane * 8 + sub * 4)
+    return words.tobytes(), np.ascontiguousarray(scales, dtype=np.float16).tobytes()
 
 
 # ---------------------------------------------------------------------------

@@ -1632,6 +1632,8 @@ int main(int argc, char** argv) {
             int32_t max_ctx = 4096;
             int32_t mtp_saved_kv_pos = 0;
             int32_t last_draft_count = 0;
+            int32_t last_draft_token = -1;
+            int32_t last_draft_pos = 0;
         } rt{handle, mtp_handle, dflash_handle, eagle3_handle, max_ctx, 0, 0};
 
         magatama::TargetCallbacks target_cb;
@@ -1680,6 +1682,7 @@ int main(int argc, char** argv) {
                 int32_t k_eff = (std::min)(req.max_draft_tokens, rem);
                 if (k_eff <= 0) { out->count = 0; out->has_margins = false; out->draft_ms = 0.0f; return 0; }
                 r->last_draft_count = k_eff;
+                r->last_draft_pos = req.pos;
                 float dms = 0.0f;
                 int32_t err = magatama_eagle3_draft(
                     r->target, r->eagle3,
@@ -1687,6 +1690,7 @@ int main(int argc, char** argv) {
                     out->tokens, out->margins, &dms
                 );
                 if (err != 0) return err;
+                r->last_draft_token = out->tokens[k_eff - 1];
                 out->count = k_eff;
                 out->has_margins = true;
                 out->draft_ms = dms;
@@ -1696,6 +1700,18 @@ int main(int argc, char** argv) {
                 auto* r = static_cast<SpecRuntime*>(ud);
                 int32_t adv = (n_emitted < r->last_draft_count) ? n_emitted : r->last_draft_count;
                 magatama_eagle3_sync_kv_pos(r->eagle3, r->mtp_saved_kv_pos + adv);
+                // Issue #136: On full accept (n_emitted == K+1), ingest the final accepted draft token
+                // into the drafter KV cache so context never permanently lags target by 1 token.
+                if (n_emitted > r->last_draft_count && r->last_draft_count > 0 && r->last_draft_token >= 0 &&
+                    r->mtp_saved_kv_pos + r->last_draft_count + 1 < r->max_ctx) {
+                    int32_t dummy_tok = 0;
+                    float dummy_ms = 0.0f;
+                    magatama_eagle3_draft(
+                        r->target, r->eagle3,
+                        r->last_draft_token, r->last_draft_pos + r->last_draft_count,
+                        r->last_draft_count - 1, 1, &dummy_tok, nullptr, &dummy_ms
+                    );
+                }
             };
             mtp_cb.draft_tree = [](void* ud, int32_t last_tok, int32_t p, int32_t tap_row,
                                    magatama::SpecTree* tree, float* out_ms) -> int32_t {
@@ -1722,6 +1738,7 @@ int main(int argc, char** argv) {
                 int32_t k_eff = (std::min)(req.max_draft_tokens, rem);
                 if (k_eff <= 0) { out->count = 0; out->has_margins = false; out->draft_ms = 0.0f; return 0; }
                 r->last_draft_count = k_eff;
+                r->last_draft_pos = req.pos;
                 float dms = 0.0f;
                 int32_t err = magatama_mtp_draft(
                     r->target, r->mtp,
@@ -1729,6 +1746,7 @@ int main(int argc, char** argv) {
                     out->tokens, out->margins, &dms
                 );
                 if (err != 0) return err;
+                r->last_draft_token = out->tokens[k_eff - 1];
                 out->count = k_eff;
                 out->has_margins = true;
                 out->draft_ms = dms;
@@ -1738,6 +1756,18 @@ int main(int argc, char** argv) {
                 auto* r = static_cast<SpecRuntime*>(ud);
                 int32_t adv = (n_emitted < r->last_draft_count) ? n_emitted : r->last_draft_count;
                 magatama_mtp_sync_kv_pos(r->mtp, r->mtp_saved_kv_pos + adv);
+                // Issue #136: On full accept (n_emitted == K+1), ingest the final accepted draft token
+                // into the MTP KV cache so context never permanently lags target by 1 token.
+                if (n_emitted > r->last_draft_count && r->last_draft_count > 0 && r->last_draft_token >= 0 &&
+                    r->mtp_saved_kv_pos + r->last_draft_count + 1 < r->max_ctx) {
+                    int32_t dummy_tok = 0;
+                    float dummy_ms = 0.0f;
+                    magatama_mtp_draft(
+                        r->target, r->mtp,
+                        r->last_draft_token, r->last_draft_pos + r->last_draft_count,
+                        r->last_draft_count - 1, 1, &dummy_tok, nullptr, &dummy_ms
+                    );
+                }
             };
         }
 

@@ -546,11 +546,12 @@ __global__ void eagle3_map_d2t_kernel(
     int32_t* __restrict__ d_tok,
     const int32_t* __restrict__ d2t,
     int draft_vocab_size,
-    int target_vocab_size
+    int target_vocab_size,
+    int d2t_absolute = 0
 ) {
     int32_t d_id = *d_tok;
     if (d_id >= 0 && d_id < draft_vocab_size) {
-        int32_t mapped = d_id + d2t[d_id];
+        int32_t mapped = d2t_absolute ? d2t[d_id] : (d_id + d2t[d_id]);
         if (mapped >= 0 && mapped < target_vocab_size) {
             *d_tok = mapped;
         }
@@ -764,7 +765,8 @@ __global__ void eagle3_logits_top2_kernel(
     const int32_t* __restrict__ d2t,
     int draft_vocab_size,
     int target_vocab_size,
-    int32_t* __restrict__ out_top2
+    int32_t* __restrict__ out_top2,
+    int d2t_absolute = 0
 ) {
     const int tid = threadIdx.x;
     __shared__ float sv1[256];
@@ -812,11 +814,11 @@ __global__ void eagle3_logits_top2_kernel(
         int32_t t1 = si2[0];
         if (d2t && draft_vocab_size > 0) {
             if (t0 >= 0 && t0 < draft_vocab_size) {
-                int32_t m0 = t0 + d2t[t0];
+                int32_t m0 = d2t_absolute ? d2t[t0] : (t0 + d2t[t0]);
                 if (m0 >= 0 && m0 < target_vocab_size) t0 = m0;
             }
             if (t1 >= 0 && t1 < draft_vocab_size) {
-                int32_t m1 = t1 + d2t[t1];
+                int32_t m1 = d2t_absolute ? d2t[t1] : (t1 + d2t[t1]);
                 if (m1 >= 0 && m1 < target_vocab_size) t1 = m1;
             }
         }

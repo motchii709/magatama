@@ -54,6 +54,7 @@ struct Eagle3Drafter {
     const half* norm = nullptr;                  // [draft_hidden]
     QuantLinear lm_head;                         // optional [draft_vocab_size, draft_hidden]
     const int32_t* d_d2t = nullptr;              // optional [draft_vocab_size]
+    int d2t_absolute = 0;                        // Issue #139: 0=offset (d_id + d2t[d_id]), 1=absolute (d2t[d_id])
 
     // 1-layer Q8_64 KV cache
     int8_t* d_kv_slab = nullptr;
@@ -321,6 +322,19 @@ MGTM_API int32_t magatama_eagle3_load(
         return -5;
     }
     if (hdr.tensor_count == 0 || hdr.tensor_count > 512) { std::fclose(fp); return -6; }
+    // Issue #139: Validate file & section bounds before allocating buffers.
+    if (mgtm_fseek64(fp, 0, SEEK_END) != 0) { std::fclose(fp); return -6; }
+    const int64_t actual_sz = mgtm_ftell64(fp);
+    const uint64_t file_size = (actual_sz > 0) ? static_cast<uint64_t>(actual_sz) : 0ULL;
+    const uint64_t dir_bytes = static_cast<uint64_t>(hdr.tensor_count) * sizeof(MgtmTensorDescRaw);
+    if (file_size < sizeof(MgtmHeaderRaw) || hdr.meta_size > (64ULL << 20) || hdr.strtab_size > (64ULL << 20) ||
+        !mgtm_range_in_file(hdr.meta_offset, hdr.meta_size, file_size) ||
+        !mgtm_range_in_file(hdr.dir_offset, dir_bytes, file_size) ||
+        !mgtm_range_in_file(hdr.strtab_offset, hdr.strtab_size, file_size) ||
+        !mgtm_range_in_file(hdr.vram_offset, hdr.vram_size, file_size)) {
+        std::fclose(fp);
+        return -6;
+    }
 
     // Read meta_json
     std::string meta_json;
@@ -341,8 +355,9 @@ MGTM_API int32_t magatama_eagle3_load(
     }
 
     std::vector<char> strtab(hdr.strtab_size + 1, 0);
-    if (mgtm_fseek64(fp, hdr.strtab_offset, SEEK_SET) != 0 ||
-        std::fread(strtab.data(), 1, hdr.strtab_size, fp) != hdr.strtab_size) {
+    if (hdr.strtab_size > 0 &&
+        (mgtm_fseek64(fp, hdr.strtab_offset, SEEK_SET) != 0 ||
+         std::fread(strtab.data(), 1, hdr.strtab_size, fp) != hdr.strtab_size)) {
         std::fclose(fp);
         return -8;
     }
@@ -360,6 +375,17 @@ MGTM_API int32_t magatama_eagle3_load(
     e3_parse_json_float(meta_json, "rms_eps", e3->rms_eps);
     e3_parse_json_bool(meta_json, "gemma_norm", e3->gemma_norm);
     e3_parse_tap_layers(meta_json, e3->tap_layers);
+    if (meta_json.find("\"d2t_mode\":\"absolute\"") != std::string::npos ||
+        meta_json.find("\"d2t_mode\": \"absolute\"") != std::string::npos) {
+        e3->d2t_absolute = 1;
+    }
+    for (int t = 0; t < 3; ++t) {
+        if (e3->tap_layers[t] < 0 || e3->tap_layers[t] >= Qwen35Model::NUM_LAYERS) {
+            std::fclose(fp);
+            magatama_eagle3_free(e3);
+            return -21;
+        }
+    }
 
     cudaSetDevice(e3->device_id);
 
@@ -530,7 +556,7 @@ MGTM_API int32_t magatama_eagle3_load(
     // Resolve tensors
     for (uint32_t i = 0; i < hdr.tensor_count; ++i) {
         const auto& d = descs[i];
-        if (d.name_offset + d.name_len > hdr.strtab_size) continue;
+        if (d.name_offset > hdr.strtab_size || d.name_len > hdr.strtab_size - d.name_offset) continue;
         std::string name(strtab.data() + d.name_offset, d.name_len);
         if (d.data_offset < hdr.vram_offset || d.data_offset >= hdr.vram_offset + hdr.vram_size) continue;
         const uint8_t* ptr = e3->d_vram_slab + (d.data_offset - hdr.vram_offset);
@@ -603,7 +629,8 @@ MGTM_API int32_t magatama_eagle3_load(
     e3->num_kv_heads = e3->k_proj.N / e3->head_dim;
     if (e3->num_q_heads <= 0 || e3->num_kv_heads <= 0 ||
         (e3->num_q_heads % e3->num_kv_heads) != 0 ||
-        e3->q_proj.N > 8192 || e3->k_proj.N > 1024 || e3->inter_size > target->inter) {
+        e3->q_proj.N > 8192 || e3->k_proj.N > 1024 ||
+        e3->inter_size <= 0 || (e3->inter_size % 256) != 0 || e3->inter_size > target->inter) {
         magatama_eagle3_free(e3);
         return -19;
     }
@@ -679,12 +706,12 @@ MGTM_API int32_t magatama_eagle3_draft(
     if (tap_row_idx < 0 || tap_row_idx >= Qwen35Model::MAX_BATCH) return -5;
     if (e3->kv_len + num_drafts > e3->max_ctx) return -6;
 
-    // Resolve 3-layer hidden tap pointers
+    // Resolve 3-layer hidden tap pointers (Issue #139: fail explicitly on unconfigured tap slot)
     const float* d_h[3] = { nullptr, nullptr, nullptr };
     for (int t = 0; t < 3; ++t) {
         int lid = e3->tap_layers[t];
         int slot = (lid >= 0 && lid < Qwen35Model::NUM_LAYERS) ? target->tap_layer_to_slot[lid] : -1;
-        if (slot < 0) slot = t;
+        if (slot < 0) return -4;
         d_h[t] = target->d_tap_buf + ((size_t)slot * Qwen35Model::MAX_BATCH + (size_t)tap_row_idx) * (size_t)target->hidden;
     }
 
@@ -720,10 +747,14 @@ MGTM_API int32_t magatama_eagle3_draft(
             emb_in = e3->d_emb;
         }
 
-        // 2. Dual RMSNorm + Concat(norm(emb), norm(hid)) -> [2 * draft_hidden] -> Q/K/V
+        // 2. Dual RMSNorm + Concat(norm(emb), norm(hid)) -> [2 * draft_hidden] -> Q/K/V (Issue #139 mixed-group requant)
+        const int g_k = (e3->k_proj.dtype == 10) ? 64 : 128;
+        const int g_v = (e3->v_proj.dtype == 10) ? 64 : 128;
         launch_e3_dual_norm_concat_quant(target, e3, emb_in, e3->d_hid, g_q);
         launch_linear_prequant(target, e3->q_proj, target->d_qkv);
+        if (g_k != g_q) launch_e3_dual_norm_concat_quant(target, e3, emb_in, e3->d_hid, g_k);
         launch_linear_prequant(target, e3->k_proj, target->d_k);
+        if (g_v != g_k) launch_e3_dual_norm_concat_quant(target, e3, emb_in, e3->d_hid, g_v);
         launch_linear_prequant(target, e3->v_proj, target->d_v);
 
         // 3. Optional QK-Norm + RoPE + Q8_64 KV store + 1-warp/head online-softmax Attention
@@ -750,9 +781,14 @@ MGTM_API int32_t magatama_eagle3_draft(
         }
         launch_linear_prequant(target, e3->o_proj, target->d_proj);
 
-        // 4. Residual add + Post-Attn RMSNorm + SwiGLU MLP
-        launch_e3_rmsnorm_quant(target, e3, e3->d_hid, target->d_proj, e3->post_attn_layernorm, nullptr, g_mlp);
+        // 4. Residual add + Post-Attn RMSNorm + SwiGLU MLP (Issue #139 mixed-group requant)
+        const bool up_diff = (e3->up_proj.dtype != e3->gate_proj.dtype);
+        launch_e3_rmsnorm_quant(target, e3, e3->d_hid, target->d_proj, e3->post_attn_layernorm,
+                                up_diff ? target->d_norm : nullptr, g_mlp);
         launch_linear_prequant(target, e3->gate_proj, target->d_mlp_gate);
+        if (up_diff) {
+            quantize_x(target, target->d_norm, e3->draft_hidden, (e3->up_proj.dtype == 10) ? 64 : 128);
+        }
         launch_linear_prequant(target, e3->up_proj, target->d_mlp_up);
         eagle3_swiglu_quant_kernel<<<e3->inter_size / 256, 256, 0, stream>>>(
             target->d_mlp_gate, target->d_mlp_up,
@@ -774,10 +810,10 @@ MGTM_API int32_t magatama_eagle3_draft(
             );
         }
 
-        // 6. Map draft vocab ID -> target vocab ID via d2t offset table
+        // 6. Map draft vocab ID -> target vocab ID via d2t table
         if (e3->draft_vocab_size > 0 && e3->d_d2t) {
             eagle3_map_d2t_kernel<<<1, 1, 0, stream>>>(
-                target->d_next_tok, e3->d_d2t, e3->draft_vocab_size, Qwen35Model::VOCAB
+                target->d_next_tok, e3->d_d2t, e3->draft_vocab_size, Qwen35Model::VOCAB, e3->d2t_absolute
             );
         }
         cudaMemcpyAsync(target->h_tok_pinned, target->d_next_tok, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
@@ -919,7 +955,7 @@ MGTM_API int32_t magatama_eagle3_draft_tree(
     for (int t = 0; t < 3; ++t) {
         int lid = e3->tap_layers[t];
         int slot = (lid >= 0 && lid < Qwen35Model::NUM_LAYERS) ? target->tap_layer_to_slot[lid] : -1;
-        if (slot < 0) slot = t;
+        if (slot < 0) return -4;
         d_h[t] = target->d_tap_buf + ((size_t)slot * Qwen35Model::MAX_BATCH + (size_t)tap_row_idx) * (size_t)target->hidden;
     }
 
@@ -948,9 +984,13 @@ MGTM_API int32_t magatama_eagle3_draft_tree(
             emb_in = e3->d_emb;
         }
 
+        const int g_k = (e3->k_proj.dtype == 10) ? 64 : 128;
+        const int g_v = (e3->v_proj.dtype == 10) ? 64 : 128;
         launch_e3_dual_norm_concat_quant(target, e3, emb_in, e3->d_hid, g_q);
         launch_linear_prequant(target, e3->q_proj, target->d_qkv);
+        if (g_k != g_q) launch_e3_dual_norm_concat_quant(target, e3, emb_in, e3->d_hid, g_k);
         launch_linear_prequant(target, e3->k_proj, target->d_k);
+        if (g_v != g_k) launch_e3_dual_norm_concat_quant(target, e3, emb_in, e3->d_hid, g_v);
         launch_linear_prequant(target, e3->v_proj, target->d_v);
 
         eagle3_qk_rope_cache_kernel<<<e3->num_q_heads + e3->num_kv_heads, e3->head_dim, 0, stream>>>(
@@ -978,8 +1018,13 @@ MGTM_API int32_t magatama_eagle3_draft_tree(
         }
         launch_linear_prequant(target, e3->o_proj, target->d_proj);
 
-        launch_e3_rmsnorm_quant(target, e3, e3->d_hid, target->d_proj, e3->post_attn_layernorm, nullptr, g_mlp);
+        const bool up_diff = (e3->up_proj.dtype != e3->gate_proj.dtype);
+        launch_e3_rmsnorm_quant(target, e3, e3->d_hid, target->d_proj, e3->post_attn_layernorm,
+                                up_diff ? target->d_norm : nullptr, g_mlp);
         launch_linear_prequant(target, e3->gate_proj, target->d_mlp_gate);
+        if (up_diff) {
+            quantize_x(target, target->d_norm, e3->draft_hidden, (e3->up_proj.dtype == 10) ? 64 : 128);
+        }
         launch_linear_prequant(target, e3->up_proj, target->d_mlp_up);
         eagle3_swiglu_quant_kernel<<<e3->inter_size / 256, 256, 0, stream>>>(
             target->d_mlp_gate, target->d_mlp_up,
@@ -992,14 +1037,14 @@ MGTM_API int32_t magatama_eagle3_draft_tree(
         if (is_top2) {
             launch_linear_prequant(target, lm, target->d_logits);
             eagle3_logits_top2_kernel<<<1, 256, 0, stream>>>(
-                target->d_logits, vocab_n, e3->d_d2t, e3->draft_vocab_size, Qwen35Model::VOCAB, target->d_next_tok
+                target->d_logits, vocab_n, e3->d_d2t, e3->draft_vocab_size, Qwen35Model::VOCAB, target->d_next_tok, e3->d2t_absolute
             );
             cudaMemcpyAsync(target->h_tok_pinned, target->d_next_tok, 2 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
         } else {
             launch_linear_prequant_m_argmax(target, lm, target->d_x_q8, target->d_x_s, target->d_next_tok, 1);
             if (e3->draft_vocab_size > 0 && e3->d_d2t) {
                 eagle3_map_d2t_kernel<<<1, 1, 0, stream>>>(
-                    target->d_next_tok, e3->d_d2t, e3->draft_vocab_size, Qwen35Model::VOCAB
+                    target->d_next_tok, e3->d_d2t, e3->draft_vocab_size, Qwen35Model::VOCAB, e3->d2t_absolute
                 );
             }
             cudaMemcpyAsync(target->h_tok_pinned, target->d_next_tok, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);

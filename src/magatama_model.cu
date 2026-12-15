@@ -2082,6 +2082,37 @@ MGTM_API int32_t magatama_model_load_on_device(
                 std::fclose(fp); return -18;
             }
         }
+        // Issue #145: Optional Stage 3 full-file SHA-256 verification (MAGATAMA_VERIFY_SHA=full or 1).
+        const char* verify_sha = std::getenv("MAGATAMA_VERIFY_SHA");
+        bool want_full_sha = verify_sha && (verify_sha[0] == '1' || std::strcmp(verify_sha, "full") == 0);
+        bool has_file_sha = false;
+        for (int i = 0; i < 32; ++i) { if (hdr.file_sha256[i] != 0) { has_file_sha = true; break; } }
+        if (want_full_sha && has_file_sha) {
+            MgtmSha256 fsha;
+            fsha.init();
+            std::vector<uint8_t> sbuf(4 * 1024 * 1024);
+            mgtm_fseek64(fp, 0, SEEK_SET);
+            uint64_t fpos = 0;
+            while (fpos < hdr.file_size) {
+                size_t want = static_cast<size_t>(std::min<uint64_t>(sbuf.size(), hdr.file_size - fpos));
+                if (std::fread(sbuf.data(), 1, want, fp) != want) {
+                    std::fprintf(stderr, "[MGTM-LOAD] Stage 3 SHA-256 read error at offset %llu\n", (unsigned long long)fpos);
+                    std::fclose(fp); return -18;
+                }
+                if (fpos == 0 && want >= 176) {
+                    // file_sha256 lives at [144..176) and is zeroed during Stage 3 hashing.
+                    std::memset(sbuf.data() + 144, 0, 32);
+                }
+                fsha.update(sbuf.data(), want);
+                fpos += want;
+            }
+            uint8_t fdigest[32];
+            fsha.final(fdigest);
+            if (std::memcmp(fdigest, hdr.file_sha256, 32) != 0) {
+                std::fprintf(stderr, "[MGTM-LOAD] Stage 3 file_sha256 mismatch (payload corrupted)\n");
+                std::fclose(fp); return -18;
+            }
+        }
     }
 
     // Validate every tensor descriptor before touching GPU/host memory (Issue #12)

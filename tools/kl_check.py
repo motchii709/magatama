@@ -42,9 +42,9 @@ DTYPE_THRESHOLDS: Dict[str, Tuple[float, float, float]] = {
     "FP16":    (0.9990, 0.9990, 0.02),
     "BF16":    (0.9990, 0.9990, 0.03),
     "Q8_0":    (0.9990, 0.9990, 0.03),
-    "Q4_DP4A": (0.9850, 0.9850, 0.20),
-    "Q3_DP4A": (0.9500, 0.9500, 0.35),
-    "Q2_DP4A": (0.8500, 0.8500, 0.58),
+    "Q4_DP4A": (0.9900, 0.9900, 0.16),
+    "Q3_DP4A": (0.9700, 0.9700, 0.28),
+    "Q2_DP4A": (0.9200, 0.9200, 0.42),
 }
 
 
@@ -301,6 +301,7 @@ def run_real_check(
     device_str: str,
     max_per_dtype: int,
     verify_file_sha: bool = True,
+    max_lm_kl: float = 0.50,
 ) -> int:
     import torch
     from safetensors import safe_open
@@ -449,8 +450,8 @@ def run_real_check(
             f"KL={lm_head_report['kl']:.6f} | Top-1={lm_head_report['top1']*100:.2f}% | Top-5={lm_head_report['top5']*100:.2f}%",
             flush=True,
         )
-        if not math.isfinite(lm_head_report["kl"]) or lm_head_report["kl"] > 2.5:
-            violations.append(f"LM_HEAD KL={lm_head_report['kl']:.4f} exceeds limit 2.5")
+        if not math.isfinite(lm_head_report["kl"]) or lm_head_report["kl"] > max_lm_kl:
+            violations.append(f"LM_HEAD KL={lm_head_report['kl']:.4f} exceeds limit {max_lm_kl:.3f}")
 
     if violations:
         print(f"\n[GATE 4 FAIL] {len(violations)} violation(s) detected:", file=sys.stderr, flush=True)
@@ -470,14 +471,15 @@ def main() -> int:
     ap.add_argument("--bf16-dir", type=Path)
     ap.add_argument("--mgtm", type=Path)
     ap.add_argument("--device", default="cuda")
-    ap.add_argument("--max-per-dtype", type=int, default=16, help="Max tensors per dtype (0=all)")
+    ap.add_argument("--max-per-dtype", type=int, default=0, help="Max tensors per dtype (default: 0=all)")
+    ap.add_argument("--max-lm-kl", type=float, default=0.50, help="Max allowed LM_HEAD KL divergence in nats (default: 0.50)")
     ap.add_argument("--skip-file-sha", action="store_true", help="Skip Stage 3 full-file SHA-256 (still checks Stage 1 & Stage 2)")
     args = ap.parse_args()
     if args.self_test:
         return run_self_test()
     if not args.bf16_dir or not args.mgtm:
         ap.error("--bf16-dir and --mgtm are required unless --self-test is set")
-    return run_real_check(args.bf16_dir, args.mgtm, args.device, args.max_per_dtype, verify_file_sha=not args.skip_file_sha)
+    return run_real_check(args.bf16_dir, args.mgtm, args.device, args.max_per_dtype, verify_file_sha=not args.skip_file_sha, max_lm_kl=args.max_lm_kl)
 
 
 if __name__ == "__main__":

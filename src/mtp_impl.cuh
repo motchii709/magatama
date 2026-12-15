@@ -405,9 +405,9 @@ MGTM_API int32_t magatama_mtp_draft(
     if (tap_row_idx < 0 || tap_row_idx >= Qwen35Model::MAX_BATCH) return -5;
     if (mtp->kv_len + num_drafts > mtp->max_ctx) return -6;
 
-    // Resolve hidden-state tap pointer (prefer layer 31 slot, fallback to slot 0)
+    // Resolve hidden-state tap pointer (Issue #139: require layer 31 tap slot to be configured)
     int slot = target->tap_layer_to_slot[Qwen35Model::NUM_LAYERS - 1];
-    if (slot < 0) slot = 0;
+    if (slot < 0) return -4;
     const float* d_hid0 = target->d_tap_buf
         + ((size_t)slot * Qwen35Model::MAX_BATCH + (size_t)tap_row_idx) * (size_t)target->hidden;
 
