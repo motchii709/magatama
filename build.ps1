@@ -50,13 +50,16 @@ foreach ($arch in $ArchList) {
 $GencodeFlags.Add("-gencode=arch=compute_$MaxSmNum,code=compute_$MaxSmNum")
 
 function Invoke-PtxasSpillGate {
-    param([Parameter(Mandatory)][string]$LogPath, [switch]$AllowStack)
+    param([Parameter(Mandatory)][string]$LogPath, [switch]$AllowStack, [string[]]$ExpectArchs = @())
     $GateScript = Join-Path $RootDir "tools\check_ptxas_spill.py"
     $PyArgs = @($GateScript)
     if ($AllowStack) { $PyArgs += "--allow-stack-frame" }
+    if ($ExpectArchs.Count -gt 0) { $PyArgs += @("--expect-archs", ($ExpectArchs -join ",")) }
     $PyArgs += $LogPath
-    & python @PyArgs
-    return ($LASTEXITCODE -eq 0)
+    $out = & python @PyArgs
+    $ok  = ($LASTEXITCODE -eq 0)
+    $out | ForEach-Object { Write-Host $_ }
+    return $ok
 }
 
 $Sources = New-Object System.Collections.Generic.List[string]
@@ -81,7 +84,7 @@ $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
 & $Nvcc @NvccArgs 2>&1 | Tee-Object -FilePath $PtxLog
 $rc = $LASTEXITCODE; $ErrorActionPreference = $prev
 if ($rc -ne 0) { throw "[magatama] nvcc failed ($rc)" }
-if (-not (Invoke-PtxasSpillGate -LogPath $PtxLog -AllowStack:$AllowStackFrame)) { Remove-Item -Force -ErrorAction SilentlyContinue $DllOut; exit 1 }
+if (-not (Invoke-PtxasSpillGate -LogPath $PtxLog -AllowStack:$AllowStackFrame -ExpectArchs $ArchList)) { Remove-Item -Force -ErrorAction SilentlyContinue $DllOut; exit 1 }
 
 if ($BuildBench) {
     $BenchCu = Join-Path $RootDir "tests\bench_dp4a_v4.cu"
@@ -93,7 +96,7 @@ if ($BuildBench) {
     & $Nvcc @BenchArgs 2>&1 | Tee-Object -FilePath $BenchLog
     $rc = $LASTEXITCODE; $ErrorActionPreference = $prev
     if ($rc -ne 0) { throw "[magatama] bench nvcc failed ($rc)" }
-    if (-not (Invoke-PtxasSpillGate -LogPath $BenchLog -AllowStack:$AllowStackFrame)) { Remove-Item -Force -ErrorAction SilentlyContinue $BenchOut; exit 1 }
+    if (-not (Invoke-PtxasSpillGate -LogPath $BenchLog -AllowStack:$AllowStackFrame -ExpectArchs $ArchList)) { Remove-Item -Force -ErrorAction SilentlyContinue $BenchOut; exit 1 }
 }
 
 $InferCpp = Join-Path $RootDir "src\magatama_infer.cpp"

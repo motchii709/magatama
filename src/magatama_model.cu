@@ -680,15 +680,21 @@ __global__ void fp16_matvec_ab_kernel(
     const int row = blockIdx.x;
     if (row >= N) return;
     const int lane = threadIdx.x;
-    const half* wa_row = Wa + (size_t)row * K;
-    const half* wb_row = Wb + (size_t)row * K;
+    const int K2 = K >> 1;
+    const half2*  wa2 = reinterpret_cast<const half2*>(Wa + (size_t)row * K);
+    const half2*  wb2 = reinterpret_cast<const half2*>(Wb + (size_t)row * K);
+    const float2* x2  = reinterpret_cast<const float2*>(x);
     float acc_a = 0.0f;
     float acc_b = 0.0f;
     #pragma unroll 4
-    for (int k = lane; k < K; k += 32) {
-        float xv = __ldg(x + k);
-        acc_a = fmaf(__half2float(__ldg(wa_row + k)), xv, acc_a);
-        acc_b = fmaf(__half2float(__ldg(wb_row + k)), xv, acc_b);
+    for (int k = lane; k < K2; k += 32) {
+        const float2 xv = __ldg(x2 + k);
+        const float2 a2 = __half22float2(__ldg(wa2 + k));
+        const float2 b2 = __half22float2(__ldg(wb2 + k));
+        acc_a = fmaf(a2.x, xv.x, acc_a);
+        acc_a = fmaf(a2.y, xv.y, acc_a);
+        acc_b = fmaf(b2.x, xv.x, acc_b);
+        acc_b = fmaf(b2.y, xv.y, acc_b);
     }
     acc_a = warp_reduce_sum(acc_a);
     acc_b = warp_reduce_sum(acc_b);
@@ -708,19 +714,19 @@ __global__ void deltanet_conv_silu_kernel(
 ) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
-    const size_t layer_off = (size_t)lin_idx * ((size_t)channels * 4);
-    const float* st_in  = d_dn_ptrs[2] + layer_off + (size_t)c * 4;
-    float*       st_out = d_dn_ptrs[3] + layer_off + (size_t)c * 4;
-    float s0 = st_in[1];
-    float s1 = st_in[2];
-    float s2 = st_in[3];
-    float s3 = qkv[c];
-    st_out[0] = s0; st_out[1] = s1; st_out[2] = s2; st_out[3] = s3;
-    const half* cw = conv_w + c * 4;
-    float v = s0 * __half2float(__ldg(cw + 0))
-            + s1 * __half2float(__ldg(cw + 1))
-            + s2 * __half2float(__ldg(cw + 2))
-            + s3 * __half2float(__ldg(cw + 3));
+    const size_t layer_off4 = (size_t)lin_idx * (size_t)channels;
+    const float4* st_in4  = reinterpret_cast<const float4*>(d_dn_ptrs[2]) + layer_off4;
+    float4*       st_out4 = reinterpret_cast<float4*>(d_dn_ptrs[3]) + layer_off4;
+    const float4 st = st_in4[c];
+    const float s0 = st.y;
+    const float s1 = st.z;
+    const float s2 = st.w;
+    const float s3 = qkv[c];
+    st_out4[c] = make_float4(s0, s1, s2, s3);
+    const half2* cw2 = reinterpret_cast<const half2*>(conv_w) + (size_t)c * 2;
+    const float2 w01 = __half22float2(__ldg(cw2 + 0));
+    const float2 w23 = __half22float2(__ldg(cw2 + 1));
+    float v = fmaf(s0, w01.x, fmaf(s1, w01.y, fmaf(s2, w23.x, s3 * w23.y)));
     qkv[c] = v / (1.0f + expf(-v));
 }
 
@@ -862,7 +868,8 @@ void deltanet_recurrence_tile_kernel(
 
     __shared__ float sq[128];
     __shared__ float sk[128];
-    __shared__ float s_part[4][32];       // 512 B partial reductions across 4 warps
+    __shared__ float s_part[4][32];       // 512 B partial reductions for v_pred
+    __shared__ float s_part_out[4][32];   // 512 B partial reductions for out_j (Issue #130: avoids WAR hazard)
     __shared__ float sbuf_q[4];
     __shared__ float sbuf_k[4];
 
@@ -926,11 +933,11 @@ void deltanet_recurrence_tile_kernel(
         Sh_out[(i_begin + k) * 128 + j] = s_new;
         oj = fmaf(s_new, sq[i_begin + k], oj);
     }
-    s_part[warp][lane] = oj;
+    s_part_out[warp][lane] = oj;
     __syncthreads();
 
     if (warp == 0) {
-        out_buf[h * 128 + j] = s_part[0][lane] + s_part[1][lane] + s_part[2][lane] + s_part[3][lane];
+        out_buf[h * 128 + j] = s_part_out[0][lane] + s_part_out[1][lane] + s_part_out[2][lane] + s_part_out[3][lane];
     }
 }
 

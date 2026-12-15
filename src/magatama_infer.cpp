@@ -1778,6 +1778,10 @@ int main(int argc, char** argv) {
     int32_t cur_tok = first_tok;
     magatama::SpecStats spec_stats{};
     bool used_spec = (spec_mode != magatama::SpecMode::BASELINE);
+    if (used_spec && temperature > 0.0f) {
+        std::fprintf(stderr, "[WARN] Speculative decoding requires greedy sampling (temp=0); falling back to BASELINE for reproducible temp=%.3f.\n", temperature);
+        used_spec = false;
+    }
 
     auto t_dec0 = Clock::now();
     if (!used_spec) {
@@ -1837,15 +1841,18 @@ int main(int argc, char** argv) {
             mtp_cb.draft_block = [](void* ud, const magatama::DraftRequest& req, magatama::DraftOutput* out) -> int32_t {
                 auto* r = static_cast<SpecRuntime*>(ud);
                 r->mtp_saved_kv_pos = magatama_eagle3_get_kv_pos(r->eagle3);
-                r->last_draft_count = req.max_draft_tokens;
+                int32_t rem = (std::min)(r->max_ctx - req.pos - 1, r->max_ctx - r->mtp_saved_kv_pos - 1);
+                int32_t k_eff = (std::min)(req.max_draft_tokens, rem);
+                if (k_eff <= 0) { out->count = 0; out->has_margins = false; out->draft_ms = 0.0f; return 0; }
+                r->last_draft_count = k_eff;
                 float dms = 0.0f;
                 int32_t err = magatama_eagle3_draft(
                     r->target, r->eagle3,
-                    req.last_token, req.pos, req.tap_row_idx, req.max_draft_tokens,
+                    req.last_token, req.pos, req.tap_row_idx, k_eff,
                     out->tokens, out->margins, &dms
                 );
                 if (err != 0) return err;
-                out->count = req.max_draft_tokens;
+                out->count = k_eff;
                 out->has_margins = true;
                 out->draft_ms = dms;
                 return 0;
@@ -1876,15 +1883,18 @@ int main(int argc, char** argv) {
             mtp_cb.draft_block = [](void* ud, const magatama::DraftRequest& req, magatama::DraftOutput* out) -> int32_t {
                 auto* r = static_cast<SpecRuntime*>(ud);
                 r->mtp_saved_kv_pos = magatama_mtp_get_kv_pos(r->mtp);
-                r->last_draft_count = req.max_draft_tokens;
+                int32_t rem = (std::min)(r->max_ctx - req.pos - 1, r->max_ctx - r->mtp_saved_kv_pos - 1);
+                int32_t k_eff = (std::min)(req.max_draft_tokens, rem);
+                if (k_eff <= 0) { out->count = 0; out->has_margins = false; out->draft_ms = 0.0f; return 0; }
+                r->last_draft_count = k_eff;
                 float dms = 0.0f;
                 int32_t err = magatama_mtp_draft(
                     r->target, r->mtp,
-                    req.last_token, req.pos, req.tap_row_idx, req.max_draft_tokens,
+                    req.last_token, req.pos, req.tap_row_idx, k_eff,
                     out->tokens, out->margins, &dms
                 );
                 if (err != 0) return err;
-                out->count = req.max_draft_tokens;
+                out->count = k_eff;
                 out->has_margins = true;
                 out->draft_ms = dms;
                 return 0;
@@ -1912,7 +1922,7 @@ int main(int argc, char** argv) {
                 if (req.pos + bs > r->max_ctx) {
                     if (req.pos + 8 <= r->max_ctx) bs = 8;
                     else if (req.pos + 4 <= r->max_ctx) bs = 4;
-                    else return -1;
+                    else { out->count = 0; out->has_margins = false; out->draft_ms = 0.0f; return 0; }
                 }
                 int32_t err = magatama_dflash_crop_kv(r->dflash, req.pos);
                 if (err != 0) return err;

@@ -21,10 +21,16 @@ def _read_log_text(log_path: Path) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
-def audit_log(log_path: Path, allow_stack: bool = False) -> int:
+def audit_log(log_path: Path, allow_stack: bool = False, expect_archs: list[str] | None = None) -> int:
+    try:
+        text = _read_log_text(log_path)
+    except OSError as exc:
+        print(f"[CI GATE FAIL] {log_path}: Cannot read log ({exc}).", file=sys.stderr)
+        return 1
+
     records = []
     current = None
-    for line in _read_log_text(log_path).splitlines():
+    for line in text.splitlines():
         m = RE_ENTRY.search(line)
         if m:
             current = {
@@ -35,6 +41,7 @@ def audit_log(log_path: Path, allow_stack: bool = False) -> int:
                 "stack": 0,
                 "spill_stores": 0,
                 "spill_loads": 0,
+                "seen_resource_record": False,
             }
             records.append(current)
             continue
@@ -45,16 +52,38 @@ def audit_log(log_path: Path, allow_stack: bool = False) -> int:
             current["stack"] = int(m.group(1))
             current["spill_stores"] = int(m.group(2))
             current["spill_loads"] = int(m.group(3))
+            current["seen_resource_record"] = True
             continue
         m = RE_REGS.search(line)
         if m:
             current["regs"] = int(m.group(1))
             if m.group(2):
                 current["smem"] = int(m.group(2))
+            current["seen_resource_record"] = True
 
     if not records:
         print(f"[CI GATE FAIL] {log_path}: No ptxas entry functions found.", file=sys.stderr)
         return 1
+
+    unaudited = [r for r in records if not r["seen_resource_record"]]
+    if unaudited:
+        print(
+            f"[CI GATE FAIL] {log_path}: {len(unaudited)}/{len(records)} kernel(s) missing ptxas resource/spill lines.",
+            file=sys.stderr,
+        )
+        for u in unaudited[:10]:
+            print(f"  UNAUDITED arch={u['arch']} kernel={u['kernel']}", file=sys.stderr)
+        return 1
+
+    if expect_archs:
+        seen_archs = {r["arch"] for r in records}
+        missing = [a for a in expect_archs if a not in seen_archs]
+        if missing:
+            print(
+                f"[CI GATE FAIL] {log_path}: Missing expected arch(s): {', '.join(missing)} (seen: {', '.join(sorted(seen_archs))}).",
+                file=sys.stderr,
+            )
+            return 1
 
     violations = [
         r for r in records
@@ -77,10 +106,16 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Enforce 0-byte ptxas register spill gate.")
     ap.add_argument("logs", nargs="+", type=Path)
     ap.add_argument("--allow-stack-frame", action="store_true")
+    ap.add_argument(
+        "--expect-archs",
+        default="",
+        help="Comma-separated list of sm_XX architectures that must all appear in the ptxas log.",
+    )
     args = ap.parse_args()
+    expect_archs = [a.strip() for a in args.expect_archs.split(",") if a.strip()]
     rc = 0
     for log_path in args.logs:
-        rc |= audit_log(log_path, allow_stack=args.allow_stack_frame)
+        rc |= audit_log(log_path, allow_stack=args.allow_stack_frame, expect_archs=expect_archs)
     return rc
 
 

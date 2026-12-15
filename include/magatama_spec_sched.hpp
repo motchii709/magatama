@@ -164,6 +164,25 @@ inline TargetCallbacks make_target_callbacks(
     return cb;
 }
 
+template <typename StepFn, typename StepBatchFn, typename SnapFn, typename RestoreFn, typename RollbackFn>
+inline TargetCallbacks make_target_callbacks(
+    void* handle,
+    StepFn step_fn,
+    StepBatchFn step_batch_fn,
+    SnapFn snapshot_fn,
+    RestoreFn restore_fn,
+    RollbackFn rollback_fn
+) {
+    TargetCallbacks cb;
+    cb.handle            = handle;
+    cb.step              = step_fn;
+    cb.step_batch        = step_batch_fn;
+    cb.snapshot_state    = snapshot_fn;
+    cb.restore_state     = restore_fn;
+    cb.rollback_deltanet = rollback_fn;
+    return cb;
+}
+
 // ----------------------------------------------------------------------------
 // Abstract Drafter Interface (Works identically for MTP, DFlash, and DFly)
 // ----------------------------------------------------------------------------
