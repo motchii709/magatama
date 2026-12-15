@@ -929,9 +929,26 @@ public:
             }
             const int32_t req_k = (std::max)(0, (std::min)(draft_max_m - 1, active_drafter->max_k));
 
+        // Issue #135: Helper to keep all stateful drafters (especially DFlash KV) synchronized
+        // across suffix-assist rounds, baseline fallbacks, and EOS-truncated commits.
+        auto notify_commit = [&](int32_t c_acc, int32_t c_committed, int32_t c_next_tok,
+                                 int32_t c_new_pos, int32_t c_tap_row, int32_t c_tap_m,
+                                 const DrafterCallbacks* skip_drafter = nullptr) {
+            const DrafterCallbacks* list[3] = { &mtp_, &dflash_, &suffix_ };
+            for (const DrafterCallbacks* d : list) {
+                if (!d || d == skip_drafter || !d->on_commit) continue;
+                // Only notify non-active drafters if they are non-AR (e.g. DFlash context KV)
+                // or if this is the active drafter itself.
+                if (d == active_drafter || !d->is_autoregressive) {
+                    d->on_commit(d->user_data, c_acc, c_committed, c_next_tok, c_new_pos, c_tap_row, c_tap_m);
+                }
+            }
+        };
+
             if (req_k <= 0) {
                 const int32_t rc = run_baseline_step(&rep);
                 if (rc != 0) return rc;
+                notify_commit(0, 1, last_token_, pos_, tap_row_idx_, tap_batch_m_);
                 const double wall_ms = elapsed_ms(round_t0, Clock::now());
                 record_round_stats(rep, wall_ms, 0, false);
                 if (out_report) *out_report = rep;
@@ -950,6 +967,7 @@ public:
             if (draft_rc != 0 || draft.count <= 0) {
                 const int32_t rc = run_baseline_step(&rep);
                 if (rc != 0) return rc;
+                notify_commit(0, 1, last_token_, pos_, tap_row_idx_, tap_batch_m_);
                 const double wall_ms = elapsed_ms(round_t0, Clock::now());
                 record_round_stats(rep, wall_ms, 0, draft.early_stopped);
                 if (out_report) *out_report = rep;
@@ -991,6 +1009,9 @@ public:
                     tap_row_idx_,
                     tap_batch_m_
                 );
+            }
+            if (dflash_.on_commit && active_drafter != &dflash_) {
+                dflash_.on_commit(dflash_.user_data, 0, 1, last_token_, pos_, tap_row_idx_, tap_batch_m_);
             }
             const double wall_ms = elapsed_ms(round_t0, Clock::now());
             record_round_stats(rep, wall_ms, 0, draft.early_stopped);
@@ -1186,12 +1207,24 @@ public:
         rep.tap_row_idx = tap_row_idx_;
         rep.tap_batch_m = tap_batch_m_;
 
-        // Notify drafter of committed state & tap row
+        // Notify active drafter and non-AR stateful drafters (e.g. DFlash KV during suffix-assist)
+        // of committed state & tap row using actual committed count `n_emit` (Issue #135).
         if (!committed_notified && active_drafter->on_commit) {
             active_drafter->on_commit(
                 active_drafter->user_data,
                 n_acc,
-                rep.n_emitted,
+                n_emit,
+                last_token_,
+                pos_,
+                tap_row_idx_,
+                tap_batch_m_
+            );
+        }
+        if (!committed_notified && dflash_.on_commit && active_drafter != &dflash_) {
+            dflash_.on_commit(
+                dflash_.user_data,
+                n_acc,
+                n_emit,
                 last_token_,
                 pos_,
                 tap_row_idx_,

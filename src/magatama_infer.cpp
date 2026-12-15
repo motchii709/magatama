@@ -834,6 +834,28 @@ public:
         return ready;
     }
 
+    // Drain a trailing incomplete UTF-8 sequence at end-of-stream as U+FFFD so JSON/stdout
+    // never contains a truncated multi-byte character (Issue #133).
+    std::string flush_pending_utf8(const std::string& pending) const {
+        std::string out;
+        size_t i = 0;
+        while (i < pending.size()) {
+            unsigned char c = (unsigned char)pending[i];
+            if (c < 0x80) { out.push_back((char)c); i += 1; continue; }
+            size_t need = 0;
+            if ((c & 0xE0) == 0xC0) need = 2;
+            else if ((c & 0xF0) == 0xE0) need = 3;
+            else if ((c & 0xF8) == 0xF0) need = 4;
+            else { utf8_append_cp(out, 0xFFFD); i += 1; continue; }
+            if (i + need > pending.size()) { utf8_append_cp(out, 0xFFFD); break; }
+            size_t next_i = i;
+            uint32_t cp = utf8_decode_one(pending, next_i);
+            utf8_append_cp(out, cp);
+            i = next_i;
+        }
+        return out;
+    }
+
 private:
     // O(L log L) BPE merge using doubly-linked list + min-heap (Issue #13)
     void encode_piece(const std::string& piece, std::vector<int32_t>& out) const {
@@ -994,7 +1016,7 @@ static void print_usage(const char* prog) {
         "  --tokenizer <path>     Path to HuggingFace tokenizer.json\n"
         "  --prompt <text>        Input prompt text (UTF-8)\n"
         "  --prompt-file <path>   Read UTF-8 prompt from file\n"
-        "  --system <text>        Optional system prompt for --chat / --interactive\n"
+        "  --system <text>        Optional system prompt for --chat / --interactive / --serve\n"
         "  --max-tokens <N>       Max generated tokens (default: 128)\n"
         "  --max-ctx <C>          Max context length (default: 4096)\n"
         "  --device <N>           CUDA device index (default: MAGATAMA_DEVICE env or 0)\n"
@@ -1558,7 +1580,8 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (!pending.empty()) {
-                    std::fwrite(pending.data(), 1, pending.size(), stdout);
+                    std::string tail = tokenizer.flush_pending_utf8(pending);
+                    std::fwrite(tail.data(), 1, tail.size(), stdout);
                     std::fflush(stdout);
                 }
             });
@@ -1920,6 +1943,7 @@ int main(int argc, char** argv) {
         size_t slash = model_name.find_last_of("/\\");
         if (slash != std::string::npos) model_name = model_name.substr(slash + 1);
         uint64_t req_counter = 0;
+        std::vector<int32_t> fed_ids;  // Issue #150: tokens materialized in KV + DeltaNet state for prefix reuse
 
         int srv_rc = magatama::http::HttpServer::serve(serve_host, serve_port,
             [&](const magatama::http::HttpRequest& req, const magatama::http::SocketWriter& writer) {
@@ -1954,13 +1978,32 @@ int main(int argc, char** argv) {
                     return;
                 }
 
-                // Reset state and configure per-request sampling (Issues #127, #152)
-                int32_t reset_rc = magatama_model_reset(handle);
-                if (reset_rc != 0) {
-                    writer.send_json(500, "Internal Server Error", "{\"error\":{\"message\":\"Model state reset failed\"}}");
+                // Encode first so a rejected prompt never clobbers cached model state.
+                std::string chat_str = magatama::http::format_qwen_chat_prompt(creq.messages, no_think, system_prompt);
+                std::vector<int32_t> ids = tok.encode(chat_str);
+                int32_t req_max_tok = (creq.max_tokens > 0) ? creq.max_tokens : max_tokens;
+                if (ids.empty() || (int32_t)ids.size() + 1 >= max_ctx) {
+                    writer.send_json(400, "Bad Request", "{\"error\":{\"message\":\"Prompt exceeds max_ctx\"}}");
                     return;
                 }
-                reset_drafters();
+
+                const bool req_use_spec = (spec_mode != magatama::SpecMode::BASELINE && creq.temperature <= 0.0f);
+                // Issue #150: DeltaNet is recurrent and cannot be rolled back, so reuse KV + DeltaNet state
+                // only when the whole cached sequence is a strict prefix of this prompt (non-drafter path).
+                const bool reuse = !req_use_spec && !dflash_handle && !mtp_handle && !eagle3_handle &&
+                                   !fed_ids.empty() && fed_ids.size() < ids.size() &&
+                                   std::equal(fed_ids.begin(), fed_ids.end(), ids.begin());
+                if (!reuse) {
+                    fed_ids.clear();
+                    int32_t reset_rc = magatama_model_reset(handle);
+                    if (reset_rc != 0) {
+                        writer.send_json(500, "Internal Server Error", "{\"error\":{\"message\":\"Model state reset failed\"}}");
+                        return;
+                    }
+                    reset_drafters();
+                }
+
+                // Configure per-request sampling (Issues #127, #152)
                 MgtmSamplingParams sp{};
                 sp.temperature = (creq.temperature > 0.0f) ? creq.temperature : 0.0f;
                 sp.top_p       = creq.top_p;
@@ -1974,21 +2017,17 @@ int main(int argc, char** argv) {
                     return;
                 }
 
-                std::string chat_str = magatama::http::format_qwen_chat_prompt(creq.messages, no_think, system_prompt);
-                std::vector<int32_t> ids = tok.encode(chat_str);
-                int32_t req_max_tok = (creq.max_tokens > 0) ? creq.max_tokens : max_tokens;
-                if (ids.empty() || (int32_t)ids.size() + 1 >= max_ctx) {
-                    writer.send_json(400, "Bad Request", "{\"error\":{\"message\":\"Prompt exceeds max_ctx\"}}");
-                    return;
-                }
-
-                int32_t cur_pos = 0;
+                // Prefill only tokens not already materialized by prefix reuse.
+                int32_t cur_pos = reuse ? (int32_t)fed_ids.size() : 0;
                 int32_t next_tok = -1;
-                int32_t err = run_prefill_ids(ids, cur_pos, next_tok, nullptr);
+                std::vector<int32_t> suffix(ids.begin() + (reuse ? (ptrdiff_t)fed_ids.size() : 0), ids.end());
+                int32_t err = run_prefill_ids(suffix, cur_pos, next_tok, nullptr);
                 if (err != 0) {
+                    fed_ids.clear();
                     writer.send_json(500, "Internal Server Error", "{\"error\":{\"message\":\"Prefill failed\"}}");
                     return;
                 }
+                fed_ids.insert(fed_ids.end(), suffix.begin(), suffix.end());
 
                 std::string comp_id = "chatcmpl-mgtm-" + std::to_string(++req_counter);
                 int64_t created = (int64_t)std::time(nullptr);
@@ -1997,7 +2036,6 @@ int main(int argc, char** argv) {
                 std::string finish_reason = "length";
                 int32_t comp_tokens = 0;
                 bool client_gone = false;
-                const bool req_use_spec = (spec_mode != magatama::SpecMode::BASELINE && creq.temperature <= 0.0f);
 
                 if (creq.stream) {
                     if (!writer.begin_sse()) return;
@@ -2029,12 +2067,14 @@ int main(int argc, char** argv) {
                     if (emit_serve_token(next_tok) && comp_tokens < req_max_tok && cur_pos < max_ctx) {
                         if (req_use_spec) {
                             gen_err = run_spec_decode(next_tok, cur_pos, req_max_tok - comp_tokens, ids, emit_serve_token, nullptr, nullptr);
+                            fed_ids.clear(); // speculative verify may advance state past early-stopped stream tokens
                         } else {
                             while (comp_tokens < req_max_tok && cur_pos < max_ctx) {
                                 int32_t step_tok = -1;
                                 float ms = 0.0f;
                                 gen_err = magatama_model_step(handle, next_tok, cur_pos, 1, &step_tok, &ms);
                                 if (gen_err != 0) break;
+                                fed_ids.push_back(next_tok);
                                 cur_pos++;
                                 next_tok = step_tok;
                                 if (!emit_serve_token(next_tok)) break;
@@ -2042,9 +2082,12 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
+                if (gen_err != 0 || (int32_t)fed_ids.size() != cur_pos) {
+                    fed_ids.clear();
+                }
                 // Issue #133: replace incomplete trailing UTF-8 bytes with U+FFFD instead of emitting invalid UTF-8 JSON
                 if (!pending.empty() && !client_gone) {
-                    std::string safe_tail = "\xEF\xBF\xBD";
+                    std::string safe_tail = tok.flush_pending_utf8(pending);
                     pending.clear();
                     if (creq.stream) {
                         if (!writer.send_str(magatama::http::build_sse_chunk(comp_id, creq.model, created, safe_tail, ""))) {
