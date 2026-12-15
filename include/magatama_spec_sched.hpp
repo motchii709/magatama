@@ -101,6 +101,21 @@ struct TargetCallbacks {
         float* out_step_ms
     )> step_batch;
 
+    // Issue #111: Optional fused CUDA Graph verify + GPU accept packet callback.
+    // Returns n_accepted, n_emitted, hit_eos, and emitted_tokens[0..n_emitted-1] computed directly on GPU.
+    std::function<int32_t(
+        void* handle,
+        const int32_t* token_ids,
+        int32_t M,
+        int32_t pos0,
+        int32_t eos_token,
+        int32_t* out_n_accepted,
+        int32_t* out_n_emitted,
+        int32_t* out_hit_eos,
+        int32_t* out_emitted_tokens,
+        float* out_step_ms
+    )> verify_batch;
+
     std::function<int32_t(void* handle)> snapshot_state;
     std::function<int32_t(void* handle)> restore_state;
     // Optional 0.6 ms bit-exact DeltaNet-only rollback (replaces restore_state + full-model replay)
@@ -1016,48 +1031,81 @@ public:
         };
 
         // 3) Batched target forward pass with compute_logits = 1
+        //    Issue #111: Prefer GPU-fused verify_batch when available (computes accept/EOS on GPU inside CUDA Graph)
         float batch_ms = 0.0f;
-        const auto ver_t0 = Clock::now();
-        const int32_t ver_rc = target_.step_batch(
-            target_.handle,
-            verify_in,
-            M,
-            pos_,
-            1, // compute_logits = 1
-            target_out,
-            &batch_ms
-        );
-        const auto ver_t1 = Clock::now();
-        if (ver_rc != 0) return fail_after_snapshot(ver_rc);
-
-        rep.verify_ms = (batch_ms > 0.0f)
-            ? static_cast<double>(batch_ms)
-            : elapsed_ms(ver_t0, ver_t1);
-        rep.verify_m = M;
-        rep.drafter_used = active_drafter->kind;
-
-        // 4) Compare target_out[i] vs draft.tokens[i] for i = 0 .. K-1
         int32_t n_acc = 0;
-        while (n_acc < K && target_out[n_acc] == draft.tokens[n_acc]) {
-            ++n_acc;
-        }
+        int32_t n_emit = 1;
+        const auto ver_t0 = Clock::now();
+        if (target_.verify_batch) {
+            int32_t gpu_n_emit = 0;
+            int32_t gpu_hit_eos = 0;
+            const int32_t ver_rc = target_.verify_batch(
+                target_.handle,
+                verify_in,
+                M,
+                pos_,
+                cfg_.eos_token,
+                &n_acc,
+                &gpu_n_emit,
+                &gpu_hit_eos,
+                rep.emitted_tokens,
+                &batch_ms
+            );
+            const auto ver_t1 = Clock::now();
+            if (ver_rc != 0) return fail_after_snapshot(ver_rc);
 
-        // Emitted tokens: d[0..n_acc-1] + bonus/correction target_out[n_acc]
-        const int32_t n_emit = n_acc + 1;
-        for (int32_t i = 0; i < n_acc; ++i) {
-            rep.emitted_tokens[i] = draft.tokens[i];
-        }
-        rep.emitted_tokens[n_acc] = target_out[n_acc];
-        rep.n_accepted = n_acc;
-        rep.n_emitted  = n_emit;
+            rep.verify_ms = (batch_ms > 0.0f)
+                ? static_cast<double>(batch_ms)
+                : elapsed_ms(ver_t0, ver_t1);
+            rep.verify_m = M;
+            rep.drafter_used = active_drafter->kind;
 
-        // EOS check within emitted tokens (computed before on_commit so n_emitted is final)
-        if (cfg_.eos_token >= 0) {
-            for (int32_t i = 0; i < rep.n_emitted; ++i) {
-                if (rep.emitted_tokens[i] == cfg_.eos_token) {
-                    rep.n_emitted = i + 1;
-                    rep.hit_eos = true;
-                    break;
+            n_emit = n_acc + 1;
+            target_out[n_acc] = rep.emitted_tokens[n_acc];
+            rep.n_accepted = n_acc;
+            rep.n_emitted  = gpu_n_emit;
+            rep.hit_eos    = (gpu_hit_eos != 0);
+        } else {
+            const int32_t ver_rc = target_.step_batch(
+                target_.handle,
+                verify_in,
+                M,
+                pos_,
+                1, // compute_logits = 1
+                target_out,
+                &batch_ms
+            );
+            const auto ver_t1 = Clock::now();
+            if (ver_rc != 0) return fail_after_snapshot(ver_rc);
+
+            rep.verify_ms = (batch_ms > 0.0f)
+                ? static_cast<double>(batch_ms)
+                : elapsed_ms(ver_t0, ver_t1);
+            rep.verify_m = M;
+            rep.drafter_used = active_drafter->kind;
+
+            // 4) Compare target_out[i] vs draft.tokens[i] for i = 0 .. K-1
+            while (n_acc < K && target_out[n_acc] == draft.tokens[n_acc]) {
+                ++n_acc;
+            }
+
+            // Emitted tokens: d[0..n_acc-1] + bonus/correction target_out[n_acc]
+            n_emit = n_acc + 1;
+            for (int32_t i = 0; i < n_acc; ++i) {
+                rep.emitted_tokens[i] = draft.tokens[i];
+            }
+            rep.emitted_tokens[n_acc] = target_out[n_acc];
+            rep.n_accepted = n_acc;
+            rep.n_emitted  = n_emit;
+
+            // EOS check within emitted tokens (computed before on_commit so n_emitted is final)
+            if (cfg_.eos_token >= 0) {
+                for (int32_t i = 0; i < rep.n_emitted; ++i) {
+                    if (rep.emitted_tokens[i] == cfg_.eos_token) {
+                        rep.n_emitted = i + 1;
+                        rep.hit_eos = true;
+                        break;
+                    }
                 }
             }
         }

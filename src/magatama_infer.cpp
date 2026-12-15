@@ -13,6 +13,7 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -20,8 +21,10 @@
 #include <ctime>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <queue>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -1508,6 +1511,68 @@ int main(int argc, char** argv) {
         if (eagle3_handle) magatama_eagle3_sync_kv_pos(eagle3_handle, 0);
     };
 
+    // Issue #111: Dedicated background detokenize + stdout printer thread so Windows console/pipe I/O
+    // never stalls GPU dispatch between decode/verify steps.
+    struct AsyncTokenPrinter {
+        const ByteLevelBPETokenizer& tokenizer;
+        std::mutex mu;
+        std::condition_variable cv;
+        std::vector<int32_t> ring;
+        bool done = false;
+        std::thread worker;
+
+        explicit AsyncTokenPrinter(const ByteLevelBPETokenizer& t) : tokenizer(t) {
+            ring.reserve(64);
+            worker = std::thread([this]() {
+                std::string pending;
+                std::vector<int32_t> batch;
+                batch.reserve(64);
+                for (;;) {
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv.wait(lk, [&]() { return !ring.empty() || done; });
+                        if (ring.empty() && done) break;
+                        batch.swap(ring);
+                    }
+                    std::string out_chunk;
+                    for (int32_t tid : batch) {
+                        std::string s = tokenizer.decode_streaming(tid, pending, true);
+                        if (!s.empty()) out_chunk += s;
+                    }
+                    batch.clear();
+                    if (!out_chunk.empty()) {
+                        std::fwrite(out_chunk.data(), 1, out_chunk.size(), stdout);
+                        std::fflush(stdout);
+                    }
+                }
+                if (!pending.empty()) {
+                    std::fwrite(pending.data(), 1, pending.size(), stdout);
+                    std::fflush(stdout);
+                }
+            });
+        }
+
+        void push(int32_t tok_id) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                ring.push_back(tok_id);
+            }
+            cv.notify_one();
+        }
+
+        void finish() {
+            if (!worker.joinable()) return;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                done = true;
+            }
+            cv.notify_one();
+            worker.join();
+        }
+
+        ~AsyncTokenPrinter() { finish(); }
+    };
+
     // Issue #92: Shared SpeculativeScheduler decode helper used by Batch, REPL, and --serve
     auto run_spec_decode = [&](int32_t first_token,
                                int32_t& pos_io,
@@ -1537,6 +1602,23 @@ int main(int argc, char** argv) {
         target_cb.step_batch = [&](void* h, const int32_t* token_ids, int32_t M, int32_t pos0,
                                    int32_t compute_logits, int32_t* out_next_tokens, float* out_step_ms) -> int32_t {
             return magatama_model_step_batch(h, token_ids, M, pos0, compute_logits, out_next_tokens, out_step_ms);
+        };
+        target_cb.verify_batch = [](void* h, const int32_t* token_ids, int32_t M, int32_t pos0,
+                                    int32_t eos_tok, int32_t* out_n_acc, int32_t* out_n_emit,
+                                    int32_t* out_hit_eos, int32_t* out_emitted, float* out_step_ms) -> int32_t {
+            MgtmVerifyPacket pkt{};
+            int32_t err = magatama_model_verify_batch(h, token_ids, M, pos0, eos_tok, &pkt, out_step_ms);
+            if (err != 0) return err;
+            if (out_n_acc)   *out_n_acc   = pkt.n_accepted;
+            if (out_n_emit)  *out_n_emit  = pkt.n_emitted;
+            if (out_hit_eos) *out_hit_eos = pkt.hit_eos;
+            if (out_emitted) {
+                const int32_t copy_n = pkt.n_accepted + 1;
+                for (int32_t i = 0; i < copy_n && i < 16; ++i) {
+                    out_emitted[i] = pkt.emitted_tokens[i];
+                }
+            }
+            return 0;
         };
         target_cb.snapshot_state    = magatama_model_snapshot_state;
         target_cb.restore_state     = magatama_model_restore_state;
@@ -1773,44 +1855,43 @@ int main(int argc, char** argv) {
             }
             repl_history.insert(repl_history.end(), turn_ids.begin(), turn_ids.end());
 
-            std::string pending;
             int32_t gen_n = 0;
             auto t0 = Clock::now();
-            if (!is_eos(next_tok) && gen_n < max_tokens && repl_pos < max_ctx) {
-                std::string s = tok.decode_streaming(next_tok, pending, true);
-                if (!s.empty()) { std::fwrite(s.data(), 1, s.size(), stdout); std::fflush(stdout); }
-                repl_history.push_back(next_tok);
-                gen_n++;
-                if (gen_n < max_tokens && repl_pos < max_ctx) {
-                    if (repl_use_spec) {
-                        rc = run_spec_decode(next_tok, repl_pos, max_tokens - gen_n, repl_history,
-                            [&](int32_t tok_id) -> bool {
-                                repl_history.push_back(tok_id);
-                                if (is_eos(tok_id)) return false;
-                                std::string piece = tok.decode_streaming(tok_id, pending, true);
-                                if (!piece.empty()) { std::fwrite(piece.data(), 1, piece.size(), stdout); std::fflush(stdout); }
+            {
+                AsyncTokenPrinter printer(tok);
+                if (!is_eos(next_tok) && gen_n < max_tokens && repl_pos < max_ctx) {
+                    printer.push(next_tok);
+                    repl_history.push_back(next_tok);
+                    gen_n++;
+                    if (gen_n < max_tokens && repl_pos < max_ctx) {
+                        if (repl_use_spec) {
+                            rc = run_spec_decode(next_tok, repl_pos, max_tokens - gen_n, repl_history,
+                                [&](int32_t tok_id) -> bool {
+                                    repl_history.push_back(tok_id);
+                                    if (is_eos(tok_id)) return false;
+                                    printer.push(tok_id);
+                                    gen_n++;
+                                    return (gen_n < max_tokens);
+                                }, nullptr, nullptr);
+                            if (rc != 0) { std::fprintf(stderr, "\n[REPL ERROR] spec decode failed (rc=%d)\n", rc); }
+                        } else {
+                            while (gen_n < max_tokens && repl_pos < max_ctx) {
+                                int32_t step_tok = -1;
+                                float ms = 0.0f;
+                                rc = magatama_model_step(handle, next_tok, repl_pos, 1, &step_tok, &ms);
+                                if (rc != 0) { std::fprintf(stderr, "\n[REPL ERROR] decode failed (rc=%d)\n", rc); break; }
+                                repl_pos++;
+                                next_tok = step_tok;
+                                repl_history.push_back(next_tok);
+                                if (is_eos(next_tok)) break;
+                                printer.push(next_tok);
                                 gen_n++;
-                                return (gen_n < max_tokens);
-                            }, nullptr, nullptr);
-                        if (rc != 0) { std::fprintf(stderr, "\n[REPL ERROR] spec decode failed (rc=%d)\n", rc); }
-                    } else {
-                        while (gen_n < max_tokens && repl_pos < max_ctx) {
-                            int32_t step_tok = -1;
-                            float ms = 0.0f;
-                            rc = magatama_model_step(handle, next_tok, repl_pos, 1, &step_tok, &ms);
-                            if (rc != 0) { std::fprintf(stderr, "\n[REPL ERROR] decode failed (rc=%d)\n", rc); break; }
-                            repl_pos++;
-                            next_tok = step_tok;
-                            repl_history.push_back(next_tok);
-                            if (is_eos(next_tok)) break;
-                            std::string piece = tok.decode_streaming(next_tok, pending, true);
-                            if (!piece.empty()) { std::fwrite(piece.data(), 1, piece.size(), stdout); std::fflush(stdout); }
-                            gen_n++;
+                            }
                         }
                     }
                 }
+                printer.finish();
             }
-            if (!pending.empty()) { std::fwrite(pending.data(), 1, pending.size(), stdout); }
             double wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             double tps = (wall_ms > 0.0 && gen_n > 0) ? ((double)gen_n * 1000.0 / wall_ms) : 0.0;
             std::printf("\n[%d tok | %.1f tok/s | ctx=%d/%d]\n", gen_n, tps, repl_pos, max_ctx);
@@ -2021,12 +2102,8 @@ int main(int argc, char** argv) {
     generated.reserve((size_t)max_tokens);
     generated.push_back(first_tok);
 
-    std::string pending_utf8;
     std::printf("\n=== GENERATED OUTPUT ===\n");
-    if (!is_eos(first_tok)) {
-        std::string s = tok.decode_streaming(first_tok, pending_utf8, true);
-        if (!s.empty()) { std::fwrite(s.data(), 1, s.size(), stdout); std::fflush(stdout); }
-    }
+    std::fflush(stdout);
 
     double decode_gpu_ms = 0.0;
     int32_t dec_steps = 0;
@@ -2038,49 +2115,52 @@ int main(int argc, char** argv) {
         used_spec = false;
     }
 
-    auto t_dec0 = Clock::now();
-    if (!used_spec) {
-        for (int32_t step = 1; step < max_tokens; ++step) {
-            if (is_eos(cur_tok) || pos >= max_ctx) break;
-            int32_t next_tok = -1;
-            float step_ms = 0.0f;
-            rc = magatama_model_step(handle, cur_tok, pos, 1, &next_tok, &step_ms);
-            if (rc != 0) {
-                std::fprintf(stderr, "\n[ERROR] decode step failed at pos=%d rc=%d\n", pos, rc);
-                break;
-            }
-            decode_gpu_ms += (double)step_ms;
-            dec_steps++;
-            cur_tok = next_tok;
-            generated.push_back(cur_tok);
-            pos++;
-
-            if (!is_eos(cur_tok)) {
-                std::string s = tok.decode_streaming(cur_tok, pending_utf8, true);
-                if (!s.empty()) { std::fwrite(s.data(), 1, s.size(), stdout); std::fflush(stdout); }
-            }
+    double decode_wall_ms = 0.0;
+    {
+        AsyncTokenPrinter printer(tok);
+        if (!is_eos(first_tok)) {
+            printer.push(first_tok);
         }
-    } else if (!is_eos(cur_tok) && max_tokens > 1 && pos < max_ctx) {
-        rc = run_spec_decode(first_tok, pos, max_tokens - 1, prompt_ids,
-            [&](int32_t tok_id) -> bool {
-                cur_tok = tok_id;
-                generated.push_back(tok_id);
-                dec_steps++;
-                if (is_eos(tok_id)) {
-                    return false;
+
+        auto t_dec0 = Clock::now();
+        if (!used_spec) {
+            for (int32_t step = 1; step < max_tokens; ++step) {
+                if (is_eos(cur_tok) || pos >= max_ctx) break;
+                int32_t next_tok = -1;
+                float step_ms = 0.0f;
+                rc = magatama_model_step(handle, cur_tok, pos, 1, &next_tok, &step_ms);
+                if (rc != 0) {
+                    std::fprintf(stderr, "\n[ERROR] decode step failed at pos=%d rc=%d\n", pos, rc);
+                    break;
                 }
-                std::string s = tok.decode_streaming(tok_id, pending_utf8, true);
-                if (!s.empty()) { std::fwrite(s.data(), 1, s.size(), stdout); std::fflush(stdout); }
-                return true;
-            }, &spec_stats, &decode_gpu_ms);
-        if (rc != 0) {
-            std::fprintf(stderr, "\n[ERROR] SpeculativeScheduler::generate failed (rc=%d)\n", rc);
-        }
-    }
-    double decode_wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_dec0).count();
+                decode_gpu_ms += (double)step_ms;
+                dec_steps++;
+                cur_tok = next_tok;
+                generated.push_back(cur_tok);
+                pos++;
 
-    if (!pending_utf8.empty()) {
-        std::fwrite(pending_utf8.data(), 1, pending_utf8.size(), stdout);
+                if (!is_eos(cur_tok)) {
+                    printer.push(cur_tok);
+                }
+            }
+        } else if (!is_eos(cur_tok) && max_tokens > 1 && pos < max_ctx) {
+            rc = run_spec_decode(first_tok, pos, max_tokens - 1, prompt_ids,
+                [&](int32_t tok_id) -> bool {
+                    cur_tok = tok_id;
+                    generated.push_back(tok_id);
+                    dec_steps++;
+                    if (is_eos(tok_id)) {
+                        return false;
+                    }
+                    printer.push(tok_id);
+                    return true;
+                }, &spec_stats, &decode_gpu_ms);
+            if (rc != 0) {
+                std::fprintf(stderr, "\n[ERROR] SpeculativeScheduler::generate failed (rc=%d)\n", rc);
+            }
+        }
+        decode_wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_dec0).count();
+        printer.finish();
     }
     std::printf("\n========================\n");
 

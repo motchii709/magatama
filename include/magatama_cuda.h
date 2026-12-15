@@ -151,6 +151,27 @@ MGTM_API int32_t magatama_model_step_batch(
     float* out_step_ms
 );
 
+// Issue #111: Compact GPU-computed speculative verify/accept packet (144 bytes)
+typedef struct MgtmVerifyPacket {
+    int32_t n_accepted;          // 0 .. M-1 (accepted draft tokens)
+    int32_t n_emitted;           // 1 .. M (emitted tokens including bonus, stopped at EOS)
+    int32_t hit_eos;             // 1 if an emitted token == eos_token
+    int32_t next_token;          // last emitted token
+    int32_t emitted_tokens[16];  // [0 .. n_emitted-1]
+    int32_t raw_target_tokens[16]; // [0 .. M-1] raw target argmax tokens
+} MgtmVerifyPacket;
+
+// Issue #111: Fused CUDA Graph verify + GPU accept packet (M in {2, 4, 8, 16})
+MGTM_API int32_t magatama_model_verify_batch(
+    void* handle,
+    const int32_t* token_ids,
+    int32_t M,
+    int32_t pos0,
+    int32_t eos_token,
+    MgtmVerifyPacket* out_packet,
+    float* out_step_ms
+);
+
 // Model-agnostic Tree Speculative Verification (M in {2, 4, 8, 16})
 // Works for both Pure Transformers (depth + ancestor_mask) and Hybrid Recurrent/SSM models
 // (branch_load_slot / branch_save_slot / num_branch_slots).
