@@ -18,6 +18,7 @@ from mgtm_convert_common import (
     classify_tensor_profile,
     pack_q3_dp4a_gpu,
     pack_q8_0_gpu,
+    parse_model_config,
     raw_to_f32_np,
     read_st_header,
 )
@@ -79,8 +80,15 @@ def main() -> int:
     host_items = sorted([p for p in plan if p["location"] == MgtmLocation.HOST_PINNED], key=lambda x: x["name"])
     ordered = vram_items + host_items
 
+    mcfg = parse_model_config(args.model_dir)
     meta = {
-        "model_name": "Qwen/Qwen3.5-9B",
+        "model_name": mcfg["model_name"],
+        "num_hidden_layers": mcfg["num_hidden_layers"],
+        "hidden_size": mcfg["hidden_size"],
+        "intermediate_size": mcfg["intermediate_size"],
+        "eos_token_ids": mcfg["eos_token_ids"],
+        "tie_word_embeddings": mcfg["tie_word_embeddings"],
+        "max_ctx_supported": mcfg["max_ctx_supported"],
         "quant_profile": "ALL_Q3_DP4A_3.125bpw",
         "vision_excluded": True,
         "mtp_included": False,

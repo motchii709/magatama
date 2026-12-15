@@ -40,10 +40,16 @@ if ([string]::IsNullOrWhiteSpace($Archs)) {
     $ArchList = $Archs.Split(",") | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" }
 }
 
+if ($ArchList.Count -eq 0) {
+    throw "[magatama] Empty -Archs list; specify comma-separated sm_XX targets (e.g. sm_75,sm_86,sm_89)."
+}
 $GencodeFlags = New-Object System.Collections.Generic.List[string]
 $MaxSmNum = 0
 foreach ($arch in $ArchList) {
-    $num = [int]($arch -replace '^sm_', '')
+    if ($arch -notmatch '^sm_(\d+)$') {
+        throw "[magatama] Invalid CUDA arch '$arch' (expected sm_XX, e.g. sm_75)."
+    }
+    $num = [int]$Matches[1]
     if ($num -gt $MaxSmNum) { $MaxSmNum = $num }
     $GencodeFlags.Add("-gencode=arch=compute_$num,code=sm_$num")
 }

@@ -40,18 +40,29 @@ if [[ -z "$ARCHS" ]]; then
 fi
 
 GENCODE=()
+CLEAN_ARCHS=()
 MAX_SM=0
 IFS=',' read -ra ARCH_LIST <<< "$ARCHS"
 for arch in "${ARCH_LIST[@]}"; do
   arch="${arch//[[:space:]]/}"
   [[ -z "$arch" ]] && continue
-  num="${arch#sm_}"
+  if [[ ! "$arch" =~ ^sm_([0-9]+)$ ]]; then
+    echo "[magatama] Invalid CUDA arch '$arch' (expected sm_XX, e.g. sm_75)." >&2
+    exit 1
+  fi
+  num="${BASH_REMATCH[1]}"
+  CLEAN_ARCHS+=("$arch")
   if (( num > MAX_SM )); then MAX_SM="$num"; fi
   GENCODE+=("-gencode=arch=compute_${num},code=sm_${num}")
 done
+if (( ${#CLEAN_ARCHS[@]} == 0 )); then
+  echo "[magatama] Empty ARCHS list; specify comma-separated sm_XX targets." >&2
+  exit 1
+fi
 GENCODE+=("-gencode=arch=compute_${MAX_SM},code=compute_${MAX_SM}")
+EXPECT_ARCHS="$(IFS=,; echo "${CLEAN_ARCHS[*]}")"
 
-GATE_ARGS=()
+GATE_ARGS=("--expect-archs" "$EXPECT_ARCHS")
 if [[ "$ALLOW_STACK_FRAME" == "1" ]]; then
   GATE_ARGS+=("--allow-stack-frame")
 fi

@@ -239,6 +239,12 @@ static std::string nfc_normalize_utf8_portable(const std::string& input) {
 
 static std::string nfc_normalize_utf8(const std::string& input) {
     if (input.empty()) return input;
+    // Issue #167: pure ASCII is already NFC; skip UTF-16/NormalizeString round-trips.
+    bool ascii_only = true;
+    for (unsigned char c : input) {
+        if (c >= 0x80u) { ascii_only = false; break; }
+    }
+    if (ascii_only) return input;
 #ifdef _WIN32
     int wlen = MultiByteToWideChar(CP_UTF8, 0, input.data(), (int)input.size(), nullptr, 0);
     if (wlen <= 0) return nfc_normalize_utf8_portable(input);
@@ -2037,9 +2043,10 @@ int main(int argc, char** argv) {
                 int32_t comp_tokens = 0;
                 bool client_gone = false;
 
+                magatama::http::SseChunkFormatter sse_fmt(comp_id, creq.model, created);
                 if (creq.stream) {
                     if (!writer.begin_sse()) return;
-                    if (!writer.send_str(magatama::http::build_sse_chunk(comp_id, creq.model, created, "", "", true))) return;
+                    if (!writer.send_str(sse_fmt.format("", "", true))) return;
                 }
 
                 auto emit_serve_token = [&](int32_t tok_id) -> bool {
@@ -2050,7 +2057,7 @@ int main(int argc, char** argv) {
                     std::string piece = tok.decode_streaming(tok_id, pending, true);
                     if (!piece.empty()) {
                         if (creq.stream) {
-                            if (!writer.send_str(magatama::http::build_sse_chunk(comp_id, creq.model, created, piece, ""))) {
+                            if (!writer.send_str(sse_fmt.format(piece, ""))) {
                                 client_gone = true;
                                 return false;
                             }
@@ -2090,7 +2097,7 @@ int main(int argc, char** argv) {
                     std::string safe_tail = tok.flush_pending_utf8(pending);
                     pending.clear();
                     if (creq.stream) {
-                        if (!writer.send_str(magatama::http::build_sse_chunk(comp_id, creq.model, created, safe_tail, ""))) {
+                        if (!writer.send_str(sse_fmt.format(safe_tail, ""))) {
                             client_gone = true;
                         }
                     } else {
@@ -2101,7 +2108,7 @@ int main(int argc, char** argv) {
                 if (creq.stream) {
                     if (!client_gone) {
                         const std::string fr = (gen_err != 0) ? "error" : finish_reason;
-                        writer.send_str(magatama::http::build_sse_chunk(comp_id, creq.model, created, "", fr));
+                        writer.send_str(sse_fmt.format("", fr));
                         writer.send_str("data: [DONE]\n\n");
                     }
                 } else if (gen_err != 0) {

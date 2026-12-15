@@ -459,6 +459,50 @@ inline std::string build_sse_chunk(
         ",\"finish_reason\":" + fr + "}]}\n\n";
 }
 
+// Issue #170: Pre-builds the static SSE envelope once per request and reuses a single buffer
+// so streamed tokens avoid per-token id/model/created re-escaping and heap churn.
+class SseChunkFormatter {
+public:
+    SseChunkFormatter(const std::string& id, const std::string& model, int64_t created) {
+        prefix_ = "data: {\"id\":\"" + json_escape(id) +
+                  "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
+                  ",\"model\":\"" + json_escape(model) +
+                  "\",\"choices\":[{\"index\":0,\"delta\":{";
+        buf_.reserve(prefix_.size() + 128);
+    }
+
+    const std::string& format(const std::string& delta_content,
+                              const std::string& finish_reason,
+                              bool include_role = false) {
+        buf_.assign(prefix_);
+        bool need_comma = false;
+        if (include_role) {
+            buf_.append("\"role\":\"assistant\"");
+            need_comma = true;
+        }
+        if (!delta_content.empty()) {
+            if (need_comma) buf_.push_back(',');
+            buf_.append("\"content\":\"");
+            buf_.append(json_escape(delta_content));
+            buf_.push_back('\"');
+        }
+        buf_.append("},\"finish_reason\":");
+        if (finish_reason.empty()) {
+            buf_.append("null");
+        } else {
+            buf_.push_back('\"');
+            buf_.append(json_escape(finish_reason));
+            buf_.push_back('\"');
+        }
+        buf_.append("}]}\n\n");
+        return buf_;
+    }
+
+private:
+    std::string prefix_;
+    std::string buf_;
+};
+
 struct HttpRequest {
     std::string method;
     std::string path;
@@ -496,15 +540,22 @@ public:
     }
 
     bool send_json(int status, const char* status_text, const std::string& json) const {
-        std::string hdr =
-            "HTTP/1.1 " + std::to_string(status) + " " + status_text + "\r\n"
-            "Content-Type: application/json; charset=utf-8\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
-            "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-            "Content-Length: " + std::to_string(json.size()) + "\r\n"
-            "Connection: close\r\n\r\n";
-        return send_str(hdr) && send_str(json);
+        // Issue #171: Coalesce response headers and body into a single send() syscall.
+        std::string resp;
+        resp.reserve(256 + json.size());
+        resp.append("HTTP/1.1 ");
+        resp.append(std::to_string(status));
+        resp.push_back(' ');
+        resp.append(status_text);
+        resp.append("\r\nContent-Type: application/json; charset=utf-8\r\n"
+                    "Access-Control-Allow-Origin: *\r\n"
+                    "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                    "Content-Length: ");
+        resp.append(std::to_string(json.size()));
+        resp.append("\r\nConnection: close\r\n\r\n");
+        resp.append(json);
+        return send_str(resp);
     }
 
     bool send_cors_preflight() const {
@@ -720,9 +771,15 @@ public:
             const auto read_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
 
             auto ci_contains = [](const std::string& hay, const char* needle) -> bool {
-                std::string low = hay;
-                for (char& ch : low) ch = (char)std::tolower((unsigned char)ch);
-                return low.find(needle) != std::string::npos;
+                const size_t nlen = std::strlen(needle);
+                if (nlen == 0) return true;
+                if (hay.size() < nlen) return false;
+                for (size_t i = 0; i + nlen <= hay.size(); ++i) {
+                    size_t j = 0;
+                    while (j < nlen && std::tolower((unsigned char)hay[i + j]) == (unsigned char)needle[j]) ++j;
+                    if (j == nlen) return true;
+                }
+                return false;
             };
 
             // Incremental: `cursor` persists across recv calls and only advances past fully received chunks,
@@ -800,6 +857,9 @@ public:
                         if (!is_chunked && (header_end > kMaxReqBytes || content_len > kMaxReqBytes - header_end)) {
                             payload_too_large = true;
                             break;
+                        }
+                        if (!is_chunked && content_len > 0 && raw.capacity() < header_end + content_len) {
+                            raw.reserve(header_end + content_len);
                         }
                         auto exp_it = req.headers.find("expect");
                         if (!sent_continue && exp_it != req.headers.end() && ci_contains(exp_it->second, "100-continue")) {

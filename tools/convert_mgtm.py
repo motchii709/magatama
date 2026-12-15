@@ -7,6 +7,7 @@ from typing import Dict, List, Tuple
 import numpy as np
 import torch
 from safetensors import safe_open
+from mgtm_convert_common import parse_model_config
 from mgtm_format import (
     HEADER_STRUCT, MGTM_ALIGN_BYTES, MGTM_FORMAT_VERSION, MGTM_HEADER_SIZE,
     MGTM_MAGIC, MGTM_TENSOR_DESC_SIZE, TENSOR_DESC_STRUCT,
@@ -23,10 +24,6 @@ def classify_tensor(name: str, body_dtype: MgtmDtype, embed_dtype: MgtmDtype) ->
         return embed_dtype, MgtmLocation.HOST_PINNED, MgtmTensorRole.EMBED_TOKENS, -1
     if name == "lm_head.weight":
         return MgtmDtype.Q4_DP4A, MgtmLocation.DEVICE_VRAM, MgtmTensorRole.LM_HEAD, -1
-    if name.startswith("mtp."):
-        if "norm" in name or "bias" in name:
-            return MgtmDtype.FP16, MgtmLocation.DEVICE_VRAM, MgtmTensorRole.MTP_HEAD, layer_idx
-        return MgtmDtype.Q4_DP4A, MgtmLocation.DEVICE_VRAM, MgtmTensorRole.MTP_HEAD, layer_idx
     if name.endswith(".A_log") or name.endswith(".dt_bias") or name.endswith("linear_attn.norm.weight"):
         return MgtmDtype.FP32, MgtmLocation.DEVICE_VRAM, MgtmTensorRole.SSM_PARAM, layer_idx
     if "norm" in name or "conv1d" in name or "bias" in name or "in_proj_a" in name or "in_proj_b" in name:
@@ -111,10 +108,14 @@ def convert_model(model_dir: Path, out_path: Path, body_dtype: MgtmDtype, embed_
     t0 = time.time()
     wmap: Dict[str, str] = json.loads((model_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"]
     hf_cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
-    shard_to_names, visual_skipped = {}, 0
+    mcfg = parse_model_config(model_dir)
+    shard_to_names, visual_skipped, mtp_skipped = {}, 0, 0
     for name, shard in wmap.items():
         if name.startswith("model.visual.") or ".visual." in name:
             visual_skipped += 1; continue
+        if name.startswith("mtp."):
+            # Issue #141: MTP weights are loaded separately via magatama_mtp_load, not from the main blob.
+            mtp_skipped += 1; continue
         shard_to_names.setdefault(shard, []).append(name)
     total_tensors = sum(len(v) for v in shard_to_names.values())
     stage_dir = out_path.parent / (out_path.stem + ".mgtm_stage")
@@ -171,8 +172,18 @@ def convert_model(model_dir: Path, out_path: Path, body_dtype: MgtmDtype, embed_
     meta = {
         "format": "magatama-mgtm-v1",
         "model_id": model_id,
+        "model_name": mcfg["model_name"],
         "architecture": str(text_cfg.get("model_type", hf_cfg.get("model_type", "qwen3_5_hybrid"))),
+        "num_hidden_layers": mcfg["num_hidden_layers"],
+        "hidden_size": mcfg["hidden_size"],
+        "intermediate_size": mcfg["intermediate_size"],
+        "eos_token_ids": mcfg["eos_token_ids"],
+        "tie_word_embeddings": mcfg["tie_word_embeddings"],
+        "quant_profile": f"{body_dtype.name}_BODY_{embed_dtype.name}_EMBED",
+        "vision_excluded": visual_skipped > 0,
         "visual_excluded_count": visual_skipped,
+        "mtp_included": False,
+        "mtp_excluded_count": mtp_skipped,
         "text_config": text_cfg,
         "body_dtype": body_dtype.name,
         "embed_dtype": embed_dtype.name,

@@ -27,9 +27,9 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
         run: |
-          cargo clippy --all-targets -- -D warnings
-          cargo test --all-targets -- --nocapture
-          cargo build --release
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --all-targets -- --nocapture
+          cargo build --locked --release
 
   cpp17-and-c99-abi:
     runs-on: ubuntu-latest
@@ -89,24 +89,12 @@ jobs:
       image: nvidia/cuda:12.6.3-devel-ubuntu22.04@sha256:d49bb8a4ff97fb5fe477947a3f02aa8c0a53eae77e11f00ec28618a0bcaa2ad1
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Compile CUDA library & benchmark and enforce strict ptxas 0-Spill & 0-Stack Gate
+      - name: Compile CUDA library, CLI & benchmark via build.sh and enforce strict ptxas 0-Spill & 0-Stack Gate
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p ptxas_logs
-          GENCODE="-gencode=arch=compute_61,code=sm_61 -gencode=arch=compute_75,code=sm_75 -gencode=arch=compute_86,code=sm_86 -gencode=arch=compute_89,code=sm_89 -gencode=arch=compute_89,code=compute_89"
-          nvcc -O3 -std=c++17 --shared -Xcompiler -fPIC --ptxas-options=-v \
-            -DMAGATAMA_BUILDING_DLL -Iinclude -Ikernels \
-            $GENCODE \
-            src/magatama_engine.cu src/magatama_model.cu \
-            -o /tmp/libmagatama_cuda.so 2>&1 | tee ptxas_logs/ptxas_dll.log
-          nvcc -O3 -std=c++17 --ptxas-options=-v \
-            -Iinclude -Ikernels \
-            $GENCODE \
-            tests/bench_dp4a_v4.cu \
-            -o /tmp/bench_dp4a_v4 2>&1 | tee ptxas_logs/ptxas_bench.log
           apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 >/dev/null
-          python3 tools/check_ptxas_spill.py --allow-stack-frame ptxas_logs/ptxas_dll.log ptxas_logs/ptxas_bench.log
+          BUILD_BENCH=1 OUT_DIR=ptxas_logs bash ./build.sh
       - name: Upload ptxas logs artifact
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
