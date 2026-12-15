@@ -304,10 +304,10 @@ void deltanet_ssm_replay_only_kernel(
 
     float sr[32];
     {
-        const float* Sh_in = d_dn_ptrs[0] + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
+        const half* Sh_in = reinterpret_cast<const half*>(d_dn_ptrs[0]) + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
         #pragma unroll
         for (int r = 0; r < 32; ++r) {
-            sr[r] = Sh_in[(i_base + r) * 128 + j];
+            sr[r] = __half2float(Sh_in[(i_base + r) * 128 + j]);
         }
     }
     __syncthreads();
@@ -352,10 +352,10 @@ void deltanet_ssm_replay_only_kernel(
     }
 
     {
-        float* Sh_out = d_dn_ptrs[1] + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
+        half* Sh_out = reinterpret_cast<half*>(d_dn_ptrs[1]) + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
         #pragma unroll
         for (int r = 0; r < 32; ++r) {
-            Sh_out[(i_base + r) * 128 + j] = sr[r];
+            Sh_out[(i_base + r) * 128 + j] = __float2half_rn(sr[r]);
         }
     }
 }
@@ -382,7 +382,6 @@ void deltanet_recurrence_gated_norm_batch_kernel(
     const int j      = tid & 127;   // col 0..127
     const int p      = tid >> 7;    // row-quarter 0..3
     const int i_base = p * 32;
-    const int kh     = h >> 1;
 
     __shared__ float sq[128];
     __shared__ float sk[128];
@@ -390,34 +389,41 @@ void deltanet_recurrence_gated_norm_batch_kernel(
     __shared__ float s_opart[4][128];
     __shared__ float sbuf_q[4];
     __shared__ float sbuf_k[4];
+    __shared__ float s_meta[4]; // [0]=exp_A, [1]=dt_bias, [2]=alpha, [3]=beta (0 spill on sm_75)
 
-    const float exp_A = expf(A_log[h]);
-    const float dtb   = dt_bias[h];
-    const float ln_j  = (p == 0) ? lin_norm[j] : 0.0f;
-    const int ng = 4096 / group_size;
+    if (tid == 0) {
+        s_meta[0] = expf(A_log[h]);
+        s_meta[1] = dt_bias[h];
+    }
 
-    // Load 128x128 FP32 recurrent state ONCE into registers (32 regs/thread, 0 DRAM traffic inside M loop!)
+    // Load 128x128 FP16 recurrent state ONCE into FP32 registers (32 regs/thread, 0 DRAM traffic inside M loop!)
     float sr[32];
     {
-        const float* Sh_in = d_dn_ptrs[0] + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
+        const half* Sh_in = reinterpret_cast<const half*>(d_dn_ptrs[0]) + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
         #pragma unroll
         for (int r = 0; r < 32; ++r) {
-            sr[r] = Sh_in[(i_base + r) * 128 + j];
+            sr[r] = __half2float(Sh_in[(i_base + r) * 128 + j]);
         }
     }
+    __syncthreads();
 
     for (int t = 0; t < M; ++t) {
         const float* qkv_t = qkv + (size_t)t * 8192;
-        // Warp-parallel Q norm (p==0) and K norm (p==1) simultaneously in 1 barrier!
+        // Warp-parallel Q norm (p==0), K norm (p==1), and alpha/beta (p==2, j==0) in 1 barrier!
         float qv = 0.0f, kv = 0.0f;
         if (p == 0) {
-            qv = qkv_t[kh * 128 + j];
+            qv = qkv_t[(h >> 1) * 128 + j];
             float q2 = warp_reduce_sum(qv * qv);
             if ((j & 31) == 0) sbuf_q[j >> 5] = q2;
         } else if (p == 1) {
-            kv = qkv_t[2048 + kh * 128 + j];
+            kv = qkv_t[2048 + (h >> 1) * 128 + j];
             float k2 = warp_reduce_sum(kv * kv);
             if ((j & 31) == 0) sbuf_k[j >> 5] = k2;
+        } else if (p == 2 && j == 0) {
+            float ab = a[t * 32 + h] + s_meta[1];
+            float sp = (ab > 20.0f) ? ab : log1pf(expf(ab));
+            s_meta[2] = expf(-s_meta[0] * sp);
+            s_meta[3] = 1.0f / (1.0f + expf(-b[t * 32 + h]));
         }
         __syncthreads();
         if (p == 0) {
@@ -429,11 +435,6 @@ void deltanet_recurrence_gated_norm_batch_kernel(
         }
         __syncthreads();
 
-        float ab = a[t * 32 + h] + dtb;
-        float sp = (ab > 20.0f) ? ab : log1pf(expf(ab));
-        float alpha = expf(-exp_A * sp);
-        float beta  = 1.0f / (1.0f + expf(-b[t * 32 + h]));
-
         float v_part = 0.0f;
         #pragma unroll
         for (int r = 0; r < 32; ++r) {
@@ -442,9 +443,10 @@ void deltanet_recurrence_gated_norm_batch_kernel(
         s_vpart[p][j] = v_part;
         __syncthreads();
 
+        const float alpha = s_meta[2];
         float v_pred = ((s_vpart[0][j] + s_vpart[1][j]) + (s_vpart[2][j] + s_vpart[3][j])) * alpha;
         float vh     = qkv_t[4096 + h * 128 + j];
-        float delta  = beta * (vh - v_pred);
+        float delta  = s_meta[3] * (vh - v_pred);
 
         float o_part = 0.0f;
         #pragma unroll
@@ -454,10 +456,10 @@ void deltanet_recurrence_gated_norm_batch_kernel(
         }
         if (t == 0 && M > 1 && d_dn_ptrs[0] != d_dn_ptrs[1]) {
             // Issue #70: Zero-replay per-position checkpointing (save post-m0 SSM state into in_bank)
-            float* Sh_ckpt = d_dn_ptrs[0] + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
+            half* Sh_ckpt = reinterpret_cast<half*>(d_dn_ptrs[0]) + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
             #pragma unroll
             for (int r = 0; r < 32; ++r) {
-                Sh_ckpt[(i_base + r) * 128 + j] = sr[r];
+                Sh_ckpt[(i_base + r) * 128 + j] = __float2half_rn(sr[r]);
             }
         }
         s_opart[p][j] = o_part;
@@ -476,7 +478,7 @@ void deltanet_recurrence_gated_norm_batch_kernel(
             float o_inv = rsqrtf(((sbuf_q[0] + sbuf_q[1]) + (sbuf_q[2] + sbuf_q[3])) / 128.0f + 1e-6f);
             float zv = z[t * 4096 + h * 128 + j];
             float silu_z = zv / (1.0f + expf(-zv));
-            val = (out_j * o_inv * ln_j) * silu_z;
+            val = (out_j * o_inv * lin_norm[j]) * silu_z;
 
             float amax = warp_reduce_max(fabsf(val));
             if ((j & 31) == 0) sbuf_k[j >> 5] = amax;
@@ -484,6 +486,7 @@ void deltanet_recurrence_gated_norm_batch_kernel(
         __syncthreads();
 
         if (p == 0) {
+            const int ng = 4096 / group_size;
             float sc;
             if (group_size == 128) {
                 float mx = fmaxf(fmaxf(sbuf_k[0], sbuf_k[1]), fmaxf(sbuf_k[2], sbuf_k[3]));
@@ -504,10 +507,10 @@ void deltanet_recurrence_gated_norm_batch_kernel(
 
     // Store updated 128x128 FP32 recurrent state ONCE back to GDDR6 (target ping-pong bank)
     {
-        float* Sh_out = d_dn_ptrs[1] + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
+        half* Sh_out = reinterpret_cast<half*>(d_dn_ptrs[1]) + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
         #pragma unroll
         for (int r = 0; r < 32; ++r) {
-            Sh_out[(i_base + r) * 128 + j] = sr[r];
+            Sh_out[(i_base + r) * 128 + j] = __float2half_rn(sr[r]);
         }
     }
 }
@@ -796,7 +799,7 @@ void deltanet_recurrence_gated_norm_tree_kernel(
     const float* __restrict__ lin_norm,        // [128]
     float* const* __restrict__ d_dn_ptrs,      // [4]: ssm_in, ssm_out, conv_in, conv_out
     int lin_idx,
-    float* __restrict__ d_branch_ssm,          // [num_slots, 32, 16384] layer-reused branch scratch
+    half* __restrict__ d_branch_ssm,           // [num_slots, 32, 16384] FP16 layer-reused branch scratch
     const int32_t* __restrict__ d_branch_load, // [M]
     const int32_t* __restrict__ d_branch_save, // [M]
     int8_t* __restrict__ x_q8,                 // [M, 4096]
@@ -828,10 +831,10 @@ void deltanet_recurrence_gated_norm_tree_kernel(
 
     float sr[32];
     {
-        const float* Sh_in = d_dn_ptrs[0] + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
+        const half* Sh_in = reinterpret_cast<const half*>(d_dn_ptrs[0]) + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
         #pragma unroll
         for (int r = 0; r < 32; ++r) {
-            sr[r] = Sh_in[(i_base + r) * 128 + j];
+            sr[r] = __half2float(Sh_in[(i_base + r) * 128 + j]);
         }
     }
     __syncthreads();
@@ -839,10 +842,10 @@ void deltanet_recurrence_gated_norm_tree_kernel(
     for (int t = 0; t < M; ++t) {
         const int lslot = d_branch_load[t];
         if (lslot >= 0) {
-            const float* Sh_b = d_branch_ssm + (size_t)lslot * (32ULL * 16384) + (size_t)h * 16384;
+            const half* Sh_b = d_branch_ssm + (size_t)lslot * (32ULL * 16384) + (size_t)h * 16384;
             #pragma unroll
             for (int r = 0; r < 32; ++r) {
-                sr[r] = Sh_b[(i_base + r) * 128 + j];
+                sr[r] = __half2float(Sh_b[(i_base + r) * 128 + j]);
             }
         }
 
@@ -891,18 +894,18 @@ void deltanet_recurrence_gated_norm_tree_kernel(
             o_part = fmaf(sr[r], sq[i_base + r], o_part);
         }
         if (t == 0 && M > 1 && d_dn_ptrs[0] != d_dn_ptrs[1]) {
-            float* Sh_ckpt = d_dn_ptrs[0] + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
+            half* Sh_ckpt = reinterpret_cast<half*>(d_dn_ptrs[0]) + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
             #pragma unroll
             for (int r = 0; r < 32; ++r) {
-                Sh_ckpt[(i_base + r) * 128 + j] = sr[r];
+                Sh_ckpt[(i_base + r) * 128 + j] = __float2half_rn(sr[r]);
             }
         }
         const int sslot = d_branch_save[t];
         if (sslot >= 0) {
-            float* Sh_b = d_branch_ssm + (size_t)sslot * (32ULL * 16384) + (size_t)h * 16384;
+            half* Sh_b = d_branch_ssm + (size_t)sslot * (32ULL * 16384) + (size_t)h * 16384;
             #pragma unroll
             for (int r = 0; r < 32; ++r) {
-                Sh_b[(i_base + r) * 128 + j] = sr[r];
+                Sh_b[(i_base + r) * 128 + j] = __float2half_rn(sr[r]);
             }
         }
         s_opart[p][j] = o_part;
@@ -948,10 +951,10 @@ void deltanet_recurrence_gated_norm_tree_kernel(
     }
 
     {
-        float* Sh_out = d_dn_ptrs[1] + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
+        half* Sh_out = reinterpret_cast<half*>(d_dn_ptrs[1]) + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
         #pragma unroll
         for (int r = 0; r < 32; ++r) {
-            Sh_out[(i_base + r) * 128 + j] = sr[r];
+            Sh_out[(i_base + r) * 128 + j] = __float2half_rn(sr[r]);
         }
     }
 }
@@ -1018,10 +1021,10 @@ void deltanet_ssm_tree_replay_only_kernel(
 
     float sr[32];
     {
-        const float* Sh_in = d_dn_ptrs[0] + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
+        const half* Sh_in = reinterpret_cast<const half*>(d_dn_ptrs[0]) + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
         #pragma unroll
         for (int r = 0; r < 32; ++r) {
-            sr[r] = Sh_in[(i_base + r) * 128 + j];
+            sr[r] = __half2float(Sh_in[(i_base + r) * 128 + j]);
         }
     }
     __syncthreads();
@@ -1067,10 +1070,10 @@ void deltanet_ssm_tree_replay_only_kernel(
     }
 
     {
-        float* Sh_out = d_dn_ptrs[1] + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
+        half* Sh_out = reinterpret_cast<half*>(d_dn_ptrs[1]) + (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
         #pragma unroll
         for (int r = 0; r < 32; ++r) {
-            Sh_out[(i_base + r) * 128 + j] = sr[r];
+            Sh_out[(i_base + r) * 128 + j] = __float2half_rn(sr[r]);
         }
     }
 }

@@ -104,7 +104,7 @@ struct Qwen35Layer {
     QuantLinear down_proj;
 
     // Runtime states (GPU)
-    float*  ssm_state  = nullptr; // [32 * 128 * 128] FP32
+    half*   ssm_state  = nullptr; // [32 * 128 * 128] FP16 storage (FP32 reg compute)
     float*  conv_state = nullptr; // [8192 * 4] FP32
     int8_t* k_cache    = nullptr; // [max_ctx * 4 * 256] Q8 (group=64)
     int8_t* v_cache    = nullptr; // [max_ctx * 4 * 256] Q8 (group=64)
@@ -150,7 +150,7 @@ struct Qwen35Model {
     Qwen35Layer layers[NUM_LAYERS];
 
     // Runtime state slabs
-    float*  d_ssm_slab = nullptr;
+    half*   d_ssm_slab = nullptr;
     float*  d_conv_slab = nullptr;
     int8_t* d_kv_slab = nullptr;
     half*   d_kv_scale_slab = nullptr;
@@ -161,7 +161,7 @@ struct Qwen35Model {
     // Lazy speculative rollback snapshots (allocated on first snapshot_state or warmup)
     // When resident in VRAM (!backup_on_host), d_ssm_backup / d_conv_backup serve as
     // Ping-Pong Bank 1 for 0ms pointer-flip rollback (Issue #24).
-    float* d_ssm_backup = nullptr;
+    half*  d_ssm_backup = nullptr;
     float* d_conv_backup = nullptr;
     bool   backup_on_host = false;
     bool   dn_pingpong_active = false;
@@ -278,7 +278,7 @@ struct Qwen35Model {
     bool            batch_swap_graph_failed = false;
 
     // Lazy Tree Speculative Verification scratch (allocated only on first step_tree: ~4.25 MiB for 2 slots)
-    float*    d_dn_branch_ssm       = nullptr;
+    half*     d_dn_branch_ssm       = nullptr;
     float*    d_dn_branch_conv      = nullptr;
     int       dn_branch_slots_cap   = 0;
     int32_t*  d_tree_depth          = nullptr;
@@ -904,17 +904,17 @@ void deltanet_recurrence_tile_kernel(
     const float beta  = 1.0f / (1.0f + expf(-b[h]));
 
     const size_t head_off = (size_t)lin_idx * (32ULL * 16384) + (size_t)h * 16384;
-    const float* Sh_in    = d_dn_ptrs[0] + head_off;
-    float*       Sh_out   = d_dn_ptrs[1] + head_off;
+    const half* Sh_in    = reinterpret_cast<const half*>(d_dn_ptrs[0]) + head_off;
+    half*       Sh_out   = reinterpret_cast<half*>(d_dn_ptrs[1]) + head_off;
 
     const int i_begin = warp * 32;
 
-    // 2. Single coalesced DRAM read of Sh_in -> cache in registers + partial v_pred
+    // 2. Single coalesced FP16 DRAM read of Sh_in -> cache in FP32 registers + partial v_pred
     float reg_s[32];
     float vp = 0.0f;
     #pragma unroll
     for (int k = 0; k < 32; ++k) {
-        float s_old = Sh_in[(i_begin + k) * 128 + j];
+        float s_old = __half2float(Sh_in[(i_begin + k) * 128 + j]);
         reg_s[k] = s_old;
         vp = fmaf(s_old, sk[i_begin + k], vp);
     }
@@ -925,12 +925,12 @@ void deltanet_recurrence_tile_kernel(
     const float vh     = __ldg(qkv + 4096 + h * 128 + j);
     const float delta  = beta * (vh - v_pred);
 
-    // 3. Update state from registers (ZERO second DRAM read, ZERO smem tile!) + write Sh_out + partial out_j
+    // 3. Update state from registers (ZERO second DRAM read, ZERO smem tile!) + write FP16 Sh_out + partial out_j
     float oj = 0.0f;
     #pragma unroll
     for (int k = 0; k < 32; ++k) {
         float s_new = fmaf(sk[i_begin + k], delta, alpha * reg_s[k]);
-        Sh_out[(i_begin + k) * 128 + j] = s_new;
+        Sh_out[(i_begin + k) * 128 + j] = __float2half_rn(s_new);
         oj = fmaf(s_new, sq[i_begin + k], oj);
     }
     s_part_out[warp][lane] = oj;
@@ -2242,7 +2242,7 @@ MGTM_API int32_t magatama_model_load_on_device(
     size_t kv_bytes = kv_elems * sizeof(int8_t);
     size_t kv_scale_elems = 8ULL * 2 * (size_t)max_ctx * 4 * 4;
     size_t kv_scale_bytes = kv_scale_elems * sizeof(half);
-    MGTM_LOAD_CUDA(cudaMalloc(&m->d_ssm_slab, ssm_elems * sizeof(float)), -14, "cudaMalloc(d_ssm_slab)");
+    MGTM_LOAD_CUDA(cudaMalloc(&m->d_ssm_slab, ssm_elems * sizeof(half)), -14, "cudaMalloc(d_ssm_slab)");
     MGTM_LOAD_CUDA(cudaMalloc(&m->d_conv_slab, conv_elems * sizeof(float)), -14, "cudaMalloc(d_conv_slab)");
     {
         cudaError_t kv_err = cudaMalloc(&m->d_kv_slab, kv_bytes);
@@ -2264,7 +2264,7 @@ MGTM_API int32_t magatama_model_load_on_device(
     }
     m->kv_slab_bytes = kv_bytes;
     m->kv_scale_slab_bytes = kv_scale_bytes;
-    m->vram_state_kv_bytes = ssm_elems * sizeof(float) + conv_elems * sizeof(float) + m->kv_slab_bytes + m->kv_scale_slab_bytes;
+    m->vram_state_kv_bytes = ssm_elems * sizeof(half) + conv_elems * sizeof(float) + m->kv_slab_bytes + m->kv_scale_slab_bytes;
 
     int lin_idx = 0, full_idx = 0;
     size_t kv_per_layer = (size_t)max_ctx * 4 * 256;
@@ -2402,8 +2402,8 @@ static inline void sync_dn_ptrs_async(magatama::Qwen35Model* m, int in_bank, int
         in_bank = 0;
         out_bank = 0;
     }
-    m->h_dn_ptrs_pin[0] = (in_bank  == 0) ? m->d_ssm_slab  : m->d_ssm_backup;
-    m->h_dn_ptrs_pin[1] = (out_bank == 0) ? m->d_ssm_slab  : m->d_ssm_backup;
+    m->h_dn_ptrs_pin[0] = reinterpret_cast<float*>((in_bank  == 0) ? m->d_ssm_slab  : m->d_ssm_backup);
+    m->h_dn_ptrs_pin[1] = reinterpret_cast<float*>((out_bank == 0) ? m->d_ssm_slab  : m->d_ssm_backup);
     m->h_dn_ptrs_pin[2] = (in_bank  == 0) ? m->d_conv_slab : m->d_conv_backup;
     m->h_dn_ptrs_pin[3] = (out_bank == 0) ? m->d_conv_slab : m->d_conv_backup;
     cudaMemcpyAsync(m->d_dn_ptrs, m->h_dn_ptrs_pin, 4 * sizeof(float*), cudaMemcpyHostToDevice, m->stream);
@@ -2413,7 +2413,7 @@ MGTM_API int32_t magatama_model_reset(void* handle) {
     using namespace magatama;
     if (!handle) return -1;
     auto* m = static_cast<Qwen35Model*>(handle);
-    const size_t ssm_bytes = 24ULL * 32 * 128 * 128 * sizeof(float);
+    const size_t ssm_bytes = 24ULL * 32 * 128 * 128 * sizeof(half);
     const size_t conv_bytes = 24ULL * 8192 * 4 * sizeof(float);
     cudaMemsetAsync(m->d_ssm_slab, 0, ssm_bytes, m->stream);
     cudaMemsetAsync(m->d_conv_slab, 0, conv_bytes, m->stream);
@@ -2854,7 +2854,7 @@ MGTM_API int32_t magatama_model_step(
 static int32_t ensure_dn_backup_allocated(magatama::Qwen35Model* m) {
     using namespace magatama;
     if (!m) return -1;
-    const size_t ssm_bytes = 24ULL * 32 * 128 * 128 * sizeof(float);
+    const size_t ssm_bytes = 24ULL * 32 * 128 * 128 * sizeof(half);
     const size_t conv_bytes = 24ULL * 8192 * 4 * sizeof(float);
 
     if (!m->d_ssm_backup) {
@@ -2970,7 +2970,7 @@ static int32_t snapshot_kick_async(magatama::Qwen35Model* m) {
     }
 
     if (m->snapshot_inflight) return 0;
-    const size_t ssm_bytes = 24ULL * 32 * 128 * 128 * sizeof(float);
+    const size_t ssm_bytes = 24ULL * 32 * 128 * 128 * sizeof(half);
     const size_t conv_bytes = 24ULL * 8192 * 4 * sizeof(float);
     auto kind = m->backup_on_host ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice;
     cudaEventRecord(m->ev_snapshot_start, m->stream);
@@ -3014,7 +3014,7 @@ MGTM_API int32_t magatama_model_restore_state(void* handle) {
         m->dn_spec_armed = false;
         return 0;
     }
-    const size_t ssm_bytes = 24ULL * 32 * 128 * 128 * sizeof(float);
+    const size_t ssm_bytes = 24ULL * 32 * 128 * 128 * sizeof(half);
     const size_t conv_bytes = 24ULL * 8192 * 4 * sizeof(float);
     auto kind = m->backup_on_host ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
     cudaMemcpyAsync(m->d_ssm_slab, m->d_ssm_backup, ssm_bytes, kind, m->stream);
@@ -3064,7 +3064,7 @@ MGTM_API int32_t magatama_model_rollback_deltanet(void* handle, int32_t accepted
         ensure_rollback_graph_captured(m);
     }
 
-    const size_t ssm_bytes = 24ULL * 32 * 128 * 128 * sizeof(float);
+    const size_t ssm_bytes = 24ULL * 32 * 128 * 128 * sizeof(half);
     const size_t conv_bytes = 24ULL * 8192 * 4 * sizeof(float);
     auto kind = m->backup_on_host ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
     cudaMemcpyAsync(m->d_ssm_slab, m->d_ssm_backup, ssm_bytes, kind, m->stream);
@@ -3653,7 +3653,7 @@ static int32_t ensure_tree_scratch(magatama::Qwen35Model* m, int32_t num_branch_
     if (num_branch_slots > m->dn_branch_slots_cap) {
         if (m->d_dn_branch_ssm) { cudaFree(m->d_dn_branch_ssm); m->d_dn_branch_ssm = nullptr; }
         if (m->d_dn_branch_conv) { cudaFree(m->d_dn_branch_conv); m->d_dn_branch_conv = nullptr; }
-        const size_t ssm_b  = (size_t)num_branch_slots * 32ULL * 16384 * sizeof(float);
+        const size_t ssm_b  = (size_t)num_branch_slots * 32ULL * 16384 * sizeof(half);
         const size_t conv_b = (size_t)num_branch_slots * 8192ULL * 4 * sizeof(float);
         if (cudaMalloc(&m->d_dn_branch_ssm, ssm_b) != cudaSuccess ||
             cudaMalloc(&m->d_dn_branch_conv, conv_b) != cudaSuccess) {
@@ -3938,7 +3938,7 @@ MGTM_API int32_t magatama_model_commit_tree_path(
     }
 
     // Host-fallback path: restore pre-verify DeltaNet snapshot and replay accepted_nodes[0..num_accepted-1].
-    const size_t ssm_bytes = 24ULL * 32 * 128 * 128 * sizeof(float);
+    const size_t ssm_bytes = 24ULL * 32 * 128 * 128 * sizeof(half);
     const size_t conv_bytes = 24ULL * 8192 * 4 * sizeof(float);
     auto kind = m->backup_on_host ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
     cudaMemcpyAsync(m->d_ssm_slab, m->d_ssm_backup, ssm_bytes, kind, m->stream);
