@@ -1502,12 +1502,231 @@ int main(int argc, char** argv) {
         return 0;
     };
 
+    auto reset_drafters = [&]() {
+        if (dflash_handle) magatama_dflash_crop_kv(dflash_handle, 0);
+        if (mtp_handle)    magatama_mtp_sync_kv_pos(mtp_handle, 0);
+        if (eagle3_handle) magatama_eagle3_sync_kv_pos(eagle3_handle, 0);
+    };
+
+    // Issue #92: Shared SpeculativeScheduler decode helper used by Batch, REPL, and --serve
+    auto run_spec_decode = [&](int32_t first_token,
+                               int32_t& pos_io,
+                               int32_t max_rem_tokens,
+                               const std::vector<int32_t>& suffix_seed_ids,
+                               const std::function<bool(int32_t)>& on_token,
+                               magatama::SpecStats* out_stats,
+                               double* out_gpu_ms) -> int32_t {
+        if (max_rem_tokens <= 0 || pos_io >= max_ctx) return 0;
+
+        struct SpecRuntime {
+            void* target = nullptr;
+            void* mtp    = nullptr;
+            void* dflash = nullptr;
+            void* eagle3 = nullptr;
+            int32_t max_ctx = 4096;
+            int32_t mtp_saved_kv_pos = 0;
+            int32_t last_draft_count = 0;
+        } rt{handle, mtp_handle, dflash_handle, eagle3_handle, max_ctx, 0, 0};
+
+        magatama::TargetCallbacks target_cb;
+        target_cb.handle = handle;
+        target_cb.step = [&](void* h, int32_t token_id, int32_t p, int32_t compute_logits,
+                             int32_t* out_next_token, float* out_step_ms) -> int32_t {
+            return magatama_model_step_batch(h, &token_id, 1, p, compute_logits, out_next_token, out_step_ms);
+        };
+        target_cb.step_batch = [&](void* h, const int32_t* token_ids, int32_t M, int32_t pos0,
+                                   int32_t compute_logits, int32_t* out_next_tokens, float* out_step_ms) -> int32_t {
+            return magatama_model_step_batch(h, token_ids, M, pos0, compute_logits, out_next_tokens, out_step_ms);
+        };
+        target_cb.snapshot_state    = magatama_model_snapshot_state;
+        target_cb.restore_state     = magatama_model_restore_state;
+        target_cb.rollback_deltanet = magatama_model_rollback_deltanet;
+        target_cb.step_tree         = magatama_model_step_tree;
+        target_cb.commit_tree_path  = magatama_model_commit_tree_path;
+
+        magatama::DrafterCallbacks mtp_cb;
+        if (eagle3_handle) {
+            mtp_cb.kind = magatama::DrafterKind::MTP;
+            mtp_cb.user_data = &rt;
+            mtp_cb.max_k = 7;
+            mtp_cb.is_autoregressive = true;
+            mtp_cb.draft_block = [](void* ud, const magatama::DraftRequest& req, magatama::DraftOutput* out) -> int32_t {
+                auto* r = static_cast<SpecRuntime*>(ud);
+                r->mtp_saved_kv_pos = magatama_eagle3_get_kv_pos(r->eagle3);
+                int32_t rem = (std::min)(r->max_ctx - req.pos - 1, r->max_ctx - r->mtp_saved_kv_pos - 1);
+                int32_t k_eff = (std::min)(req.max_draft_tokens, rem);
+                if (k_eff <= 0) { out->count = 0; out->has_margins = false; out->draft_ms = 0.0f; return 0; }
+                r->last_draft_count = k_eff;
+                float dms = 0.0f;
+                int32_t err = magatama_eagle3_draft(
+                    r->target, r->eagle3,
+                    req.last_token, req.pos, req.tap_row_idx, k_eff,
+                    out->tokens, out->margins, &dms
+                );
+                if (err != 0) return err;
+                out->count = k_eff;
+                out->has_margins = true;
+                out->draft_ms = dms;
+                return 0;
+            };
+            mtp_cb.on_commit = [](void* ud, int32_t, int32_t n_emitted, int32_t, int32_t, int32_t, int32_t) {
+                auto* r = static_cast<SpecRuntime*>(ud);
+                int32_t adv = (n_emitted < r->last_draft_count) ? n_emitted : r->last_draft_count;
+                magatama_eagle3_sync_kv_pos(r->eagle3, r->mtp_saved_kv_pos + adv);
+            };
+            mtp_cb.draft_tree = [](void* ud, int32_t last_tok, int32_t p, int32_t tap_row,
+                                   magatama::SpecTree* tree, float* out_ms) -> int32_t {
+                auto* r = static_cast<SpecRuntime*>(ud);
+                r->mtp_saved_kv_pos = magatama_eagle3_get_kv_pos(r->eagle3);
+                return magatama_eagle3_draft_tree(
+                    r->target, r->eagle3, last_tok, p, tap_row,
+                    tree->num_nodes, tree->parent, tree->depth, tree->tokens, out_ms
+                );
+            };
+            mtp_cb.on_commit_tree = [](void* ud, const int32_t* accepted_nodes, int32_t num_accepted) {
+                auto* r = static_cast<SpecRuntime*>(ud);
+                magatama_eagle3_commit_tree_kv(r->eagle3, r->mtp_saved_kv_pos, accepted_nodes, num_accepted);
+            };
+        } else if (mtp_handle) {
+            mtp_cb.kind = magatama::DrafterKind::MTP;
+            mtp_cb.user_data = &rt;
+            mtp_cb.max_k = 7;
+            mtp_cb.is_autoregressive = true;
+            mtp_cb.draft_block = [](void* ud, const magatama::DraftRequest& req, magatama::DraftOutput* out) -> int32_t {
+                auto* r = static_cast<SpecRuntime*>(ud);
+                r->mtp_saved_kv_pos = magatama_mtp_get_kv_pos(r->mtp);
+                int32_t rem = (std::min)(r->max_ctx - req.pos - 1, r->max_ctx - r->mtp_saved_kv_pos - 1);
+                int32_t k_eff = (std::min)(req.max_draft_tokens, rem);
+                if (k_eff <= 0) { out->count = 0; out->has_margins = false; out->draft_ms = 0.0f; return 0; }
+                r->last_draft_count = k_eff;
+                float dms = 0.0f;
+                int32_t err = magatama_mtp_draft(
+                    r->target, r->mtp,
+                    req.last_token, req.pos, req.tap_row_idx, k_eff,
+                    out->tokens, out->margins, &dms
+                );
+                if (err != 0) return err;
+                out->count = k_eff;
+                out->has_margins = true;
+                out->draft_ms = dms;
+                return 0;
+            };
+            mtp_cb.on_commit = [](void* ud, int32_t, int32_t n_emitted, int32_t, int32_t, int32_t, int32_t) {
+                auto* r = static_cast<SpecRuntime*>(ud);
+                int32_t adv = (n_emitted < r->last_draft_count) ? n_emitted : r->last_draft_count;
+                magatama_mtp_sync_kv_pos(r->mtp, r->mtp_saved_kv_pos + adv);
+            };
+        }
+
+        magatama::DrafterCallbacks dflash_cb;
+        const bool dflash_need_margins = (spec_mode == magatama::SpecMode::DSPARK || spec_mode == magatama::SpecMode::DFLY);
+        if (dflash_handle) {
+            dflash_cb.kind = magatama::DrafterKind::DFLASH;
+            dflash_cb.user_data = &rt;
+            dflash_cb.max_k = 15;
+            dflash_cb.is_autoregressive = false;
+            dflash_cb.draft_block = [dflash_need_margins](void* ud, const magatama::DraftRequest& req, magatama::DraftOutput* out) -> int32_t {
+                auto* r = static_cast<SpecRuntime*>(ud);
+                int32_t bs = 4;
+                if (req.max_draft_tokens + 1 > 8) bs = 16;
+                else if (req.max_draft_tokens + 1 > 4) bs = 8;
+                if (req.pos + bs > r->max_ctx) {
+                    if (req.pos + 8 <= r->max_ctx) bs = 8;
+                    else if (req.pos + 4 <= r->max_ctx) bs = 4;
+                    else { out->count = 0; out->has_margins = false; out->draft_ms = 0.0f; return 0; }
+                }
+                int32_t err = magatama_dflash_crop_kv(r->dflash, req.pos);
+                if (err != 0) return err;
+                float dms = 0.0f;
+                err = magatama_dflash_draft(
+                    r->target, r->dflash,
+                    req.last_token, req.pos, bs,
+                    out->tokens, dflash_need_margins ? out->margins : nullptr, &dms
+                );
+                if (err != 0) return err;
+                out->count = (std::min)(req.max_draft_tokens, bs - 1);
+                out->has_margins = dflash_need_margins;
+                out->draft_ms = dms;
+                return 0;
+            };
+            dflash_cb.on_commit = [](void* ud, int32_t, int32_t n_emit, int32_t, int32_t new_pos, int32_t, int32_t) {
+                auto* r = static_cast<SpecRuntime*>(ud);
+                int32_t old_pos = new_pos - n_emit;
+                if (old_pos < 0) old_pos = 0;
+                magatama_dflash_crop_kv(r->dflash, old_pos);
+                if (n_emit > 0) {
+                    magatama_dflash_ingest_ctx(r->target, r->dflash, n_emit, old_pos);
+                }
+            };
+        }
+
+        magatama::SpecConfig cfg;
+        cfg.mode      = spec_mode;
+        cfg.max_ctx   = max_ctx;
+        cfg.eos_token = primary_eos_id;
+        if (verify_m > 0) {
+            cfg.mtp_m    = verify_m;
+            cfg.eagle3_m = verify_m;
+            cfg.dflash_m = verify_m;
+        }
+
+        magatama::SuffixDrafter suffix_state;
+        if (!suffix_seed_ids.empty()) {
+            suffix_state.seed(suffix_seed_ids.data(), suffix_seed_ids.size());
+        }
+        suffix_state.append(first_token);
+        const char* sa_env = std::getenv("MAGATAMA_SUFFIX_ASSIST");
+        const bool enable_suffix = (spec_mode == magatama::SpecMode::SUFFIX) || !(sa_env && sa_env[0] == '0');
+        const int32_t suffix_min_match = (spec_mode == magatama::SpecMode::SUFFIX) ? 3 : 4;
+
+        magatama::DrafterCallbacks suffix_cb;
+        if (enable_suffix) {
+            suffix_cb.kind = magatama::DrafterKind::SUFFIX;
+            suffix_cb.user_data = &suffix_state;
+            suffix_cb.max_k = 7;
+            suffix_cb.is_autoregressive = false;
+            suffix_cb.draft_block = [suffix_min_match](void* ud, const magatama::DraftRequest& req, magatama::DraftOutput* out) -> int32_t {
+                auto* s = static_cast<magatama::SuffixDrafter*>(ud);
+                int32_t mlen = 0;
+                int32_t cnt = s->propose(req.max_draft_tokens, suffix_min_match, out->tokens, &mlen);
+                if (mlen < 6 && cnt > 3) cnt = 3;
+                out->count = cnt;
+                out->has_margins = false;
+                out->draft_ms = 0.01f;
+                return 0;
+            };
+        }
+
+        magatama::SpeculativeScheduler sched(target_cb, cfg, mtp_cb, dflash_cb);
+        if (enable_suffix) {
+            sched.set_suffix_drafter(suffix_cb);
+        }
+        std::vector<int32_t> spec_tokens;
+        int32_t err = sched.generate(first_token, pos_io, max_rem_tokens, &spec_tokens, 0, 1,
+            [&](int32_t tok_id) -> bool {
+                suffix_state.append(tok_id);
+                return on_token(tok_id);
+            });
+        pos_io = sched.current_pos();
+        magatama::SpecStats st = sched.finalized_stats();
+        if (out_stats) *out_stats = st;
+        if (out_gpu_ms) *out_gpu_ms = st.draft_ms + st.verify_ms + st.rollback_ms;
+        return err;
+    };
+
     // Issue #29 Mode A: Interactive multi-turn REPL preserving KV + DeltaNet state
     if (interactive) {
-        std::printf("\n[REPL] Interactive mode ready (commands: /reset, /exit). State is preserved across turns.\n");
+        bool repl_use_spec = (spec_mode != magatama::SpecMode::BASELINE);
+        if (repl_use_spec && temperature > 0.0f) {
+            std::fprintf(stderr, "[WARN] Speculative decoding requires greedy sampling (temp=0); falling back to BASELINE in REPL for temp=%.3f.\n", temperature);
+            repl_use_spec = false;
+        }
+        std::printf("\n[REPL] Interactive mode ready (mode=%s, commands: /reset, /exit). State is preserved across turns.\n",
+                    repl_use_spec ? magatama::spec_mode_name(spec_mode) : "BASELINE");
         std::fflush(stdout);
         int32_t repl_pos = 0;
         bool first_turn = true;
+        std::vector<int32_t> repl_history;
         std::string line;
         for (;;) {
             std::printf("\n>>> ");
@@ -1518,9 +1737,10 @@ int main(int argc, char** argv) {
             if (line == "/exit" || line == "/quit") break;
             if (line == "/reset") {
                 magatama_model_reset(handle);
-                if (dflash_handle) magatama_dflash_crop_kv(dflash_handle, 0);
+                reset_drafters();
                 repl_pos = 0;
                 first_turn = true;
+                repl_history.clear();
                 std::printf("[REPL] KV cache & DeltaNet state reset.\n");
                 continue;
             }
@@ -1551,22 +1771,44 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "[REPL ERROR] prefill failed (rc=%d)\n", rc);
                 continue;
             }
+            repl_history.insert(repl_history.end(), turn_ids.begin(), turn_ids.end());
 
             std::string pending;
             int32_t gen_n = 0;
             auto t0 = Clock::now();
-            while (gen_n < max_tokens && repl_pos < max_ctx) {
-                if (is_eos(next_tok)) break;
+            if (!is_eos(next_tok) && gen_n < max_tokens && repl_pos < max_ctx) {
                 std::string s = tok.decode_streaming(next_tok, pending, true);
                 if (!s.empty()) { std::fwrite(s.data(), 1, s.size(), stdout); std::fflush(stdout); }
+                repl_history.push_back(next_tok);
                 gen_n++;
-                if (gen_n >= max_tokens || repl_pos >= max_ctx) break;
-                int32_t step_tok = -1;
-                float ms = 0.0f;
-                rc = magatama_model_step(handle, next_tok, repl_pos, 1, &step_tok, &ms);
-                if (rc != 0) { std::fprintf(stderr, "\n[REPL ERROR] decode failed (rc=%d)\n", rc); break; }
-                repl_pos++;
-                next_tok = step_tok;
+                if (gen_n < max_tokens && repl_pos < max_ctx) {
+                    if (repl_use_spec) {
+                        rc = run_spec_decode(next_tok, repl_pos, max_tokens - gen_n, repl_history,
+                            [&](int32_t tok_id) -> bool {
+                                repl_history.push_back(tok_id);
+                                if (is_eos(tok_id)) return false;
+                                std::string piece = tok.decode_streaming(tok_id, pending, true);
+                                if (!piece.empty()) { std::fwrite(piece.data(), 1, piece.size(), stdout); std::fflush(stdout); }
+                                gen_n++;
+                                return (gen_n < max_tokens);
+                            }, nullptr, nullptr);
+                        if (rc != 0) { std::fprintf(stderr, "\n[REPL ERROR] spec decode failed (rc=%d)\n", rc); }
+                    } else {
+                        while (gen_n < max_tokens && repl_pos < max_ctx) {
+                            int32_t step_tok = -1;
+                            float ms = 0.0f;
+                            rc = magatama_model_step(handle, next_tok, repl_pos, 1, &step_tok, &ms);
+                            if (rc != 0) { std::fprintf(stderr, "\n[REPL ERROR] decode failed (rc=%d)\n", rc); break; }
+                            repl_pos++;
+                            next_tok = step_tok;
+                            repl_history.push_back(next_tok);
+                            if (is_eos(next_tok)) break;
+                            std::string piece = tok.decode_streaming(next_tok, pending, true);
+                            if (!piece.empty()) { std::fwrite(piece.data(), 1, piece.size(), stdout); std::fflush(stdout); }
+                            gen_n++;
+                        }
+                    }
+                }
             }
             if (!pending.empty()) { std::fwrite(pending.data(), 1, pending.size(), stdout); }
             double wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -1620,16 +1862,16 @@ int main(int argc, char** argv) {
 
                 // Reset state and configure per-request sampling
                 magatama_model_reset(handle);
-                if (dflash_handle) magatama_dflash_crop_kv(dflash_handle, 0);
+                reset_drafters();
                 MgtmSamplingParams sp{};
                 sp.temperature = creq.temperature;
                 sp.top_p       = creq.top_p;
                 sp.top_k       = creq.top_k;
                 sp.seed        = (creq.seed != 0) ? creq.seed : (uint64_t)std::time(nullptr) + req_counter;
                 int32_t src = magatama_model_set_sampling(handle, &sp);
-        if (src != 0) {
-            std::fprintf(stderr, "[WARN] magatama_model_set_sampling failed (rc=%d)\n", src);
-        }
+                if (src != 0) {
+                    std::fprintf(stderr, "[WARN] magatama_model_set_sampling failed (rc=%d)\n", src);
+                }
 
                 std::string chat_str = magatama::http::format_qwen_chat_prompt(creq.messages, no_think);
                 std::vector<int32_t> ids = tok.encode(chat_str);
@@ -1653,35 +1895,48 @@ int main(int argc, char** argv) {
                 std::string full_text;
                 std::string finish_reason = "length";
                 int32_t comp_tokens = 0;
+                const bool req_use_spec = (spec_mode != magatama::SpecMode::BASELINE && creq.temperature <= 0.0f);
 
                 if (creq.stream) {
                     if (!writer.begin_sse()) return;
                     writer.send_str(magatama::http::build_sse_chunk(comp_id, creq.model, created, "", "", true));
                 }
 
-                while (comp_tokens < req_max_tok && cur_pos < max_ctx) {
-                    if (is_eos(next_tok)) {
+                auto emit_serve_token = [&](int32_t tok_id) -> bool {
+                    if (is_eos(tok_id)) {
                         finish_reason = "stop";
-                        break;
+                        return false;
                     }
-                    std::string piece = tok.decode_streaming(next_tok, pending, true);
+                    std::string piece = tok.decode_streaming(tok_id, pending, true);
                     if (!piece.empty()) {
                         if (creq.stream) {
                             if (!writer.send_str(magatama::http::build_sse_chunk(comp_id, creq.model, created, piece, ""))) {
-                                break;
+                                return false;
                             }
                         } else {
                             full_text += piece;
                         }
                     }
                     comp_tokens++;
-                    if (comp_tokens >= req_max_tok || cur_pos >= max_ctx) break;
-                    int32_t step_tok = -1;
-                    float ms = 0.0f;
-                    err = magatama_model_step(handle, next_tok, cur_pos, 1, &step_tok, &ms);
-                    if (err != 0) break;
-                    cur_pos++;
-                    next_tok = step_tok;
+                    return (comp_tokens < req_max_tok);
+                };
+
+                if (comp_tokens < req_max_tok && cur_pos < max_ctx) {
+                    if (emit_serve_token(next_tok) && comp_tokens < req_max_tok && cur_pos < max_ctx) {
+                        if (req_use_spec) {
+                            run_spec_decode(next_tok, cur_pos, req_max_tok - comp_tokens, ids, emit_serve_token, nullptr, nullptr);
+                        } else {
+                            while (comp_tokens < req_max_tok && cur_pos < max_ctx) {
+                                int32_t step_tok = -1;
+                                float ms = 0.0f;
+                                err = magatama_model_step(handle, next_tok, cur_pos, 1, &step_tok, &ms);
+                                if (err != 0) break;
+                                cur_pos++;
+                                next_tok = step_tok;
+                                if (!emit_serve_token(next_tok)) break;
+                            }
+                        }
+                    }
                 }
                 if (!pending.empty()) {
                     if (creq.stream) {
@@ -1806,195 +2061,10 @@ int main(int argc, char** argv) {
             }
         }
     } else if (!is_eos(cur_tok) && max_tokens > 1 && pos < max_ctx) {
-        struct SpecRuntime {
-            void* target = nullptr;
-            void* mtp    = nullptr;
-            void* dflash = nullptr;
-            void* eagle3 = nullptr;
-            int32_t max_ctx = 4096;
-            int32_t mtp_saved_kv_pos = 0;
-            int32_t last_draft_count = 0;
-        } rt{handle, mtp_handle, dflash_handle, eagle3_handle, max_ctx, 0, 0};
-
-        magatama::TargetCallbacks target_cb;
-        target_cb.handle = handle;
-        target_cb.step = [&](void* h, int32_t token_id, int32_t p, int32_t compute_logits,
-                             int32_t* out_next_token, float* out_step_ms) -> int32_t {
-            return magatama_model_step_batch(h, &token_id, 1, p, compute_logits, out_next_token, out_step_ms);
-        };
-        target_cb.step_batch = [&](void* h, const int32_t* token_ids, int32_t M, int32_t pos0,
-                                   int32_t compute_logits, int32_t* out_next_tokens, float* out_step_ms) -> int32_t {
-            return magatama_model_step_batch(h, token_ids, M, pos0, compute_logits, out_next_tokens, out_step_ms);
-        };
-        target_cb.snapshot_state    = magatama_model_snapshot_state;
-        target_cb.restore_state     = magatama_model_restore_state;
-        target_cb.rollback_deltanet = magatama_model_rollback_deltanet;
-        target_cb.step_tree         = magatama_model_step_tree;
-        target_cb.commit_tree_path  = magatama_model_commit_tree_path;
-
-        magatama::DrafterCallbacks mtp_cb;
-        if (eagle3_handle) {
-            mtp_cb.kind = magatama::DrafterKind::MTP;
-            mtp_cb.user_data = &rt;
-            mtp_cb.max_k = 7;
-            mtp_cb.is_autoregressive = true;
-            mtp_cb.draft_block = [](void* ud, const magatama::DraftRequest& req, magatama::DraftOutput* out) -> int32_t {
-                auto* r = static_cast<SpecRuntime*>(ud);
-                r->mtp_saved_kv_pos = magatama_eagle3_get_kv_pos(r->eagle3);
-                int32_t rem = (std::min)(r->max_ctx - req.pos - 1, r->max_ctx - r->mtp_saved_kv_pos - 1);
-                int32_t k_eff = (std::min)(req.max_draft_tokens, rem);
-                if (k_eff <= 0) { out->count = 0; out->has_margins = false; out->draft_ms = 0.0f; return 0; }
-                r->last_draft_count = k_eff;
-                float dms = 0.0f;
-                int32_t err = magatama_eagle3_draft(
-                    r->target, r->eagle3,
-                    req.last_token, req.pos, req.tap_row_idx, k_eff,
-                    out->tokens, out->margins, &dms
-                );
-                if (err != 0) return err;
-                out->count = k_eff;
-                out->has_margins = true;
-                out->draft_ms = dms;
-                return 0;
-            };
-            mtp_cb.on_commit = [](void* ud, int32_t, int32_t n_emitted, int32_t, int32_t, int32_t, int32_t) {
-                auto* r = static_cast<SpecRuntime*>(ud);
-                int32_t adv = (n_emitted < r->last_draft_count) ? n_emitted : r->last_draft_count;
-                magatama_eagle3_sync_kv_pos(r->eagle3, r->mtp_saved_kv_pos + adv);
-            };
-            mtp_cb.draft_tree = [](void* ud, int32_t last_tok, int32_t p, int32_t tap_row,
-                                   magatama::SpecTree* tree, float* out_ms) -> int32_t {
-                auto* r = static_cast<SpecRuntime*>(ud);
-                r->mtp_saved_kv_pos = magatama_eagle3_get_kv_pos(r->eagle3);
-                return magatama_eagle3_draft_tree(
-                    r->target, r->eagle3, last_tok, p, tap_row,
-                    tree->num_nodes, tree->parent, tree->depth, tree->tokens, out_ms
-                );
-            };
-            mtp_cb.on_commit_tree = [](void* ud, const int32_t* accepted_nodes, int32_t num_accepted) {
-                auto* r = static_cast<SpecRuntime*>(ud);
-                magatama_eagle3_commit_tree_kv(r->eagle3, r->mtp_saved_kv_pos, accepted_nodes, num_accepted);
-            };
-        } else if (mtp_handle) {
-            mtp_cb.kind = magatama::DrafterKind::MTP;
-            mtp_cb.user_data = &rt;
-            mtp_cb.max_k = 7;
-            mtp_cb.is_autoregressive = true;
-            mtp_cb.draft_block = [](void* ud, const magatama::DraftRequest& req, magatama::DraftOutput* out) -> int32_t {
-                auto* r = static_cast<SpecRuntime*>(ud);
-                r->mtp_saved_kv_pos = magatama_mtp_get_kv_pos(r->mtp);
-                int32_t rem = (std::min)(r->max_ctx - req.pos - 1, r->max_ctx - r->mtp_saved_kv_pos - 1);
-                int32_t k_eff = (std::min)(req.max_draft_tokens, rem);
-                if (k_eff <= 0) { out->count = 0; out->has_margins = false; out->draft_ms = 0.0f; return 0; }
-                r->last_draft_count = k_eff;
-                float dms = 0.0f;
-                int32_t err = magatama_mtp_draft(
-                    r->target, r->mtp,
-                    req.last_token, req.pos, req.tap_row_idx, k_eff,
-                    out->tokens, out->margins, &dms
-                );
-                if (err != 0) return err;
-                out->count = k_eff;
-                out->has_margins = true;
-                out->draft_ms = dms;
-                return 0;
-            };
-            mtp_cb.on_commit = [](void* ud, int32_t, int32_t n_emitted, int32_t, int32_t, int32_t, int32_t) {
-                auto* r = static_cast<SpecRuntime*>(ud);
-                // Clamp KV advance to written draft slots so full-accept never exposes an unwritten slot
-                int32_t adv = (n_emitted < r->last_draft_count) ? n_emitted : r->last_draft_count;
-                magatama_mtp_sync_kv_pos(r->mtp, r->mtp_saved_kv_pos + adv);
-            };
-        }
-
-        magatama::DrafterCallbacks dflash_cb;
-        const bool dflash_need_margins = (spec_mode == magatama::SpecMode::DSPARK || spec_mode == magatama::SpecMode::DFLY);
-        if (dflash_handle) {
-            dflash_cb.kind = magatama::DrafterKind::DFLASH;
-            dflash_cb.user_data = &rt;
-            dflash_cb.max_k = 15;
-            dflash_cb.is_autoregressive = false;
-            dflash_cb.draft_block = [dflash_need_margins](void* ud, const magatama::DraftRequest& req, magatama::DraftOutput* out) -> int32_t {
-                auto* r = static_cast<SpecRuntime*>(ud);
-                int32_t bs = 4;
-                if (req.max_draft_tokens + 1 > 8) bs = 16;
-                else if (req.max_draft_tokens + 1 > 4) bs = 8;
-                if (req.pos + bs > r->max_ctx) {
-                    if (req.pos + 8 <= r->max_ctx) bs = 8;
-                    else if (req.pos + 4 <= r->max_ctx) bs = 4;
-                    else { out->count = 0; out->has_margins = false; out->draft_ms = 0.0f; return 0; }
-                }
-                int32_t err = magatama_dflash_crop_kv(r->dflash, req.pos);
-                if (err != 0) return err;
-                float dms = 0.0f;
-                err = magatama_dflash_draft(
-                    r->target, r->dflash,
-                    req.last_token, req.pos, bs,
-                    out->tokens, dflash_need_margins ? out->margins : nullptr, &dms
-                );
-                if (err != 0) return err;
-                out->count = (std::min)(req.max_draft_tokens, bs - 1);
-                out->has_margins = dflash_need_margins;
-                out->draft_ms = dms;
-                return 0;
-            };
-            dflash_cb.on_commit = [](void* ud, int32_t, int32_t n_emit, int32_t, int32_t new_pos, int32_t, int32_t) {
-                auto* r = static_cast<SpecRuntime*>(ud);
-                int32_t old_pos = new_pos - n_emit;
-                if (old_pos < 0) old_pos = 0;
-                magatama_dflash_crop_kv(r->dflash, old_pos);
-                if (n_emit > 0) {
-                    magatama_dflash_ingest_ctx(r->target, r->dflash, n_emit, old_pos);
-                }
-            };
-        }
-
-        magatama::SpecConfig cfg;
-        cfg.mode      = spec_mode;
-        cfg.max_ctx   = max_ctx;
-        cfg.eos_token = primary_eos_id;
-        if (verify_m > 0) {
-            cfg.mtp_m    = verify_m;
-            cfg.eagle3_m = verify_m;
-            cfg.dflash_m = verify_m;
-        }
-
-        magatama::SuffixDrafter suffix_state;
-        suffix_state.seed(prompt_ids.data(), prompt_ids.size());
-        suffix_state.append(first_tok);
-        const char* sa_env = std::getenv("MAGATAMA_SUFFIX_ASSIST");
-        const bool enable_suffix = (spec_mode == magatama::SpecMode::SUFFIX) || !(sa_env && sa_env[0] == '0');
-        const int32_t suffix_min_match = (spec_mode == magatama::SpecMode::SUFFIX) ? 3 : 4;
-
-        magatama::DrafterCallbacks suffix_cb;
-        if (enable_suffix) {
-            suffix_cb.kind = magatama::DrafterKind::SUFFIX;
-            suffix_cb.user_data = &suffix_state;
-            suffix_cb.max_k = 7;
-            suffix_cb.is_autoregressive = false;
-            suffix_cb.draft_block = [suffix_min_match](void* ud, const magatama::DraftRequest& req, magatama::DraftOutput* out) -> int32_t {
-                auto* s = static_cast<magatama::SuffixDrafter*>(ud);
-                int32_t mlen = 0;
-                int32_t cnt = s->propose(req.max_draft_tokens, suffix_min_match, out->tokens, &mlen);
-                // Cap short suffix matches (len < 6) to M=4 (3 draft tokens) so we never waste M=8 verify on weak hits
-                if (mlen < 6 && cnt > 3) cnt = 3;
-                out->count = cnt;
-                out->has_margins = false;
-                out->draft_ms = 0.01f;
-                return 0;
-            };
-        }
-
-        magatama::SpeculativeScheduler sched(target_cb, cfg, mtp_cb, dflash_cb);
-        if (enable_suffix) {
-            sched.set_suffix_drafter(suffix_cb);
-        }
-        std::vector<int32_t> spec_tokens;
-        rc = sched.generate(first_tok, pos, max_tokens - 1, &spec_tokens, 0, 1,
+        rc = run_spec_decode(first_tok, pos, max_tokens - 1, prompt_ids,
             [&](int32_t tok_id) -> bool {
                 cur_tok = tok_id;
                 generated.push_back(tok_id);
-                suffix_state.append(tok_id);
                 dec_steps++;
                 if (is_eos(tok_id)) {
                     return false;
@@ -2002,13 +2072,10 @@ int main(int argc, char** argv) {
                 std::string s = tok.decode_streaming(tok_id, pending_utf8, true);
                 if (!s.empty()) { std::fwrite(s.data(), 1, s.size(), stdout); std::fflush(stdout); }
                 return true;
-            });
+            }, &spec_stats, &decode_gpu_ms);
         if (rc != 0) {
             std::fprintf(stderr, "\n[ERROR] SpeculativeScheduler::generate failed (rc=%d)\n", rc);
         }
-        spec_stats = sched.finalized_stats();
-        decode_gpu_ms = spec_stats.draft_ms + spec_stats.verify_ms + spec_stats.rollback_ms;
-        pos = sched.current_pos();
     }
     double decode_wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_dec0).count();
 
