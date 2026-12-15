@@ -55,8 +55,11 @@ function Invoke-PtxasSpillGate {
     $PyArgs = @($GateScript)
     if ($AllowStack) { $PyArgs += "--allow-stack-frame" }
     $PyArgs += $LogPath
-    & python @PyArgs
-    return ($LASTEXITCODE -eq 0)
+    $gateOut = & python @PyArgs
+    $gateOk = ($LASTEXITCODE -eq 0)
+    # Keep the gate's return value a single bool (stdout must not leak into the pipeline result).
+    $gateOut | ForEach-Object { Write-Host $_ }
+    return $gateOk
 }
 
 $Sources = New-Object System.Collections.Generic.List[string]

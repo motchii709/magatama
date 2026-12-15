@@ -3,6 +3,7 @@
 // JSON/SSE helpers for Magatama's `--serve` API server (Issue #29).
 
 #include <cctype>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +23,7 @@
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -472,7 +474,15 @@ inline bool parse_http_request(const std::string& raw, HttpRequest& out, size_t&
             std::string val = line.substr(vs);
             out.headers[key] = val;
             if (key == "content-length") {
-                content_length = (size_t)std::strtoull(val.c_str(), nullptr, 10);
+                // Strict decimal parse: reject signs, whitespace, garbage and overflow.
+                if (val.empty()) return false;
+                uint64_t cl = 0;
+                for (char ch : val) {
+                    if (ch < '0' || ch > '9') return false;
+                    cl = cl * 10 + (uint64_t)(ch - '0');
+                    if (cl > 1073741824ULL) return false; // 1 GiB hard cap
+                }
+                content_length = (size_t)cl;
             }
         }
         pos = nl + 2;
@@ -500,6 +510,8 @@ public:
         BOOL opt = TRUE;
         ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
 #else
+        // SSE clients routinely disconnect first; without this a single closed tab kills the server.
+        ::signal(SIGPIPE, SIG_IGN);
         int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
         if (listen_fd < 0) {
             std::fprintf(stderr, "[HTTP] socket() failed\n");
@@ -555,6 +567,9 @@ public:
             DWORD snd_ms = 60000;
             ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rcv_ms, sizeof(rcv_ms));
             ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&snd_ms, sizeof(snd_ms));
+            // SSE streams many small writes; disable Nagle to avoid delayed-ACK stalls
+            int nodelay = 1;
+            ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, (const char*)&nodelay, sizeof(nodelay));
 #else
             socklen_t cli_len = sizeof(cli);
             int cfd = ::accept(listen_fd, (sockaddr*)&cli, &cli_len);
@@ -563,10 +578,12 @@ public:
             timeval snd_tv{60, 0};
             ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
             ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+            int nodelay = 1;
+            ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 #endif
             std::string raw;
             raw.reserve(4096);
-            char buf[4096];
+            char buf[16384];
             HttpRequest req;
             size_t header_end = 0;
             size_t content_len = 0;
@@ -582,11 +599,12 @@ public:
                 return low.find(needle) != std::string::npos;
             };
 
-            auto decode_chunked_complete = [&](const std::string& s, size_t start, std::string& decoded, bool& bad_chunk) -> bool {
-                decoded.clear();
+            // Incremental: `cursor` persists across recv calls and only advances past fully received chunks,
+            // so each byte is decoded once (previously the whole body was re-parsed on every recv).
+            auto decode_chunked_complete = [&](const std::string& s, size_t& cursor, std::string& decoded, bool& bad_chunk) -> bool {
                 bad_chunk = false;
-                size_t pos = start;
                 while (true) {
+                    size_t pos = cursor;
                     size_t crlf = s.find("\r\n", pos);
                     if (crlf == std::string::npos) return false;
                     std::string sz_line = s.substr(pos, crlf - pos);
@@ -612,11 +630,12 @@ public:
                     if (pos + chunk_sz + 2 > s.size()) return false;
                     decoded.append(s, pos, chunk_sz);
                     if (s[pos + chunk_sz] != '\r' || s[pos + chunk_sz + 1] != '\n') { bad_chunk = true; return false; }
-                    pos += chunk_sz + 2;
+                    cursor = pos + chunk_sz + 2;
                 }
             };
 
             std::string chunked_body;
+            size_t chunk_cursor = 0;
             bool chunk_done = false;
             bool chunk_bad = false;
 
@@ -638,6 +657,7 @@ public:
                         auto te_it = req.headers.find("transfer-encoding");
                         if (te_it != req.headers.end() && ci_contains(te_it->second, "chunked")) {
                             is_chunked = true;
+                            chunk_cursor = header_end;
                         }
                         if (!is_chunked && header_end + content_len > kMaxReqBytes) {
                             payload_too_large = true;
@@ -653,7 +673,7 @@ public:
                 }
                 if (headers_ready) {
                     if (is_chunked) {
-                        chunk_done = decode_chunked_complete(raw, header_end, chunked_body, chunk_bad);
+                        chunk_done = decode_chunked_complete(raw, chunk_cursor, chunked_body, chunk_bad);
                         if (chunk_done || chunk_bad) break;
                     } else if (raw.size() >= header_end + content_len) {
                         break;
@@ -676,7 +696,7 @@ public:
                 } else {
                     if (content_len > 0 && raw.size() >= header_end) {
                         size_t avail = raw.size() - header_end;
-                        req.body = raw.substr(header_end, (avail < content_len) ? avail : content_len);
+                        req.body.assign(raw, header_end, (avail < content_len) ? avail : content_len);
                     }
                     if (req.method == "OPTIONS") {
                         writer.send_cors_preflight();

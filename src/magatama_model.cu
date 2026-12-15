@@ -834,6 +834,8 @@ void deltanet_recurrence_tile_kernel(
     const float v_pred = alpha * (s_part[0][lane] + s_part[1][lane] + s_part[2][lane] + s_part[3][lane]);
     const float vh     = __ldg(qkv + 4096 + h * 128 + j);
     const float delta  = beta * (vh - v_pred);
+    // Ensure every warp has read s_part for v_pred before any warp overwrites it with out_j.
+    __syncthreads();
 
     // 3. Update state from shared memory (ZERO second DRAM read!) + write Sh_out + partial out_j
     float oj = 0.0f;
@@ -1943,7 +1945,7 @@ MGTM_API int32_t magatama_model_load_on_device(
         if (_e != cudaSuccess) return fail_load((code), (what), _e); \
     } while (0)
 
-    MGTM_LOAD_CUDA(cudaSetDevice(0), -7, "cudaSetDevice(0)");
+    MGTM_LOAD_CUDA(cudaSetDevice(device_id), -7, "cudaSetDevice");
     MGTM_LOAD_CUDA(cudaStreamCreate(&m->stream), -7, "cudaStreamCreate");
 
     // Proactive VRAM budget guard (Issue #28): check free GDDR6 before allocating weights + state/KV
@@ -2299,18 +2301,18 @@ MGTM_API int32_t magatama_model_reset(void* handle) {
     auto* m = static_cast<Qwen35Model*>(handle);
     const size_t ssm_bytes = 24ULL * 32 * 128 * 128 * sizeof(float);
     const size_t conv_bytes = 24ULL * 8192 * 4 * sizeof(float);
-    cudaMemsetAsync(m->d_ssm_slab, 0, ssm_bytes, m->stream);
-    cudaMemsetAsync(m->d_conv_slab, 0, conv_bytes, m->stream);
-    if (m->d_kv_slab && m->kv_slab_bytes > 0) {
+    cudaError_t ce = cudaMemsetAsync(m->d_ssm_slab, 0, ssm_bytes, m->stream);
+    if (ce == cudaSuccess) ce = cudaMemsetAsync(m->d_conv_slab, 0, conv_bytes, m->stream);
+    if (ce == cudaSuccess && m->d_kv_slab && m->kv_slab_bytes > 0) {
         // Issue #58: Clear Full Attention KV cache so resuming at non-zero pos never reads stale KV
-        cudaMemsetAsync(m->d_kv_slab, 0, m->kv_slab_bytes, m->stream);
+        ce = cudaMemsetAsync(m->d_kv_slab, 0, m->kv_slab_bytes, m->stream);
     }
-    if (m->d_kv_scale_slab && m->kv_scale_slab_bytes > 0) {
-        cudaMemsetAsync(m->d_kv_scale_slab, 0, m->kv_scale_slab_bytes, m->stream);
+    if (ce == cudaSuccess && m->d_kv_scale_slab && m->kv_scale_slab_bytes > 0) {
+        ce = cudaMemsetAsync(m->d_kv_scale_slab, 0, m->kv_scale_slab_bytes, m->stream);
     }
-    if (m->dn_pingpong_active && m->d_ssm_backup && m->d_conv_backup) {
-        cudaMemsetAsync(m->d_ssm_backup, 0, ssm_bytes, m->stream);
-        cudaMemsetAsync(m->d_conv_backup, 0, conv_bytes, m->stream);
+    if (ce == cudaSuccess && m->dn_pingpong_active && m->d_ssm_backup && m->d_conv_backup) {
+        ce = cudaMemsetAsync(m->d_ssm_backup, 0, ssm_bytes, m->stream);
+        if (ce == cudaSuccess) ce = cudaMemsetAsync(m->d_conv_backup, 0, conv_bytes, m->stream);
     }
     m->dn_active_bank = 0;
     m->dn_snapshot_bank = 0;
@@ -2318,7 +2320,11 @@ MGTM_API int32_t magatama_model_reset(void* handle) {
     m->dn_has_shadow = false;
     m->sample_step = 0;
     sync_dn_ptrs_async(m, 0, 0);
-    cudaStreamSynchronize(m->stream);
+    if (ce == cudaSuccess) ce = cudaStreamSynchronize(m->stream);
+    if (ce != cudaSuccess) {
+        cudaGetLastError(); // clear sticky error so the next request is not poisoned
+        return -4;
+    }
     return 0;
 }
 
@@ -2345,7 +2351,8 @@ MGTM_API int32_t magatama_model_set_sampling(
         (next.temperature != m->sampling.temperature) ||
         (next.top_p != m->sampling.top_p) ||
         (next.top_k != m->sampling.top_k) ||
-        (next.seed != m->sampling.seed);
+        // Greedy path ignores the seed; do not destroy/re-capture CUDA Graphs for seed-only changes.
+        (next.temperature > 0.0f && next.seed != m->sampling.seed);
     m->sampling = next;
     m->sample_step = 0;
     if (changed) {
@@ -2355,6 +2362,12 @@ MGTM_API int32_t magatama_model_set_sampling(
             m->graph_logits_exec = nullptr;
         }
         swap_destroy_batch_graphs(m);
+        // Allow failed captures to be retried after a settings change.
+        m->graph_logits_failed = false;
+        m->graph_nologits_failed = false;
+        m->batch_swap_graph_failed = false;
+        cudaError_t ce = cudaGetLastError();
+        if (ce != cudaSuccess) { cudaGetLastError(); return -4; }
     }
     return 0;
 }
@@ -2587,7 +2600,8 @@ static void record_forward_kernels(magatama::Qwen35Model* m, bool compute_logits
                 m->d_qkv, m->d_k, m->d_v, L.q_norm, L.k_norm, L.k_cache, L.v_cache, L.k_scale, L.v_scale, m->d_pos
             );
             int g_o = (L.o_proj.dtype == 10) ? 64 : 128;
-            if (m->max_ctx >= 8192 && m->d_fa_part_o && m->d_fa_part_ml) {
+            if (m->max_ctx >= 512 && m->d_fa_part_o && m->d_fa_part_ml) {
+            // FlashDecoding Split-KV (also used for 4K-class models; short sequences degenerate to split 0 inside the kernel)
                 // Issue #53: FlashDecoding Split-KV (256 blocks across all SMs for 8K-256K scaling)
                 full_attn_decode_splitk_kernel<<<dim3(16, Qwen35Model::FA_SPLIT_K), 32, 0, m->stream>>>(
                     m->d_qkv, L.k_cache, L.v_cache, L.k_scale, L.v_scale, m->d_fa_part_o, m->d_fa_part_ml, m->d_pos
@@ -3252,12 +3266,19 @@ static void ensure_batch_graph_captured(
             cudaGraphExec_t& pg = m->batch_swap_prefix_graph[m_idx][ht_i][sd_i];
             if (!pg) {
                 cudaGraph_t graph = nullptr;
-                if (cudaStreamBeginCapture(m->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                cudaError_t ce = cudaStreamBeginCapture(m->stream, cudaStreamCaptureModeThreadLocal);
+                if (ce == cudaSuccess) {
                     record_forward_batch_range(m, 0, sb, M, false, save_dn);
-                    if (cudaStreamEndCapture(m->stream, &graph) == cudaSuccess && graph) {
-                        cudaGraphInstantiate(&pg, graph, nullptr, nullptr, 0);
+                    ce = cudaStreamEndCapture(m->stream, &graph);
+                    if (ce == cudaSuccess && graph) {
+                        ce = cudaGraphInstantiate(&pg, graph, nullptr, nullptr, 0);
                         cudaGraphDestroy(graph);
                     }
+                }
+                if (ce != cudaSuccess || !pg) {
+                    m->batch_swap_graph_failed = true;
+                    std::fprintf(stderr, "[MGTM-GRAPH] batch swap prefix capture failed: %s\n", cudaGetErrorString(ce));
+                    cudaGetLastError();
                 }
             }
         }
@@ -3265,24 +3286,38 @@ static void ensure_batch_graph_captured(
             cudaGraphExec_t& lg = m->batch_swap_layer_graph[m_idx][s][ht_i][sd_i];
             if (!lg) {
                 cudaGraph_t graph = nullptr;
-                if (cudaStreamBeginCapture(m->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                cudaError_t ce = cudaStreamBeginCapture(m->stream, cudaStreamCaptureModeThreadLocal);
+                if (ce == cudaSuccess) {
                     record_forward_batch_range(m, sb + s, sb + s + 1, M, false, save_dn);
-                    if (cudaStreamEndCapture(m->stream, &graph) == cudaSuccess && graph) {
-                        cudaGraphInstantiate(&lg, graph, nullptr, nullptr, 0);
+                    ce = cudaStreamEndCapture(m->stream, &graph);
+                    if (ce == cudaSuccess && graph) {
+                        ce = cudaGraphInstantiate(&lg, graph, nullptr, nullptr, 0);
                         cudaGraphDestroy(graph);
                     }
+                }
+                if (ce != cudaSuccess || !lg) {
+                    m->batch_swap_graph_failed = true;
+                    std::fprintf(stderr, "[MGTM-GRAPH] batch swap layer capture failed: %s\n", cudaGetErrorString(ce));
+                    cudaGetLastError();
                 }
             }
         }
         cudaGraphExec_t& sg = m->batch_swap_suffix_graph[m_idx][wl_i][ht_i][sd_i];
         if (!sg) {
             cudaGraph_t graph = nullptr;
-            if (cudaStreamBeginCapture(m->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+            cudaError_t ce = cudaStreamBeginCapture(m->stream, cudaStreamCaptureModeThreadLocal);
+            if (ce == cudaSuccess) {
                 record_forward_batch_range(m, se, Qwen35Model::NUM_LAYERS, M, want_logits, save_dn);
-                if (cudaStreamEndCapture(m->stream, &graph) == cudaSuccess && graph) {
-                    cudaGraphInstantiate(&sg, graph, nullptr, nullptr, 0);
+                ce = cudaStreamEndCapture(m->stream, &graph);
+                if (ce == cudaSuccess && graph) {
+                    ce = cudaGraphInstantiate(&sg, graph, nullptr, nullptr, 0);
                     cudaGraphDestroy(graph);
                 }
+            }
+            if (ce != cudaSuccess || !sg) {
+                m->batch_swap_graph_failed = true;
+                std::fprintf(stderr, "[MGTM-GRAPH] batch swap suffix capture failed: %s\n", cudaGetErrorString(ce));
+                cudaGetLastError();
             }
         }
     }

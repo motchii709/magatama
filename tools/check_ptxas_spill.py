@@ -35,6 +35,7 @@ def audit_log(log_path: Path, allow_stack: bool = False) -> int:
                 "stack": 0,
                 "spill_stores": 0,
                 "spill_loads": 0,
+                "seen_resource_record": False,
             }
             records.append(current)
             continue
@@ -45,6 +46,7 @@ def audit_log(log_path: Path, allow_stack: bool = False) -> int:
             current["stack"] = int(m.group(1))
             current["spill_stores"] = int(m.group(2))
             current["spill_loads"] = int(m.group(3))
+            current["seen_resource_record"] = True
             continue
         m = RE_REGS.search(line)
         if m:
@@ -56,15 +58,19 @@ def audit_log(log_path: Path, allow_stack: bool = False) -> int:
         print(f"[CI GATE FAIL] {log_path}: No ptxas entry functions found.", file=sys.stderr)
         return 1
 
+    # Fail closed: a kernel entry without a parsed spill/resource record must not
+    # silently count as "0 bytes spill" (guards against ptxas format drift / truncated logs).
     violations = [
         r for r in records
-        if r["spill_stores"] > 0 or r["spill_loads"] > 0 or ((not allow_stack) and r["stack"] > 0)
+        if (not r["seen_resource_record"])
+        or r["spill_stores"] > 0 or r["spill_loads"] > 0 or ((not allow_stack) and r["stack"] > 0)
     ]
     print(f"ptxas 0-Spill Gate ({log_path.name}): audited={len(records)} violations={len(violations)}")
     if violations:
         for v in violations:
+            reason = "missing-resource-record" if not v["seen_resource_record"] else "spill"
             print(
-                f"  VIOLATION arch={v['arch']} regs={v['regs']} stack={v['stack']} "
+                f"  VIOLATION({reason}) arch={v['arch']} regs={v['regs']} stack={v['stack']} "
                 f"spill_stores={v['spill_stores']} spill_loads={v['spill_loads']} kernel={v['kernel']}",
                 file=sys.stderr,
             )
