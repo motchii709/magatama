@@ -225,7 +225,7 @@ try {
                 $needsDflash = ($mode -eq "dflash" -or $mode -eq "dfly" -or ($mode -eq "dspark" -and -not $hasMtpFile))
 
                 if (-not $skipReason -and $needsMtp) {
-                    if (-not (Test-Path -LiteralPath $Mtp)) {
+                    if ([string]::IsNullOrWhiteSpace($Mtp) -or -not (Test-Path -LiteralPath $Mtp)) {
                         $skipReason = "SKIP(no-mtp-file)"
                     } elseif (-not $MtpFlag) {
                         $skipReason = "SKIP(no-mtp-flag)"
@@ -234,7 +234,7 @@ try {
                     }
                 }
                 if (-not $skipReason -and $needsDflash) {
-                    if (-not (Test-Path -LiteralPath $Dflash)) {
+                    if ([string]::IsNullOrWhiteSpace($Dflash) -or -not (Test-Path -LiteralPath $Dflash)) {
                         $skipReason = "SKIP(no-dflash-file)"
                     } elseif (-not $DflashFlag) {
                         $skipReason = "SKIP(no-dflash-flag)"

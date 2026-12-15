@@ -1227,6 +1227,11 @@ int main(int argc, char** argv) {
         prompt.assign((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
     }
 
+    if (serve_mode && interactive) {
+        std::fprintf(stderr, "[ERROR] --serve and --interactive cannot be used together.\n");
+        return 1;
+    }
+
     if (tok_path.empty()) {
         std::fprintf(stderr, "[ERROR] Missing required --tokenizer <path> (or MAGATAMA_TOKENIZER env var)\n");
         print_usage(args[0].c_str());
@@ -1248,7 +1253,11 @@ int main(int argc, char** argv) {
 
     std::string full_prompt = prompt;
     if (use_chat) {
-        full_prompt = "<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n";
+        full_prompt.clear();
+        if (!system_prompt.empty()) {
+            full_prompt += "<|im_start|>system\n" + system_prompt + "<|im_end|>\n";
+        }
+        full_prompt += "<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n";
         if (no_think) full_prompt += "<think>\n\n</think>\n\n";
     }
 
@@ -1423,15 +1432,18 @@ int main(int argc, char** argv) {
         const bool need_m = (spec_mode == magatama::SpecMode::DSPARK || spec_mode == magatama::SpecMode::DFLY);
         magatama_dflash_warmup(handle, dflash_handle, need_m ? 1 : 0);
     }
-    // Pre-capture CUDA Graph instances for batch verification M in {1, 2, 4, 8, 16}
-    // and pre-allocate DeltaNet ping-pong buffers before timed prefill/decode (Issues #23, #24).
+    // Pre-capture CUDA Graph instances for batch verification + prefill M in {1, 2, 4, 8, 16}
+    // with both want_logits=1 and want_logits=0 (Issues #23, #24, #153), and warn on failure (Issue #128).
     {
         auto t_w0 = Clock::now();
         const bool is_spec = (spec_mode != magatama::SpecMode::BASELINE);
-        const int32_t m_mask = is_spec ? 0x1F : 0x01; // {1,2,4,8,16} for spec, {1} for baseline
-        rc = magatama_model_warmup_graphs(handle, m_mask, 0x1, is_spec ? 1 : 0);
+        const int32_t m_mask = 0x1F; // {1,2,4,8,16} so prefill never lazily captures on first request
+        const int32_t l_mask = 0x3;  // both want_logits=1 (bit0) and want_logits=0 (bit1)
+        int32_t w_rc = magatama_model_warmup_graphs(handle, m_mask, l_mask, is_spec ? 1 : 0);
         double w_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_w0).count();
-        if (rc == 0 && bench_mode) {
+        if (w_rc != 0) {
+            std::fprintf(stderr, "[WARN] magatama_model_warmup_graphs failed (rc=%d, %.1f ms); continuing with fallback\n", w_rc, w_ms);
+        } else if (bench_mode) {
             int32_t pp = magatama_model_is_deltanet_pingpong(handle);
             std::printf("[WARMUP] CUDA Graphs pre-captured (mask=0x%X, %.1f ms) | DeltaNet Ping-Pong=%s\n",
                         m_mask, w_ms, (pp == 1) ? "VRAM (0ms rollback)" : "host-fallback");
@@ -1807,6 +1819,7 @@ int main(int argc, char** argv) {
                     repl_use_spec ? magatama::spec_mode_name(spec_mode) : "BASELINE");
         std::fflush(stdout);
         int32_t repl_pos = 0;
+        int32_t repl_exit = 0;
         bool first_turn = true;
         std::vector<int32_t> repl_history;
         std::string line;
@@ -1873,13 +1886,13 @@ int main(int argc, char** argv) {
                                     gen_n++;
                                     return (gen_n < max_tokens);
                                 }, nullptr, nullptr);
-                            if (rc != 0) { std::fprintf(stderr, "\n[REPL ERROR] spec decode failed (rc=%d)\n", rc); }
+                            if (rc != 0) { std::fprintf(stderr, "\n[REPL ERROR] spec decode failed (rc=%d)\n", rc); repl_exit = 1; }
                         } else {
                             while (gen_n < max_tokens && repl_pos < max_ctx) {
                                 int32_t step_tok = -1;
                                 float ms = 0.0f;
                                 rc = magatama_model_step(handle, next_tok, repl_pos, 1, &step_tok, &ms);
-                                if (rc != 0) { std::fprintf(stderr, "\n[REPL ERROR] decode failed (rc=%d)\n", rc); break; }
+                                if (rc != 0) { std::fprintf(stderr, "\n[REPL ERROR] decode failed (rc=%d)\n", rc); repl_exit = 1; break; }
                                 repl_pos++;
                                 next_tok = step_tok;
                                 repl_history.push_back(next_tok);
@@ -1898,7 +1911,7 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
         }
         cleanup_all();
-        return 0;
+        return repl_exit;
     }
 
     // Issue #29 Mode B: Lightweight OpenAI-compatible HTTP server (--serve)
@@ -1941,20 +1954,27 @@ int main(int argc, char** argv) {
                     return;
                 }
 
-                // Reset state and configure per-request sampling
-                magatama_model_reset(handle);
+                // Reset state and configure per-request sampling (Issues #127, #152)
+                int32_t reset_rc = magatama_model_reset(handle);
+                if (reset_rc != 0) {
+                    writer.send_json(500, "Internal Server Error", "{\"error\":{\"message\":\"Model state reset failed\"}}");
+                    return;
+                }
                 reset_drafters();
                 MgtmSamplingParams sp{};
-                sp.temperature = creq.temperature;
+                sp.temperature = (creq.temperature > 0.0f) ? creq.temperature : 0.0f;
                 sp.top_p       = creq.top_p;
                 sp.top_k       = creq.top_k;
-                sp.seed        = (creq.seed != 0) ? creq.seed : (uint64_t)std::time(nullptr) + req_counter;
+                sp.seed        = (sp.temperature > 0.0f)
+                               ? ((creq.seed != 0) ? creq.seed : (uint64_t)std::time(nullptr) + req_counter)
+                               : 0x9E3779B97F4A7C15ULL;
                 int32_t src = magatama_model_set_sampling(handle, &sp);
                 if (src != 0) {
-                    std::fprintf(stderr, "[WARN] magatama_model_set_sampling failed (rc=%d)\n", src);
+                    writer.send_json(500, "Internal Server Error", "{\"error\":{\"message\":\"Sampling configuration failed\"}}");
+                    return;
                 }
 
-                std::string chat_str = magatama::http::format_qwen_chat_prompt(creq.messages, no_think);
+                std::string chat_str = magatama::http::format_qwen_chat_prompt(creq.messages, no_think, system_prompt);
                 std::vector<int32_t> ids = tok.encode(chat_str);
                 int32_t req_max_tok = (creq.max_tokens > 0) ? creq.max_tokens : max_tokens;
                 if (ids.empty() || (int32_t)ids.size() + 1 >= max_ctx) {
@@ -1976,11 +1996,12 @@ int main(int argc, char** argv) {
                 std::string full_text;
                 std::string finish_reason = "length";
                 int32_t comp_tokens = 0;
+                bool client_gone = false;
                 const bool req_use_spec = (spec_mode != magatama::SpecMode::BASELINE && creq.temperature <= 0.0f);
 
                 if (creq.stream) {
                     if (!writer.begin_sse()) return;
-                    writer.send_str(magatama::http::build_sse_chunk(comp_id, creq.model, created, "", "", true));
+                    if (!writer.send_str(magatama::http::build_sse_chunk(comp_id, creq.model, created, "", "", true))) return;
                 }
 
                 auto emit_serve_token = [&](int32_t tok_id) -> bool {
@@ -1992,6 +2013,7 @@ int main(int argc, char** argv) {
                     if (!piece.empty()) {
                         if (creq.stream) {
                             if (!writer.send_str(magatama::http::build_sse_chunk(comp_id, creq.model, created, piece, ""))) {
+                                client_gone = true;
                                 return false;
                             }
                         } else {
@@ -2002,16 +2024,17 @@ int main(int argc, char** argv) {
                     return (comp_tokens < req_max_tok);
                 };
 
+                int32_t gen_err = 0;
                 if (comp_tokens < req_max_tok && cur_pos < max_ctx) {
                     if (emit_serve_token(next_tok) && comp_tokens < req_max_tok && cur_pos < max_ctx) {
                         if (req_use_spec) {
-                            run_spec_decode(next_tok, cur_pos, req_max_tok - comp_tokens, ids, emit_serve_token, nullptr, nullptr);
+                            gen_err = run_spec_decode(next_tok, cur_pos, req_max_tok - comp_tokens, ids, emit_serve_token, nullptr, nullptr);
                         } else {
                             while (comp_tokens < req_max_tok && cur_pos < max_ctx) {
                                 int32_t step_tok = -1;
                                 float ms = 0.0f;
-                                err = magatama_model_step(handle, next_tok, cur_pos, 1, &step_tok, &ms);
-                                if (err != 0) break;
+                                gen_err = magatama_model_step(handle, next_tok, cur_pos, 1, &step_tok, &ms);
+                                if (gen_err != 0) break;
                                 cur_pos++;
                                 next_tok = step_tok;
                                 if (!emit_serve_token(next_tok)) break;
@@ -2019,17 +2042,27 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                if (!pending.empty()) {
+                // Issue #133: replace incomplete trailing UTF-8 bytes with U+FFFD instead of emitting invalid UTF-8 JSON
+                if (!pending.empty() && !client_gone) {
+                    std::string safe_tail = "\xEF\xBF\xBD";
+                    pending.clear();
                     if (creq.stream) {
-                        writer.send_str(magatama::http::build_sse_chunk(comp_id, creq.model, created, pending, ""));
+                        if (!writer.send_str(magatama::http::build_sse_chunk(comp_id, creq.model, created, safe_tail, ""))) {
+                            client_gone = true;
+                        }
                     } else {
-                        full_text += pending;
+                        full_text += safe_tail;
                     }
                 }
 
                 if (creq.stream) {
-                    writer.send_str(magatama::http::build_sse_chunk(comp_id, creq.model, created, "", finish_reason));
-                    writer.send_str("data: [DONE]\n\n");
+                    if (!client_gone) {
+                        const std::string fr = (gen_err != 0) ? "error" : finish_reason;
+                        writer.send_str(magatama::http::build_sse_chunk(comp_id, creq.model, created, "", fr));
+                        writer.send_str("data: [DONE]\n\n");
+                    }
+                } else if (gen_err != 0) {
+                    writer.send_json(500, "Internal Server Error", "{\"error\":{\"message\":\"Decode failed\"}}");
                 } else {
                     std::string resp = magatama::http::build_chat_completion_json(
                         comp_id, creq.model, created, full_text, (int32_t)ids.size(), comp_tokens, finish_reason);

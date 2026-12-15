@@ -3,8 +3,11 @@
 // JSON/SSE helpers for Magatama's `--serve` API server (Issue #29).
 
 #include <cctype>
+#include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -207,6 +210,12 @@ struct MiniJson {
         return false;
     }
 
+    bool parse_null() {
+        skip_ws();
+        if (p + 4 <= end && std::memcmp(p, "null", 4) == 0) { p += 4; return true; }
+        return false;
+    }
+
     bool skip_value() {
         skip_ws();
         if (p >= end) return false;
@@ -245,37 +254,59 @@ inline bool parse_chat_completion_request(const std::string& body, ChatCompletio
     detail::MiniJson cur{body.data(), body.data() + body.size()};
     if (!cur.consume('{')) return false;
     if (cur.consume('}')) return true;
+    auto clamp_i32 = [](double v, int32_t lo, int32_t hi) -> int32_t {
+        if (!std::isfinite(v)) return lo;
+        if (v < (double)lo) return lo;
+        if (v > (double)hi) return hi;
+        return (int32_t)v;
+    };
     std::string k;
     while (cur.p < cur.end) {
         if (!cur.parse_string(k) || !cur.consume(':')) return false;
         if (k == "model") {
-            if (!cur.parse_string(out.model)) return false;
+            if (!cur.parse_null() && !cur.parse_string(out.model)) return false;
         } else if (k == "max_tokens" || k == "max_completion_tokens") {
-            double v = 0.0;
-            if (!cur.parse_number(v)) return false;
-            out.max_tokens = (int32_t)v;
+            if (!cur.parse_null()) {
+                double v = 0.0;
+                if (!cur.parse_number(v)) return false;
+                out.max_tokens = clamp_i32(v, 0, 1000000);
+            }
         } else if (k == "temperature") {
-            double v = 0.0;
-            if (!cur.parse_number(v)) return false;
-            out.temperature = (float)v;
-            out.has_temperature = true;
+            if (!cur.parse_null()) {
+                double v = 0.0;
+                if (!cur.parse_number(v)) return false;
+                if (!std::isfinite(v) || v < 0.0) v = 0.0;
+                if (v > 100.0) v = 100.0;
+                out.temperature = (float)v;
+                out.has_temperature = true;
+            }
         } else if (k == "top_p") {
-            double v = 1.0;
-            if (!cur.parse_number(v)) return false;
-            out.top_p = (float)v;
-            out.has_top_p = true;
+            if (!cur.parse_null()) {
+                double v = 1.0;
+                if (!cur.parse_number(v)) return false;
+                if (!std::isfinite(v) || v <= 0.0) v = 0.0;
+                if (v > 1.0) v = 1.0;
+                out.top_p = (float)v;
+                out.has_top_p = true;
+            }
         } else if (k == "top_k") {
-            double v = 0.0;
-            if (!cur.parse_number(v)) return false;
-            out.top_k = (int32_t)v;
-            out.has_top_k = true;
+            if (!cur.parse_null()) {
+                double v = 0.0;
+                if (!cur.parse_number(v)) return false;
+                out.top_k = clamp_i32(v, 0, 1000000);
+                out.has_top_k = true;
+            }
         } else if (k == "seed") {
-            double v = 0.0;
-            if (!cur.parse_number(v)) return false;
-            out.seed = (uint64_t)(v >= 0.0 ? v : 0.0);
-            out.has_seed = true;
+            if (!cur.parse_null()) {
+                double v = 0.0;
+                if (!cur.parse_number(v)) return false;
+                if (!std::isfinite(v) || v < 0.0) v = 0.0;
+                if (v > 9007199254740991.0) v = 9007199254740991.0;
+                out.seed = (uint64_t)v;
+                out.has_seed = true;
+            }
         } else if (k == "stream") {
-            if (!cur.parse_bool(out.stream)) return false;
+            if (!cur.parse_null() && !cur.parse_bool(out.stream)) return false;
         } else if (k == "messages") {
             if (!cur.consume('[')) return false;
             if (!cur.consume(']')) {
@@ -292,6 +323,39 @@ inline bool parse_chat_completion_request(const std::string& body, ChatCompletio
                                 cur.skip_ws();
                                 if (cur.p < cur.end && *cur.p == '"') {
                                     if (!cur.parse_string(msg.content)) return false;
+                                } else if (cur.parse_null()) {
+                                    msg.content.clear();
+                                } else if (cur.consume('[')) {
+                                    // Issue #132: support OpenAI multimodal content array by concatenating text parts
+                                    if (!cur.consume(']')) {
+                                        while (cur.p < cur.end) {
+                                            if (cur.consume('{')) {
+                                                std::string part_type, part_text;
+                                                if (!cur.consume('}')) {
+                                                    std::string pk;
+                                                    while (cur.p < cur.end) {
+                                                        if (!cur.parse_string(pk) || !cur.consume(':')) return false;
+                                                        if (pk == "type") {
+                                                            if (!cur.parse_string(part_type)) return false;
+                                                        } else if (pk == "text") {
+                                                            if (!cur.parse_null() && !cur.parse_string(part_text)) return false;
+                                                        } else {
+                                                            if (!cur.skip_value()) return false;
+                                                        }
+                                                        if (cur.consume('}')) break;
+                                                        if (!cur.consume(',')) return false;
+                                                    }
+                                                }
+                                                if ((part_type.empty() || part_type == "text") && !part_text.empty()) {
+                                                    msg.content += part_text;
+                                                }
+                                            } else {
+                                                if (!cur.skip_value()) return false;
+                                            }
+                                            if (cur.consume(']')) break;
+                                            if (!cur.consume(',')) return false;
+                                        }
+                                    }
                                 } else {
                                     if (!cur.skip_value()) return false;
                                 }
@@ -301,6 +365,9 @@ inline bool parse_chat_completion_request(const std::string& body, ChatCompletio
                             if (cur.consume('}')) break;
                             if (!cur.consume(',')) return false;
                         }
+                    }
+                    if (!msg.role.empty() && msg.role != "system" && msg.role != "user" && msg.role != "assistant") {
+                        return false;
                     }
                     out.messages.push_back(std::move(msg));
                     if (cur.consume(']')) break;
@@ -316,11 +383,29 @@ inline bool parse_chat_completion_request(const std::string& body, ChatCompletio
     return false;
 }
 
-inline std::string format_qwen_chat_prompt(const std::vector<ChatMessage>& messages, bool no_think = true) {
+inline std::string format_qwen_chat_prompt(
+    const std::vector<ChatMessage>& messages,
+    bool no_think = true,
+    const std::string& default_system = "")
+{
     std::string out;
+    bool has_client_system = false;
     for (const auto& m : messages) {
-        std::string role = m.role.empty() ? "user" : m.role;
-        out += "<|im_start|>" + role + "\n" + m.content + "<|im_end|>\n";
+        if (m.role == "system") { has_client_system = true; break; }
+    }
+    if (!default_system.empty() && !has_client_system) {
+        out += "<|im_start|>system\n" + default_system + "<|im_end|>\n";
+    }
+    bool merged_default_system = false;
+    for (const auto& m : messages) {
+        std::string role = (m.role == "system" || m.role == "user" || m.role == "assistant")
+                         ? m.role : "user";
+        if (role == "system" && !default_system.empty() && !merged_default_system) {
+            out += "<|im_start|>system\n" + default_system + "\n\n" + m.content + "<|im_end|>\n";
+            merged_default_system = true;
+        } else {
+            out += "<|im_start|>" + role + "\n" + m.content + "<|im_end|>\n";
+        }
     }
     out += "<|im_start|>assistant\n";
     if (no_think) out += "<think>\n\n</think>\n\n";
@@ -394,6 +479,8 @@ public:
         while (sent < len) {
 #ifdef _WIN32
             int n = ::send(fd_, data + sent, (int)(len - sent), 0);
+#elif defined(MSG_NOSIGNAL)
+            ssize_t n = ::send(fd_, data + sent, len - sent, MSG_NOSIGNAL);
 #else
             ssize_t n = ::send(fd_, data + sent, len - sent, 0);
 #endif
@@ -445,7 +532,14 @@ private:
     SocketHandle fd_;
 };
 
-inline bool parse_http_request(const std::string& raw, HttpRequest& out, size_t& header_end, size_t& content_length) {
+inline bool parse_http_request(
+    const std::string& raw,
+    HttpRequest& out,
+    size_t& header_end,
+    size_t& content_length,
+    bool* out_bad_content_length = nullptr)
+{
+    if (out_bad_content_length) *out_bad_content_length = false;
     size_t sep = raw.find("\r\n\r\n");
     if (sep == std::string::npos) return false;
     header_end = sep + 4;
@@ -474,10 +568,28 @@ inline bool parse_http_request(const std::string& raw, HttpRequest& out, size_t&
             for (char& ch : key) ch = (char)std::tolower((unsigned char)ch);
             size_t vs = colon + 1;
             while (vs < line.size() && (line[vs] == ' ' || line[vs] == '\t')) ++vs;
-            std::string val = line.substr(vs);
+            size_t ve = line.size();
+            while (ve > vs && (line[ve - 1] == ' ' || line[ve - 1] == '\t')) --ve;
+            std::string val = line.substr(vs, ve - vs);
             out.headers[key] = val;
             if (key == "content-length") {
-                content_length = (size_t)std::strtoull(val.c_str(), nullptr, 10);
+                // Issue #132: strict non-negative decimal Content-Length validation
+                bool digits_ok = !val.empty();
+                for (char ch : val) {
+                    if (ch < '0' || ch > '9') { digits_ok = false; break; }
+                }
+                if (!digits_ok) {
+                    if (out_bad_content_length) *out_bad_content_length = true;
+                    return true;
+                }
+                errno = 0;
+                char* endp = nullptr;
+                unsigned long long parsed = std::strtoull(val.c_str(), &endp, 10);
+                if (errno == ERANGE || !endp || *endp != '\0') {
+                    if (out_bad_content_length) *out_bad_content_length = true;
+                    return true;
+                }
+                content_length = (size_t)parsed;
             }
         }
         pos = nl + 2;
@@ -505,6 +617,8 @@ public:
         BOOL opt = TRUE;
         ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
 #else
+        // Issue #125: ignore SIGPIPE so SSE client disconnects never terminate the server
+        ::signal(SIGPIPE, SIG_IGN);
         int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
         if (listen_fd < 0) {
             std::fprintf(stderr, "[HTTP] socket() failed\n");
@@ -594,7 +708,10 @@ public:
             bool is_chunked = false;
             bool sent_continue = false;
             bool payload_too_large = false;
+            bool bad_content_length = false;
+            bool read_timed_out = false;
             constexpr size_t kMaxReqBytes = 4u * 1024u * 1024u;
+            const auto read_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
 
             auto ci_contains = [](const std::string& hay, const char* needle) -> bool {
                 std::string low = hay;
@@ -602,9 +719,10 @@ public:
                 return low.find(needle) != std::string::npos;
             };
 
-            auto decode_chunked_complete = [&](const std::string& s, size_t start, std::string& decoded, bool& bad_chunk) -> bool {
+            auto decode_chunked_complete = [&](const std::string& s, size_t start, std::string& decoded, bool& bad_chunk, bool& too_large) -> bool {
                 decoded.clear();
                 bad_chunk = false;
+                too_large = false;
                 size_t pos = start;
                 while (true) {
                     size_t crlf = s.find("\r\n", pos);
@@ -618,7 +736,7 @@ public:
                     for (char ch : sz_line) {
                         int hv = detail::MiniJson::hex_val(ch);
                         if (hv < 0) { bad_chunk = true; return false; }
-                        if (chunk_sz > (kMaxReqBytes >> 4)) { bad_chunk = true; return false; }
+                        if (chunk_sz > (kMaxReqBytes >> 4)) { too_large = true; return false; }
                         chunk_sz = (chunk_sz << 4) | (size_t)hv;
                     }
                     pos = crlf + 2;
@@ -627,7 +745,7 @@ public:
                         if (s.find("\r\n\r\n", pos) != std::string::npos) return true;
                         return false;
                     }
-                    if (decoded.size() + chunk_sz > kMaxReqBytes) { bad_chunk = true; return false; }
+                    if (chunk_sz > kMaxReqBytes || decoded.size() > kMaxReqBytes - chunk_sz) { too_large = true; return false; }
                     if (pos + chunk_sz + 2 > s.size()) return false;
                     decoded.append(s, pos, chunk_sz);
                     if (s[pos + chunk_sz] != '\r' || s[pos + chunk_sz + 1] != '\n') { bad_chunk = true; return false; }
@@ -640,40 +758,52 @@ public:
             bool chunk_bad = false;
 
             while (raw.size() < kMaxReqBytes) {
+                if (std::chrono::steady_clock::now() > read_deadline) {
+                    read_timed_out = true;
+                    break;
+                }
 #ifdef _WIN32
                 int n = ::recv(cfd, buf, sizeof(buf), 0);
+                if (n <= 0) {
+                    if (n < 0 && WSAGetLastError() == WSAETIMEDOUT) read_timed_out = true;
+                    break;
+                }
 #else
                 ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+                if (n <= 0) {
+                    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) read_timed_out = true;
+                    break;
+                }
 #endif
-                if (n <= 0) break;
-                if (raw.size() + (size_t)n > kMaxReqBytes) {
+                if ((size_t)n > kMaxReqBytes - raw.size()) {
                     payload_too_large = true;
                     break;
                 }
                 raw.append(buf, (size_t)n);
                 if (!headers_ready) {
-                    headers_ready = parse_http_request(raw, req, header_end, content_len);
+                    headers_ready = parse_http_request(raw, req, header_end, content_len, &bad_content_length);
+                    if (bad_content_length) break;
                     if (headers_ready) {
                         auto te_it = req.headers.find("transfer-encoding");
                         if (te_it != req.headers.end() && ci_contains(te_it->second, "chunked")) {
                             is_chunked = true;
                         }
-                        if (!is_chunked && header_end + content_len > kMaxReqBytes) {
+                        if (!is_chunked && (header_end > kMaxReqBytes || content_len > kMaxReqBytes - header_end)) {
                             payload_too_large = true;
                             break;
                         }
                         auto exp_it = req.headers.find("expect");
                         if (!sent_continue && exp_it != req.headers.end() && ci_contains(exp_it->second, "100-continue")) {
                             const char* cont = "HTTP/1.1 100 Continue\r\n\r\n";
-                            ::send(cfd, cont, (int)std::strlen(cont), 0);
+                            SocketWriter(cfd).send_all(cont, std::strlen(cont));
                             sent_continue = true;
                         }
                     }
                 }
                 if (headers_ready) {
                     if (is_chunked) {
-                        chunk_done = decode_chunked_complete(raw, header_end, chunked_body, chunk_bad);
-                        if (chunk_done || chunk_bad) break;
+                        chunk_done = decode_chunked_complete(raw, header_end, chunked_body, chunk_bad, payload_too_large);
+                        if (chunk_done || chunk_bad || payload_too_large) break;
                     } else if (raw.size() >= header_end + content_len) {
                         break;
                     }
@@ -702,6 +832,10 @@ public:
             SocketWriter writer(cfd);
             if (payload_too_large) {
                 writer.send_json(413, "Payload Too Large", "{\"error\":{\"message\":\"Request exceeds 4 MiB limit\"}}");
+            } else if (read_timed_out) {
+                writer.send_json(408, "Request Timeout", "{\"error\":{\"message\":\"Request read timed out\"}}");
+            } else if (bad_content_length) {
+                writer.send_json(400, "Bad Request", "{\"error\":{\"message\":\"Invalid Content-Length header\"}}");
             } else if (headers_ready) {
                 if (is_chunked) {
                     if (chunk_bad || !chunk_done) {
