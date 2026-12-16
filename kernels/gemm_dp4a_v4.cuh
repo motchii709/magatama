@@ -264,6 +264,56 @@ void gemv_dp4a_m1_kernel(
     }
 }
 
+// Issue #157: K-split M=1 GEMV for small-N projections (e.g. k_proj/v_proj N=1024) on high-SM GPUs.
+template <QuantFmt FMT, int MIN_BLOCKS>
+__global__ __launch_bounds__(128, MIN_BLOCKS)
+void gemv_dp4a_m1_splitk_kernel(
+    const WeightView W,
+    const int4*  __restrict__ X_q8,
+    const float* __restrict__ X_s,
+    float*       __restrict__ Y_out,
+    int N,
+    int K
+) {
+    constexpr int WARPS_PER_BLOCK = 4;
+    constexpr int GROUPS_PER_TILE = (FMT == QuantFmt::Q2_DP4A) ? 8 : 4;
+    constexpr int GROUP_SHIFT     = (FMT == QuantFmt::Q2_DP4A) ? 2 : 3;
+
+    const int tid      = threadIdx.x;
+    const int warp_id  = tid >> 5;
+    const int lane     = tid & 31;
+    const int g_in_t   = lane >> GROUP_SHIFT;
+    const int row      = blockIdx.x * WARPS_PER_BLOCK + warp_id;
+    if (row >= N) return;
+    const int K_tiles  = K >> 9;
+
+    float acc = 0.0f;
+    for (int kt = blockIdx.y; kt < K_tiles; kt += gridDim.y) {
+        const int4  xv   = __ldg(X_q8 + kt * 32 + lane);
+        const float sx_m = __ldg(X_s  + kt * GROUPS_PER_TILE + g_in_t);
+        int32_t w[4];
+        float sw;
+        load_and_unpack_16w<FMT>(W, row, kt, lane, K_tiles, w, sw);
+
+        int32_t dot = 0;
+        dot = __dp4a(w[0], xv.x, dot);
+        dot = __dp4a(w[1], xv.y, dot);
+        dot = __dp4a(w[2], xv.z, dot);
+        dot = __dp4a(w[3], xv.w, dot);
+
+        const float scale = __fmul_rn(sw, sx_m);
+        acc = __fmaf_rn(__int2float_rn(dot), scale, acc);
+    }
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, offset));
+    }
+    if (lane == 0) {
+        atomicAdd(&Y_out[row], acc);
+    }
+}
+
 // Zero-shared-memory, zero-barrier L1-broadcast small-M GEMM kernel (M in {2, 4, 8, 16}).
 // Reads quantized weights W ONCE per row per K-tile and reuses across all M tokens in registers,
 // keeping ROW_TILE=1 for high SM occupancy on sm_61/sm_75/sm_86/sm_89 with 0 bytes register spill.
@@ -465,6 +515,20 @@ inline int get_m1_min_blocks() {
     return cached_mb;
 }
 
+inline int get_gemv_sm_count() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 14;
+    static int cached_dev = -1;
+    static int cached_sm = 14;
+    if (dev == cached_dev) return cached_sm;
+    int sm = 14;
+    if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sm > 0) {
+        cached_sm = sm;
+        cached_dev = dev;
+    }
+    return cached_sm;
+}
+
 template <QuantFmt FMT>
 inline void launch_gemm_dp4a_v4(
     const WeightView& W,
@@ -507,16 +571,33 @@ inline void launch_gemm_dp4a_v4(
     switch (M) {
         case 1: {
             constexpr int R = 1;
-            dim3 grid((N + 4 * R - 1) / (4 * R));
-            dim3 block(128);
-            if (get_m1_min_blocks() >= 12) {
-                gemv_dp4a_m1_kernel<FMT, R, 12><<<grid, block, 0, stream>>>(
-                    W, X_q8, X_s, Y_out, N, K
-                );
+            const int mb = get_m1_min_blocks();
+            if (N > 0 && N <= 1024 && (K >> 9) >= 4 && N < 32 * get_gemv_sm_count()) {
+                constexpr int SPLIT_K = 4;
+                cudaMemsetAsync(Y_out, 0, (size_t)N * sizeof(float), stream);
+                dim3 grid((N + 3) / 4, SPLIT_K);
+                dim3 block(128);
+                if (mb >= 12) {
+                    gemv_dp4a_m1_splitk_kernel<FMT, 12><<<grid, block, 0, stream>>>(
+                        W, X_q8, X_s, Y_out, N, K
+                    );
+                } else {
+                    gemv_dp4a_m1_splitk_kernel<FMT, 8><<<grid, block, 0, stream>>>(
+                        W, X_q8, X_s, Y_out, N, K
+                    );
+                }
             } else {
-                gemv_dp4a_m1_kernel<FMT, R, 8><<<grid, block, 0, stream>>>(
-                    W, X_q8, X_s, Y_out, N, K
-                );
+                dim3 grid((N + 4 * R - 1) / (4 * R));
+                dim3 block(128);
+                if (mb >= 12) {
+                    gemv_dp4a_m1_kernel<FMT, R, 12><<<grid, block, 0, stream>>>(
+                        W, X_q8, X_s, Y_out, N, K
+                    );
+                } else {
+                    gemv_dp4a_m1_kernel<FMT, R, 8><<<grid, block, 0, stream>>>(
+                        W, X_q8, X_s, Y_out, N, K
+                    );
+                }
             }
             break;
         }
