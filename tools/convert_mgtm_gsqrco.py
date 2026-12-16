@@ -731,14 +731,12 @@ def main() -> int:
             X_swi = F.silu(g_out) * u_out
             X_swi_fp = (F.silu(g_out_fp) * u_out_fp) if X_n2_fp is not None else None
             del X_n2, X_n2_fp, g_out, g_out_fp, u_out, u_out_fp, h_d2, Hinv2, L2
-            torch.cuda.empty_cache()
 
             h_dn, Hinv_dn, L_dn = build_hessian_inv(X_swi.reshape(-1, intermediate_size))
             dn_out, dn_out_fp = quant_and_project(f"{pfx}.mlp.down_proj.weight", X_swi, X_swi_fp, h_dn, Hinv_dn, L_dn)
             X_hidden = X_mid + dn_out
             X_hidden_fp = (X_mid_fp + dn_out_fp) if X_mid_fp is not None else None
             del X_mid, X_mid_fp, X_swi, X_swi_fp, dn_out, dn_out_fp, h_dn, Hinv_dn, L_dn, in_ln, post_ln
-            torch.cuda.empty_cache()
             qep_tag = f" QEP(a={qep_alpha})" if qep_alpha > 0.0 else ""
             print(f"  [layer {l:02d}/{num_layers-1:02d}] AWM-RCO{qep_tag} done in {time.perf_counter()-tl:.1f}s (total {time.perf_counter()-t0:.1f}s)", flush=True)
 

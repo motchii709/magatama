@@ -390,6 +390,9 @@ inline std::string format_qwen_chat_prompt(
     const std::string& default_system = "")
 {
     std::string out;
+    size_t est_bytes = default_system.size() + 128;
+    for (const auto& m : messages) est_bytes += m.content.size() + 32;
+    out.reserve(est_bytes);
     bool has_client_system = false;
     for (const auto& m : messages) {
         if (m.role == "system") { has_client_system = true; break; }
@@ -539,7 +542,7 @@ public:
         return send_all(s.data(), s.size());
     }
 
-    bool send_json(int status, const char* status_text, const std::string& json) const {
+    bool send_json(int status, const char* status_text, const std::string& json, bool keep_alive = false) const {
         // Issue #171: Coalesce response headers and body into a single send() syscall.
         std::string resp;
         resp.reserve(256 + json.size());
@@ -553,7 +556,7 @@ public:
                     "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
                     "Content-Length: ");
         resp.append(std::to_string(json.size()));
-        resp.append("\r\nConnection: close\r\n\r\n");
+        resp.append(keep_alive ? "\r\nConnection: keep-alive\r\n\r\n" : "\r\nConnection: close\r\n\r\n");
         resp.append(json);
         return send_str(resp);
     }

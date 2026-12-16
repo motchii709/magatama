@@ -638,7 +638,7 @@ __global__ void quantize_act_q8_kernel(
 // Fused [optional residual_add] + Gemma RMSNorm + Q8 quantization (+ optional FP32 norm write)
 // Issue #39: Single-pass float4/half2/char4 vectorized with barrier-free warp/half-warp Q8 quant
 // (cuts 50 __syncthreads() down to 2 __syncthreads() per call; 64 calls/token).
-// Single block of 256 threads; dim <= 4096 (multiple of 256 -> warp-uniform); G is 64 or 128.
+// Issue #159: Single block of 1024 threads (32 warps, 1 float4/thread, dim <= 4096); G is 64 or 128.
 template <int G>
 __global__ void rmsnorm_gemma_quant_q8_kernel(
     float* __restrict__ x,
@@ -650,8 +650,8 @@ __global__ void rmsnorm_gemma_quant_q8_kernel(
     int dim,
     float eps
 ) {
-    __shared__ float ssum[8];
-    const int tid = threadIdx.x; // 0..255
+    __shared__ float ssum[32];
+    const int tid = threadIdx.x; // 0..1023
     const int dim4 = dim >> 2;   // multiple of 64 -> warp-uniform
 
     float4*       x4 = reinterpret_cast<float4*>(x);
@@ -660,70 +660,61 @@ __global__ void rmsnorm_gemma_quant_q8_kernel(
     char4*        q4 = reinterpret_cast<char4*>(x_q8);
     const half2*  w2 = reinterpret_cast<const half2*>(w);
 
-    float4 vals[4];
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float sum = 0.0f;
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        int idx4 = k * 256 + tid;
-        if (idx4 < dim4) {
-            float4 v = x4[idx4];
-            if (a4) {
-                float4 av = a4[idx4];
-                v.x += av.x; v.y += av.y; v.z += av.z; v.w += av.w;
-                x4[idx4] = v;
-            }
-            vals[k] = v;
-            sum = fmaf(v.x, v.x, sum);
-            sum = fmaf(v.y, v.y, sum);
-            sum = fmaf(v.z, v.z, sum);
-            sum = fmaf(v.w, v.w, sum);
+    if (tid < dim4) {
+        v = x4[tid];
+        if (a4) {
+            float4 av = a4[tid];
+            v.x += av.x; v.y += av.y; v.z += av.z; v.w += av.w;
+            x4[tid] = v;
         }
+        sum = fmaf(v.x, v.x, sum);
+        sum = fmaf(v.y, v.y, sum);
+        sum = fmaf(v.z, v.z, sum);
+        sum = fmaf(v.w, v.w, sum);
     }
     sum = warp_reduce_sum(sum);
     if ((tid & 31) == 0) ssum[tid >> 5] = sum;
     __syncthreads();
     if (tid < 32) {
-        float t = (tid < 8) ? ssum[tid] : 0.0f;
+        float t = ssum[tid];
         t = warp_reduce_sum(t);
         if (tid == 0) ssum[0] = rsqrtf(t / (float)dim + eps);
     }
     __syncthreads();
     const float inv_rms = ssum[0];
 
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        int idx4 = k * 256 + tid;
-        if (idx4 < dim4) {
-            float2 w01 = __half22float2(__ldg(w2 + idx4 * 2));
-            float2 w23 = __half22float2(__ldg(w2 + idx4 * 2 + 1));
-            float4 o;
-            o.x = vals[k].x * inv_rms * (1.0f + w01.x);
-            o.y = vals[k].y * inv_rms * (1.0f + w01.y);
-            o.z = vals[k].z * inv_rms * (1.0f + w23.x);
-            o.w = vals[k].w * inv_rms * (1.0f + w23.y);
-            if (y4) y4[idx4] = o;
+    if (tid < dim4) {
+        float2 w01 = __half22float2(__ldg(w2 + tid * 2));
+        float2 w23 = __half22float2(__ldg(w2 + tid * 2 + 1));
+        float4 o;
+        o.x = v.x * inv_rms * (1.0f + w01.x);
+        o.y = v.y * inv_rms * (1.0f + w01.y);
+        o.z = v.z * inv_rms * (1.0f + w23.x);
+        o.w = v.w * inv_rms * (1.0f + w23.y);
+        if (y4) y4[tid] = o;
 
-            float amax = fmaxf(fmaxf(fabsf(o.x), fabsf(o.y)), fmaxf(fabsf(o.z), fabsf(o.w)));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-            if constexpr (G == 128) {
-                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
-            }
-            const float sc = fmaxf(amax / 127.0f, 1e-8f);
-            if constexpr (G == 128) {
-                if ((tid & 31) == 0) x_s[k * 8 + (tid >> 5)] = sc;
-            } else {
-                if ((tid & 15) == 0) x_s[k * 16 + (tid >> 4)] = sc;
-            }
-            const float inv_sc = 1.0f / sc;
-            auto q8 = [&](float fv) -> int8_t {
-                int qi = __float2int_rn(fv * inv_sc);
-                return static_cast<int8_t>(max(-127, min(127, qi)));
-            };
-            q4[idx4] = make_char4(q8(o.x), q8(o.y), q8(o.z), q8(o.w));
+        float amax = fmaxf(fmaxf(fabsf(o.x), fabsf(o.y)), fmaxf(fabsf(o.z), fabsf(o.w)));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        if constexpr (G == 128) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
         }
+        const float sc = fmaxf(amax / 127.0f, 1e-8f);
+        if constexpr (G == 128) {
+            if ((tid & 31) == 0) x_s[tid >> 5] = sc;
+        } else {
+            if ((tid & 15) == 0) x_s[tid >> 4] = sc;
+        }
+        const float inv_sc = 1.0f / sc;
+        auto q8 = [&](float fv) -> int8_t {
+            int qi = __float2int_rn(fv * inv_sc);
+            return static_cast<int8_t>(max(-127, min(127, qi)));
+        };
+        q4[tid] = make_char4(q8(o.x), q8(o.y), q8(o.z), q8(o.w));
     }
 }
 
@@ -1123,11 +1114,21 @@ __global__ void full_attn_qknorm_rope_cache_kernel(
     __syncthreads();
 
     if (d < 64) {
-        int pair = d & 31;
-        float inv_freq = powf(10000000.0f, -2.0f * (float)pair / 64.0f);
-        float ang = (float)pos * inv_freq;
-        float c = cosf(ang);
-        float s = sinf(ang);
+        // Issue #159: precomputed theta=1e7 inv_freq[0..31] + single sincosf (no per-token powf).
+        static constexpr float kRopeInvFreq[32] = {
+            1.00000000e+00f, 6.04296386e-01f, 3.65174115e-01f, 2.20673412e-01f,
+            1.33352146e-01f, 8.05842131e-02f, 4.86967526e-02f, 2.94272713e-02f,
+            1.77827943e-02f, 1.07460786e-02f, 6.49381615e-03f, 3.92418960e-03f,
+            2.37137368e-03f, 1.43301259e-03f, 8.65964335e-04f, 5.23299124e-04f,
+            3.16227757e-04f, 1.91095297e-04f, 1.15478198e-04f, 6.97830564e-05f,
+            4.21696503e-05f, 2.54829677e-05f, 1.53992652e-05f, 9.30572041e-06f,
+            5.62341325e-06f, 3.39820832e-06f, 2.05352503e-06f, 1.24093776e-06f,
+            7.49894209e-07f, 4.53158364e-07f, 2.73841963e-07f, 1.65481710e-07f,
+        };
+        const int pair = d & 31;
+        const float ang = (float)pos * kRopeInvFreq[pair];
+        float s, c;
+        sincosf(ang, &s, &c);
         float x0 = srot[pair];
         float x1 = srot[pair + 32];
         normed = (d < 32) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
@@ -1476,8 +1477,12 @@ __global__ void argmax_stage2_kernel(
     int32_t* __restrict__ out_idx
 ) {
     const int lane = threadIdx.x;
-    float v = (lane < num_blocks) ? block_vals[lane] : -1e30f;
-    int32_t idx = (lane < num_blocks) ? block_idxs[lane] : 0;
+    float v = -1e30f;
+    int32_t idx = 0;
+    for (int i = lane; i < num_blocks; i += 32) {
+        float cv = block_vals[i];
+        if (cv > v) { v = cv; idx = block_idxs[i]; }
+    }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         float ov = __shfl_down_sync(0xffffffffu, v, off);
@@ -1520,7 +1525,7 @@ __global__ void sample_gumbel_stage1_kernel(
     int32_t best_i = 0;
     for (int i = blockIdx.x * blockDim.x + tid; i < n; i += stride_g) {
         float u = mgtm_splitmix64_u01(step_mix ^ (static_cast<uint64_t>(i) * 0xD1B54A32D192ED03ULL));
-        float gumbel = -logf(-logf(u));
+        float gumbel = -__logf(-__logf(u));
         float v = __ldg(logits + i) * inv_temp + gumbel;
         if (v > best_v) { best_v = v; best_i = i; }
     }
@@ -2734,12 +2739,12 @@ static inline void launch_rmsnorm_quant(
 ) {
     using namespace magatama;
     if (G == 64) {
-        rmsnorm_gemma_quant_q8_kernel<64><<<1, 256, 0, m->stream>>>(
+        rmsnorm_gemma_quant_q8_kernel<64><<<1, 1024, 0, m->stream>>>(
             m->d_x, add_src, w, y_fp32, reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s,
             m->hidden, Qwen35Model::RMS_EPS
         );
     } else {
-        rmsnorm_gemma_quant_q8_kernel<128><<<1, 256, 0, m->stream>>>(
+        rmsnorm_gemma_quant_q8_kernel<128><<<1, 1024, 0, m->stream>>>(
             m->d_x, add_src, w, y_fp32, reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s,
             m->hidden, Qwen35Model::RMS_EPS
         );
@@ -2790,13 +2795,14 @@ static inline void launch_lm_head_select_tokens(
             const float* row_logits = m->d_logits + (size_t)r * Qwen35Model::VOCAB;
             const uint64_t row_off = static_cast<uint64_t>(off + r);
             if (!use_topkp) {
-                sample_gumbel_stage1_kernel<<<28, 256, 0, m->stream>>>(
+                const int gumbel_blks = get_argmax_num_blks();
+                sample_gumbel_stage1_kernel<<<gumbel_blks, 256, 0, m->stream>>>(
                     row_logits, Qwen35Model::VOCAB, inv_temp,
                     m->sampling.seed, m->d_sample_step, row_off,
                     m->d_arg_v, m->d_arg_i
                 );
                 argmax_stage2_kernel<<<1, 32, 0, m->stream>>>(
-                    m->d_arg_v, m->d_arg_i, 28, out_tok + off + r
+                    m->d_arg_v, m->d_arg_i, gumbel_blks, out_tok + off + r
                 );
             } else {
                 sample_block_topk_kernel<<<Qwen35Model::SAMPLE_TOPK_BLOCKS, 256, 0, m->stream>>>(

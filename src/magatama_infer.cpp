@@ -2010,6 +2010,14 @@ int main(int argc, char** argv) {
         if (slash != std::string::npos) model_name = model_name.substr(slash + 1);
         uint64_t req_counter = 0;
         std::vector<int32_t> fed_ids;  // Issue #150: tokens materialized in KV + DeltaNet state for prefix reuse
+        // Issue #168: Per-message token cache across multi-turn --serve requests.
+        std::unordered_map<std::string, std::vector<int32_t>> msg_tok_cache;
+        auto encode_msg_cached = [&](const std::string& segment) -> const std::vector<int32_t>& {
+            auto it = msg_tok_cache.find(segment);
+            if (it != msg_tok_cache.end()) return it->second;
+            if (msg_tok_cache.size() >= 512) msg_tok_cache.clear();
+            return msg_tok_cache.emplace(segment, tok.encode(segment)).first->second;
+        };
 
         int srv_rc = magatama::http::HttpServer::serve(serve_host, serve_port,
             [&](const magatama::http::HttpRequest& req, const magatama::http::SocketWriter& writer) {
@@ -2044,9 +2052,33 @@ int main(int argc, char** argv) {
                     return;
                 }
 
-                // Encode first so a rejected prompt never clobbers cached model state.
-                std::string chat_str = magatama::http::format_qwen_chat_prompt(creq.messages, no_think, system_prompt);
-                std::vector<int32_t> ids = tok.encode(chat_str);
+                // Encode per-message with cache (Issue #168) so multi-turn histories avoid O(history) BPE re-encoding.
+                std::vector<int32_t> ids;
+                {
+                    bool has_client_system = false;
+                    for (const auto& m : creq.messages) {
+                        if (m.role == "system") { has_client_system = true; break; }
+                    }
+                    if (!system_prompt.empty() && !has_client_system) {
+                        const auto& seg = encode_msg_cached("<|im_start|>system\n" + system_prompt + "<|im_end|>\n");
+                        ids.insert(ids.end(), seg.begin(), seg.end());
+                    }
+                    bool merged_default_system = false;
+                    for (const auto& m : creq.messages) {
+                        std::string role = (m.role == "system" || m.role == "user" || m.role == "assistant") ? m.role : "user";
+                        std::string seg_str;
+                        if (role == "system" && !system_prompt.empty() && !merged_default_system) {
+                            seg_str = "<|im_start|>system\n" + system_prompt + "\n\n" + m.content + "<|im_end|>\n";
+                            merged_default_system = true;
+                        } else {
+                            seg_str = "<|im_start|>" + role + "\n" + m.content + "<|im_end|>\n";
+                        }
+                        const auto& seg = encode_msg_cached(seg_str);
+                        ids.insert(ids.end(), seg.begin(), seg.end());
+                    }
+                    const auto& tail_seg = encode_msg_cached(no_think ? "<|im_start|>assistant\n<think>\n\n</think>\n\n" : "<|im_start|>assistant\n");
+                    ids.insert(ids.end(), tail_seg.begin(), tail_seg.end());
+                }
                 int32_t req_max_tok = (creq.max_tokens > 0) ? creq.max_tokens : max_tokens;
                 if (ids.empty() || (int32_t)ids.size() + 1 >= max_ctx) {
                     writer.send_json(400, "Bad Request", "{\"error\":{\"message\":\"Prompt exceeds max_ctx\"}}");
