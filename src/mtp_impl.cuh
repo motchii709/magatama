@@ -93,13 +93,13 @@ static inline void launch_mtp_rmsnorm_quant(
     int G
 ) {
     if (G == 64) {
-        rmsnorm_gemma_quant_q8_kernel<64><<<1, 256, 0, target->stream>>>(
+        rmsnorm_gemma_quant_q8_kernel<64><<<1, 1024, 0, target->stream>>>(
             d_x, add_src, w, y_fp32,
             reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s,
             target->hidden, Qwen35Model::RMS_EPS
         );
     } else {
-        rmsnorm_gemma_quant_q8_kernel<128><<<1, 256, 0, target->stream>>>(
+        rmsnorm_gemma_quant_q8_kernel<128><<<1, 1024, 0, target->stream>>>(
             d_x, add_src, w, y_fp32,
             reinterpret_cast<int8_t*>(target->d_x_q8), target->d_x_s,
             target->hidden, Qwen35Model::RMS_EPS
