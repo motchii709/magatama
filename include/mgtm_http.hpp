@@ -17,6 +17,7 @@
 #include <mutex>
 #include <queue>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -511,6 +512,7 @@ struct HttpRequest {
     std::string path;
     std::map<std::string, std::string> headers;
     std::string body;
+    bool keep_alive = true;
 };
 
 class SocketWriter {
@@ -542,7 +544,14 @@ public:
         return send_all(s.data(), s.size());
     }
 
-    bool send_json(int status, const char* status_text, const std::string& json, bool keep_alive = false) const {
+    void set_keep_alive(bool ka) const { keep_alive_ = ka; }
+    bool is_keep_alive() const { return keep_alive_; }
+
+    bool send_json(int status, const char* status_text, const std::string& json) const {
+        return send_json(status, status_text, json, keep_alive_);
+    }
+
+    bool send_json(int status, const char* status_text, const std::string& json, bool keep_alive) const {
         // Issue #171: Coalesce response headers and body into a single send() syscall.
         std::string resp;
         resp.reserve(256 + json.size());
@@ -562,17 +571,18 @@ public:
     }
 
     bool send_cors_preflight() const {
-        const std::string hdr =
+        std::string full =
             "HTTP/1.1 204 No Content\r\n"
             "Access-Control-Allow-Origin: *\r\n"
             "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
             "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-            "Content-Length: 0\r\n"
-            "Connection: close\r\n\r\n";
-        return send_str(hdr);
+            "Content-Length: 0\r\n";
+        full += (keep_alive_ ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n");
+        return send_str(full);
     }
 
     bool begin_sse() const {
+        keep_alive_ = false;
         const std::string hdr =
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: text/event-stream; charset=utf-8\r\n"
@@ -585,6 +595,7 @@ public:
 
 private:
     SocketHandle fd_;
+    mutable bool keep_alive_ = false;
 };
 
 inline bool parse_http_request(
@@ -598,37 +609,44 @@ inline bool parse_http_request(
     size_t sep = raw.find("\r\n\r\n");
     if (sep == std::string::npos) return false;
     header_end = sep + 4;
-    size_t line_end = raw.find("\r\n");
-    if (line_end == std::string::npos) return false;
-    std::string req_line = raw.substr(0, line_end);
+    std::string_view raw_sv(raw);
+    size_t line_end = raw_sv.find("\r\n");
+    if (line_end == std::string_view::npos) return false;
+    std::string_view req_line = raw_sv.substr(0, line_end);
     size_t sp1 = req_line.find(' ');
-    if (sp1 == std::string::npos) return false;
+    if (sp1 == std::string_view::npos) return false;
     size_t sp2 = req_line.find(' ', sp1 + 1);
-    if (sp2 == std::string::npos) return false;
-    out.method = req_line.substr(0, sp1);
-    out.path   = req_line.substr(sp1 + 1, sp2 - sp1 - 1);
-    size_t qpos = out.path.find('?');
-    if (qpos != std::string::npos) out.path.resize(qpos);
+    if (sp2 == std::string_view::npos) return false;
+    out.method.assign(req_line.substr(0, sp1));
+    std::string_view path_sv = req_line.substr(sp1 + 1, sp2 - sp1 - 1);
+    size_t qpos = path_sv.find('?');
+    if (qpos != std::string_view::npos) path_sv = path_sv.substr(0, qpos);
+    out.path.assign(path_sv);
+    std::string_view ver_sv = req_line.substr(sp2 + 1);
+    out.keep_alive = (ver_sv.find("1.0") == std::string_view::npos);
 
     out.headers.clear();
     content_length = 0;
     size_t pos = line_end + 2;
     while (pos < sep) {
-        size_t nl = raw.find("\r\n", pos);
-        if (nl == std::string::npos || nl > sep) break;
-        std::string line = raw.substr(pos, nl - pos);
+        size_t nl = raw_sv.find("\r\n", pos);
+        if (nl == std::string_view::npos || nl > sep) break;
+        std::string_view line = raw_sv.substr(pos, nl - pos);
         size_t colon = line.find(':');
-        if (colon != std::string::npos) {
-            std::string key = line.substr(0, colon);
+        if (colon != std::string_view::npos) {
+            std::string key(line.substr(0, colon));
             for (char& ch : key) ch = (char)std::tolower((unsigned char)ch);
             size_t vs = colon + 1;
             while (vs < line.size() && (line[vs] == ' ' || line[vs] == '\t')) ++vs;
             size_t ve = line.size();
             while (ve > vs && (line[ve - 1] == ' ' || line[ve - 1] == '\t')) --ve;
-            std::string val = line.substr(vs, ve - vs);
-            out.headers[key] = val;
-            if (key == "content-length") {
-                // Issue #132: strict non-negative decimal Content-Length validation
+            std::string_view val_sv = line.substr(vs, ve - vs);
+            std::string& val = out.headers[std::move(key)];
+            val.assign(val_sv);
+            if (colon == 14 &&
+                std::tolower((unsigned char)line[0]) == 'c' &&
+                out.headers.find("content-length") != out.headers.end() &&
+                val.data() == out.headers["content-length"].data()) {
                 bool digits_ok = !val.empty();
                 for (char ch : val) {
                     if (ch < '0' || ch > '9') { digits_ok = false; break; }
@@ -648,6 +666,13 @@ inline bool parse_http_request(
             }
         }
         pos = nl + 2;
+    }
+    auto conn_it = out.headers.find("connection");
+    if (conn_it != out.headers.end()) {
+        std::string low = conn_it->second;
+        for (char& ch : low) ch = (char)std::tolower((unsigned char)ch);
+        if (low.find("close") != std::string::npos) out.keep_alive = false;
+        else if (low.find("keep-alive") != std::string::npos) out.keep_alive = true;
     }
     return true;
 }
@@ -761,17 +786,7 @@ public:
             std::string raw;
             raw.reserve(4096);
             char buf[16384];
-            HttpRequest req;
-            size_t header_end = 0;
-            size_t content_len = 0;
-            bool headers_ready = false;
-            bool is_chunked = false;
-            bool sent_continue = false;
-            bool payload_too_large = false;
-            bool bad_content_length = false;
-            bool read_timed_out = false;
             constexpr size_t kMaxReqBytes = 4u * 1024u * 1024u;
-            const auto read_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
 
             auto ci_contains = [](const std::string& hay, const char* needle) -> bool {
                 const size_t nlen = std::strlen(needle);
@@ -785,19 +800,18 @@ public:
                 return false;
             };
 
-            // Incremental: `cursor` persists across recv calls and only advances past fully received chunks,
-            // so each byte is decoded once rather than re-parsing from the start on every recv.
-            auto decode_chunked_complete = [&](const std::string& s, size_t& cursor, std::string& decoded, bool& bad_chunk, bool& too_large) -> bool {
+            auto decode_chunked_complete = [&](const std::string& s, size_t& cursor, std::string& decoded,
+                                               size_t& end_pos, bool& bad_chunk, bool& too_large) -> bool {
                 bad_chunk = false;
                 too_large = false;
                 while (true) {
                     size_t pos = cursor;
                     size_t crlf = s.find("\r\n", pos);
                     if (crlf == std::string::npos) return false;
-                    std::string sz_line = s.substr(pos, crlf - pos);
+                    std::string_view sz_line(s.data() + pos, crlf - pos);
                     size_t semi = sz_line.find(';');
-                    if (semi != std::string::npos) sz_line.resize(semi);
-                    while (!sz_line.empty() && (sz_line.back() == ' ' || sz_line.back() == '\t')) sz_line.pop_back();
+                    if (semi != std::string_view::npos) sz_line = sz_line.substr(0, semi);
+                    while (!sz_line.empty() && (sz_line.back() == ' ' || sz_line.back() == '\t')) sz_line.remove_suffix(1);
                     if (sz_line.empty()) { bad_chunk = true; return false; }
                     size_t chunk_sz = 0;
                     for (char ch : sz_line) {
@@ -808,8 +822,15 @@ public:
                     }
                     pos = crlf + 2;
                     if (chunk_sz == 0) {
-                        if (pos + 2 <= s.size() && s[pos] == '\r' && s[pos + 1] == '\n') return true;
-                        if (s.find("\r\n\r\n", pos) != std::string::npos) return true;
+                        if (pos + 2 <= s.size() && s[pos] == '\r' && s[pos + 1] == '\n') {
+                            end_pos = pos + 2;
+                            return true;
+                        }
+                        size_t trl = s.find("\r\n\r\n", pos);
+                        if (trl != std::string::npos) {
+                            end_pos = trl + 4;
+                            return true;
+                        }
                         return false;
                     }
                     if (chunk_sz > kMaxReqBytes || decoded.size() > kMaxReqBytes - chunk_sz) { too_large = true; return false; }
@@ -819,68 +840,6 @@ public:
                     cursor = pos + chunk_sz + 2;
                 }
             };
-
-            std::string chunked_body;
-            size_t chunk_cursor = 0;
-            bool chunk_done = false;
-            bool chunk_bad = false;
-
-            while (raw.size() < kMaxReqBytes) {
-                if (std::chrono::steady_clock::now() > read_deadline) {
-                    read_timed_out = true;
-                    break;
-                }
-#ifdef _WIN32
-                int n = ::recv(cfd, buf, sizeof(buf), 0);
-                if (n <= 0) {
-                    if (n < 0 && WSAGetLastError() == WSAETIMEDOUT) read_timed_out = true;
-                    break;
-                }
-#else
-                ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
-                if (n <= 0) {
-                    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) read_timed_out = true;
-                    break;
-                }
-#endif
-                if ((size_t)n > kMaxReqBytes - raw.size()) {
-                    payload_too_large = true;
-                    break;
-                }
-                raw.append(buf, (size_t)n);
-                if (!headers_ready) {
-                    headers_ready = parse_http_request(raw, req, header_end, content_len, &bad_content_length);
-                    if (bad_content_length) break;
-                    if (headers_ready) {
-                        auto te_it = req.headers.find("transfer-encoding");
-                        if (te_it != req.headers.end() && ci_contains(te_it->second, "chunked")) {
-                            is_chunked = true;
-                            chunk_cursor = header_end;
-                        }
-                        if (!is_chunked && (header_end > kMaxReqBytes || content_len > kMaxReqBytes - header_end)) {
-                            payload_too_large = true;
-                            break;
-                        }
-                        if (!is_chunked && content_len > 0 && raw.capacity() < header_end + content_len) {
-                            raw.reserve(header_end + content_len);
-                        }
-                        auto exp_it = req.headers.find("expect");
-                        if (!sent_continue && exp_it != req.headers.end() && ci_contains(exp_it->second, "100-continue")) {
-                            const char* cont = "HTTP/1.1 100 Continue\r\n\r\n";
-                            SocketWriter(cfd).send_all(cont, std::strlen(cont));
-                            sent_continue = true;
-                        }
-                    }
-                }
-                if (headers_ready) {
-                    if (is_chunked) {
-                        chunk_done = decode_chunked_complete(raw, chunk_cursor, chunked_body, chunk_bad, payload_too_large);
-                        if (chunk_done || chunk_bad || payload_too_large) break;
-                    } else if (raw.size() >= header_end + content_len) {
-                        break;
-                    }
-                }
-            }
 
             auto dispatch = [&](const HttpRequest& r, SocketWriter& w) {
                 if (r.method == "OPTIONS") {
@@ -901,30 +860,144 @@ public:
                 handler(r, w);
             };
 
-            SocketWriter writer(cfd);
-            if (payload_too_large) {
-                writer.send_json(413, "Payload Too Large", "{\"error\":{\"message\":\"Request exceeds 4 MiB limit\"}}");
-            } else if (read_timed_out) {
-                writer.send_json(408, "Request Timeout", "{\"error\":{\"message\":\"Request read timed out\"}}");
-            } else if (bad_content_length) {
-                writer.send_json(400, "Bad Request", "{\"error\":{\"message\":\"Invalid Content-Length header\"}}");
-            } else if (headers_ready) {
-                if (is_chunked) {
-                    if (chunk_bad || !chunk_done) {
-                        writer.send_json(400, "Bad Request", "{\"error\":{\"message\":\"Malformed chunked request body\"}}");
-                    } else {
-                        req.body = std::move(chunked_body);
-                        dispatch(req, writer);
+            HttpRequest req;
+            std::string chunked_body;
+            for (int ka_iter = 0; ka_iter < 128; ++ka_iter) {
+                req.method.clear();
+                req.path.clear();
+                req.headers.clear();
+                req.body.clear();
+                req.keep_alive = true;
+                chunked_body.clear();
+
+                size_t header_end = 0;
+                size_t content_len = 0;
+                size_t chunk_cursor = 0;
+                size_t chunk_end_pos = 0;
+                bool headers_ready = false;
+                bool is_chunked = false;
+                bool sent_continue = false;
+                bool payload_too_large = false;
+                bool bad_content_length = false;
+                bool read_timed_out = false;
+                bool chunk_done = false;
+                bool chunk_bad = false;
+                const auto read_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+
+                auto process_headers = [&]() -> bool {
+                    headers_ready = parse_http_request(raw, req, header_end, content_len, &bad_content_length);
+                    if (bad_content_length) return true;
+                    if (headers_ready) {
+                        auto te_it = req.headers.find("transfer-encoding");
+                        if (te_it != req.headers.end() && ci_contains(te_it->second, "chunked")) {
+                            is_chunked = true;
+                            chunk_cursor = header_end;
+                        }
+                        if (!is_chunked && (header_end > kMaxReqBytes || content_len > kMaxReqBytes - header_end)) {
+                            payload_too_large = true;
+                            return true;
+                        }
+                        if (!is_chunked && content_len > 0 && raw.capacity() < header_end + content_len) {
+                            raw.reserve(header_end + content_len);
+                        }
+                        auto exp_it = req.headers.find("expect");
+                        if (!sent_continue && exp_it != req.headers.end() && ci_contains(exp_it->second, "100-continue")) {
+                            const char* cont = "HTTP/1.1 100 Continue\r\n\r\n";
+                            SocketWriter(cfd).send_all(cont, std::strlen(cont));
+                            sent_continue = true;
+                        }
                     }
-                } else {
-                    if (content_len > 0 && raw.size() >= header_end) {
-                        size_t avail = raw.size() - header_end;
-                        req.body.assign(raw, header_end, (avail < content_len) ? avail : content_len);
+                    return false;
+                };
+
+                bool need_more = true;
+                if (!raw.empty()) {
+                    if (process_headers()) {
+                        need_more = false;
+                    } else if (headers_ready) {
+                        if (is_chunked) {
+                            chunk_done = decode_chunked_complete(raw, chunk_cursor, chunked_body, chunk_end_pos, chunk_bad, payload_too_large);
+                            if (chunk_done || chunk_bad || payload_too_large) need_more = false;
+                        } else if (raw.size() >= header_end + content_len) {
+                            need_more = false;
+                        }
+                    }
+                }
+
+                while (need_more && raw.size() < kMaxReqBytes) {
+                    if (std::chrono::steady_clock::now() > read_deadline) {
+                        read_timed_out = true;
+                        break;
+                    }
+#ifdef _WIN32
+                    int n = ::recv(cfd, buf, sizeof(buf), 0);
+                    if (n <= 0) {
+                        if (n < 0 && WSAGetLastError() == WSAETIMEDOUT) read_timed_out = true;
+                        break;
+                    }
+#else
+                    ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+                    if (n <= 0) {
+                        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) read_timed_out = true;
+                        break;
+                    }
+#endif
+                    if ((size_t)n > kMaxReqBytes - raw.size()) {
+                        payload_too_large = true;
+                        break;
+                    }
+                    raw.append(buf, (size_t)n);
+                    if (!headers_ready && process_headers()) break;
+                    if (headers_ready) {
+                        if (is_chunked) {
+                            chunk_done = decode_chunked_complete(raw, chunk_cursor, chunked_body, chunk_end_pos, chunk_bad, payload_too_large);
+                            if (chunk_done || chunk_bad || payload_too_large) break;
+                        } else if (raw.size() >= header_end + content_len) {
+                            break;
+                        }
+                    }
+                }
+
+                // Clean idle EOF on keep-alive connection before any bytes of next request
+                if (raw.empty() && !payload_too_large && (!read_timed_out || ka_iter > 0)) {
+                    break;
+                }
+
+                SocketWriter writer(cfd);
+                writer.set_keep_alive(req.keep_alive);
+                if (payload_too_large) {
+                    writer.send_json(413, "Payload Too Large", "{\"error\":{\"message\":\"Request exceeds 4 MiB limit\"}}", false);
+                    break;
+                } else if (read_timed_out) {
+                    writer.send_json(408, "Request Timeout", "{\"error\":{\"message\":\"Request read timed out\"}}", false);
+                    break;
+                } else if (bad_content_length) {
+                    writer.send_json(400, "Bad Request", "{\"error\":{\"message\":\"Invalid Content-Length header\"}}", false);
+                    break;
+                } else if (headers_ready) {
+                    size_t consumed = 0;
+                    if (is_chunked) {
+                        if (chunk_bad || !chunk_done) {
+                            writer.send_json(400, "Bad Request", "{\"error\":{\"message\":\"Malformed chunked request body\"}}", false);
+                            break;
+                        }
+                        req.body = std::move(chunked_body);
+                        consumed = chunk_end_pos;
+                    } else {
+                        if (content_len > 0 && raw.size() >= header_end) {
+                            size_t avail = raw.size() - header_end;
+                            req.body.assign(raw, header_end, (avail < content_len) ? avail : content_len);
+                        }
+                        consumed = header_end + content_len;
                     }
                     dispatch(req, writer);
+                    if (!writer.is_keep_alive() || !req.keep_alive) break;
+                    if (raw.size() > consumed) raw.erase(0, consumed);
+                    else raw.clear();
+                } else {
+                    writer.send_json(400, "Bad Request", "{\"error\":{\"message\":\"Malformed HTTP request\"}}", false);
+                    break;
                 }
-            } else {
-                writer.send_json(400, "Bad Request", "{\"error\":{\"message\":\"Malformed HTTP request\"}}");
             }
             close_sock(cfd);
         };

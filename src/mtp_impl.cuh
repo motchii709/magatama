@@ -401,15 +401,19 @@ MGTM_API int32_t magatama_mtp_draft(
     auto* target = static_cast<Qwen35Model*>(target_handle);
     auto* mtp    = static_cast<MtpDrafter*>(mtp_handle);
 
-    if (!target->d_tap_buf || target->num_taps <= 0) return -4;
-    if (tap_row_idx < 0 || tap_row_idx >= Qwen35Model::MAX_BATCH) return -5;
+    if (tap_row_idx < -1 || tap_row_idx >= Qwen35Model::MAX_BATCH) return -5;
     if (mtp->kv_len + num_drafts > mtp->max_ctx) return -6;
 
-    // Resolve hidden-state tap pointer (Issue #139: require layer 31 tap slot to be configured)
-    int slot = target->tap_layer_to_slot[Qwen35Model::NUM_LAYERS - 1];
-    if (slot < 0) return -4;
-    const float* d_hid0 = target->d_tap_buf
-        + ((size_t)slot * Qwen35Model::MAX_BATCH + (size_t)tap_row_idx) * (size_t)target->hidden;
+    // Resolve hidden-state tap pointer (Issue #139: require layer 31 tap slot to be configured).
+    // Issue #161: tap_row_idx == -1 continues from mtp->d_mtp_x (step-by-step early stopping).
+    const float* d_hid0 = nullptr;
+    if (tap_row_idx >= 0) {
+        if (!target->d_tap_buf || target->num_taps <= 0) return -4;
+        int slot = target->tap_layer_to_slot[Qwen35Model::NUM_LAYERS - 1];
+        if (slot < 0) return -4;
+        d_hid0 = target->d_tap_buf
+            + ((size_t)slot * Qwen35Model::MAX_BATCH + (size_t)tap_row_idx) * (size_t)target->hidden;
+    }
 
     cudaSetDevice(target->device_id);
     cudaStream_t stream = target->stream;
@@ -518,7 +522,7 @@ MGTM_API int32_t magatama_mtp_draft(
         // 1. Compact Q8_0 embedding H2D + GPU dequant (Issue #94)
         launch_embed_q8_async(target, &cur_token, 1, mtp->d_mtp_emb, stream);
 
-        if (s == 0) {
+        if (s == 0 && d_hid0 != nullptr) {
             cudaMemcpyAsync(
                 mtp->d_mtp_x, d_hid0,
                 (size_t)target->hidden * sizeof(float),

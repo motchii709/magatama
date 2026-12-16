@@ -702,17 +702,20 @@ MGTM_API int32_t magatama_eagle3_draft(
     auto* target = static_cast<Qwen35Model*>(target_handle);
     auto* e3     = static_cast<Eagle3Drafter*>(eagle3_handle);
 
-    if (!target->d_tap_buf || target->num_taps < 3) return -4;
-    if (tap_row_idx < 0 || tap_row_idx >= Qwen35Model::MAX_BATCH) return -5;
+    if (tap_row_idx < -1 || tap_row_idx >= Qwen35Model::MAX_BATCH) return -5;
     if (e3->kv_len + num_drafts > e3->max_ctx) return -6;
 
-    // Resolve 3-layer hidden tap pointers (Issue #139: fail explicitly on unconfigured tap slot)
+    // Resolve 3-layer hidden tap pointers (Issue #139: fail explicitly on unconfigured tap slot).
+    // Issue #161: tap_row_idx == -1 continues from e3->d_hid (step-by-step early stopping).
     const float* d_h[3] = { nullptr, nullptr, nullptr };
-    for (int t = 0; t < 3; ++t) {
-        int lid = e3->tap_layers[t];
-        int slot = (lid >= 0 && lid < Qwen35Model::NUM_LAYERS) ? target->tap_layer_to_slot[lid] : -1;
-        if (slot < 0) return -4;
-        d_h[t] = target->d_tap_buf + ((size_t)slot * Qwen35Model::MAX_BATCH + (size_t)tap_row_idx) * (size_t)target->hidden;
+    if (tap_row_idx >= 0) {
+        if (!target->d_tap_buf || target->num_taps < 3) return -4;
+        for (int t = 0; t < 3; ++t) {
+            int lid = e3->tap_layers[t];
+            int slot = (lid >= 0 && lid < Qwen35Model::NUM_LAYERS) ? target->tap_layer_to_slot[lid] : -1;
+            if (slot < 0) return -4;
+            d_h[t] = target->d_tap_buf + ((size_t)slot * Qwen35Model::MAX_BATCH + (size_t)tap_row_idx) * (size_t)target->hidden;
+        }
     }
 
     cudaSetDevice(target->device_id);
@@ -735,8 +738,10 @@ MGTM_API int32_t magatama_eagle3_draft(
     const int gidx = want_margins ? 1 : 0;
 
     // Step 0 preamble: fuse 3 target hidden taps -> fc -> e3->d_hid [draft_hidden]
-    launch_e3_concat3_quant(target, d_h[0], d_h[1], d_h[2], g_fc);
-    launch_linear_prequant(target, e3->fc, e3->d_hid);
+    if (tap_row_idx >= 0) {
+        launch_e3_concat3_quant(target, d_h[0], d_h[1], d_h[2], g_fc);
+        launch_linear_prequant(target, e3->fc, e3->d_hid);
+    }
 
     auto emit_e3_step_body = [&]() {
         // 1. Optional embed projection (4096 -> draft_hidden)

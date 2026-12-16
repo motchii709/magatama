@@ -450,6 +450,21 @@ void gemm_dp4a_l1_mr_kernel(
     }
 }
 
+// Issue #155: allow 12 blocks/SM (48 warps/SM) on >=1536-thread/SM GPUs (sm_61/86/89), keep 8 on sm_75.
+inline int get_m1_min_blocks() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 8;
+    static int cached_dev = -1;
+    static int cached_mb = 8;
+    if (dev == cached_dev) return cached_mb;
+    int max_threads = 1024;
+    if (cudaDeviceGetAttribute(&max_threads, cudaDevAttrMaxThreadsPerMultiProcessor, dev) == cudaSuccess) {
+        cached_mb = (max_threads >= 1536) ? 12 : 8;
+        cached_dev = dev;
+    }
+    return cached_mb;
+}
+
 template <QuantFmt FMT>
 inline void launch_gemm_dp4a_v4(
     const WeightView& W,
@@ -492,12 +507,17 @@ inline void launch_gemm_dp4a_v4(
     switch (M) {
         case 1: {
             constexpr int R = 1;
-            constexpr int MB = 8;
             dim3 grid((N + 4 * R - 1) / (4 * R));
             dim3 block(128);
-            gemv_dp4a_m1_kernel<FMT, R, MB><<<grid, block, 0, stream>>>(
-                W, X_q8, X_s, Y_out, N, K
-            );
+            if (get_m1_min_blocks() >= 12) {
+                gemv_dp4a_m1_kernel<FMT, R, 12><<<grid, block, 0, stream>>>(
+                    W, X_q8, X_s, Y_out, N, K
+                );
+            } else {
+                gemv_dp4a_m1_kernel<FMT, R, 8><<<grid, block, 0, stream>>>(
+                    W, X_q8, X_s, Y_out, N, K
+                );
+            }
             break;
         }
         case 2:  launch_l1_mr(std::integral_constant<int,2>{}, std::integral_constant<int,2>{},  std::integral_constant<int,8>{}); break;
@@ -776,7 +796,17 @@ inline void launch_gemm_dp4a_v4_argmax(
         );
     };
     switch (M) {
-        case 1:  run(std::integral_constant<int,4>{}, std::integral_constant<int,1>{},  std::integral_constant<int,8>{}); break;
+        case 1:
+            if (get_m1_min_blocks() >= 12) {
+                if constexpr (FMT == QuantFmt::Q3_DP4A) {
+                    run(std::integral_constant<int,4>{}, std::integral_constant<int,1>{}, std::integral_constant<int,8>{});
+                } else {
+                    run(std::integral_constant<int,4>{}, std::integral_constant<int,1>{}, std::integral_constant<int,10>{});
+                }
+            } else {
+                run(std::integral_constant<int,4>{}, std::integral_constant<int,1>{}, std::integral_constant<int,8>{});
+            }
+            break;
         case 2:  run(std::integral_constant<int,4>{}, std::integral_constant<int,2>{},  std::integral_constant<int,6>{}); break;
         case 4:  run(std::integral_constant<int,4>{}, std::integral_constant<int,4>{},  std::integral_constant<int,6>{}); break;
         case 8:  run(std::integral_constant<int,4>{}, std::integral_constant<int,8>{},  std::integral_constant<int,4>{}); break;
@@ -996,7 +1026,13 @@ inline void launch_gemm_dp4a_v4_argmax_top2(
         );
     };
     switch (M) {
-        case 1:  run(std::integral_constant<int,4>{}, std::integral_constant<int,1>{},  std::integral_constant<int,8>{}); break;
+        case 1:
+            if (get_m1_min_blocks() >= 12) {
+                run(std::integral_constant<int,4>{}, std::integral_constant<int,1>{}, std::integral_constant<int,10>{});
+            } else {
+                run(std::integral_constant<int,4>{}, std::integral_constant<int,1>{}, std::integral_constant<int,8>{});
+            }
+            break;
         case 2:  run(std::integral_constant<int,4>{}, std::integral_constant<int,2>{},  std::integral_constant<int,6>{}); break;
         case 4:  run(std::integral_constant<int,4>{}, std::integral_constant<int,4>{},  std::integral_constant<int,6>{}); break;
         case 8:  run(std::integral_constant<int,4>{}, std::integral_constant<int,8>{},  std::integral_constant<int,4>{}); break;

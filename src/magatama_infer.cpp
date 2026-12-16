@@ -1726,6 +1726,29 @@ int main(int argc, char** argv) {
                 out->draft_ms = dms;
                 return 0;
             };
+            mtp_cb.draft_step = [](void* ud, int32_t step, int32_t prev_token, int32_t p,
+                                   int32_t tap_row, int32_t, int32_t* out_tok, float* out_margin, bool* out_has_m) -> int32_t {
+                auto* r = static_cast<SpecRuntime*>(ud);
+                if (step == 0) {
+                    r->mtp_saved_kv_pos = magatama_eagle3_get_kv_pos(r->eagle3);
+                    r->last_draft_count = 0;
+                    r->last_draft_pos = p;
+                    r->last_draft_token = -1;
+                }
+                int32_t cur_kv = magatama_eagle3_get_kv_pos(r->eagle3);
+                if (p + 1 >= r->max_ctx || cur_kv + 1 >= r->max_ctx) return -6;
+                float dms = 0.0f;
+                int32_t err = magatama_eagle3_draft(
+                    r->target, r->eagle3,
+                    prev_token, p, (step == 0) ? tap_row : -1, 1,
+                    out_tok, out_margin, &dms
+                );
+                if (err != 0) return err;
+                r->last_draft_count = step + 1;
+                r->last_draft_token = *out_tok;
+                if (out_has_m) *out_has_m = true;
+                return 0;
+            };
             mtp_cb.on_commit = [](void* ud, int32_t, int32_t n_emitted, int32_t, int32_t, int32_t, int32_t) {
                 auto* r = static_cast<SpecRuntime*>(ud);
                 int32_t adv = (n_emitted < r->last_draft_count) ? n_emitted : r->last_draft_count;
@@ -1780,6 +1803,29 @@ int main(int argc, char** argv) {
                 out->count = k_eff;
                 out->has_margins = true;
                 out->draft_ms = dms;
+                return 0;
+            };
+            mtp_cb.draft_step = [](void* ud, int32_t step, int32_t prev_token, int32_t p,
+                                   int32_t tap_row, int32_t, int32_t* out_tok, float* out_margin, bool* out_has_m) -> int32_t {
+                auto* r = static_cast<SpecRuntime*>(ud);
+                if (step == 0) {
+                    r->mtp_saved_kv_pos = magatama_mtp_get_kv_pos(r->mtp);
+                    r->last_draft_count = 0;
+                    r->last_draft_pos = p;
+                    r->last_draft_token = -1;
+                }
+                int32_t cur_kv = magatama_mtp_get_kv_pos(r->mtp);
+                if (p + 1 >= r->max_ctx || cur_kv + 1 >= r->max_ctx) return -6;
+                float dms = 0.0f;
+                int32_t err = magatama_mtp_draft(
+                    r->target, r->mtp,
+                    prev_token, p, (step == 0) ? tap_row : -1, 1,
+                    out_tok, out_margin, &dms
+                );
+                if (err != 0) return err;
+                r->last_draft_count = step + 1;
+                r->last_draft_token = *out_tok;
+                if (out_has_m) *out_has_m = true;
                 return 0;
             };
             mtp_cb.on_commit = [](void* ud, int32_t, int32_t n_emitted, int32_t, int32_t, int32_t, int32_t) {
