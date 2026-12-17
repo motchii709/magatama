@@ -1,6 +1,7 @@
 #include "magatama_cuda.h"
 #include "mgtm_mmap.hpp"
 #include "gemm_dp4a_v4.cuh"
+#include "tiered_kv_256k.cuh"
 
 #ifndef _WIN32
 #define _fseeki64 fseeko
@@ -159,6 +160,15 @@ struct Qwen35Model {
     size_t  kv_slab_bytes = 0;
     size_t  kv_scale_slab_bytes = 0;
     uint64_t vram_state_kv_bytes = 0;
+
+    // Page-Selective Tiered KV (256k lossless Host-Pinned Q8_64 + VRAM Min/Max index + Top-K cache)
+    bool    tiered_kv_active = false;
+    int32_t tkv_max_pages    = 0;
+    int32_t tkv_num_segs     = 0;
+    size_t  tkv_vram_bytes   = 0;
+    void*   tkv_seg_hptr[magatama::TKV_MAX_SEGS] = {};
+    magatama::TkvDeviceState  tkv_host_state = {};
+    magatama::TkvDeviceState* d_tkv_state    = nullptr;
 
     // Lazy speculative rollback snapshots (allocated on first snapshot_state or warmup)
     // When resident in VRAM (!backup_on_host), d_ssm_backup / d_conv_backup serve as
@@ -1988,6 +1998,158 @@ MGTM_API int32_t magatama_model_get_eos_ids(
     return n;
 }
 
+static bool tkv_ensure_segments(magatama::Qwen35Model* m, int32_t pos_end) {
+    using namespace magatama;
+    if (!m || !m->tiered_kv_active || pos_end <= 0) return true;
+    const int pages_needed = (pos_end + TKV_PAGE_SIZE - 1) / TKV_PAGE_SIZE;
+    const int segs_needed  = std::min<int>(TKV_MAX_SEGS, (pages_needed + TKV_SEG_PAGES - 1) / TKV_SEG_PAGES);
+    bool updated = false;
+    for (int s = 0; s < segs_needed; ++s) {
+        if (m->tkv_seg_hptr[s] != nullptr) continue;
+        void* hptr = nullptr;
+        void* dptr = nullptr;
+        cudaError_t ce = cudaHostAlloc(&hptr, TKV_SEG_BYTES, cudaHostAllocMapped | cudaHostAllocPortable);
+        if (ce != cudaSuccess) {
+            std::fprintf(stderr, "[TKV-256K] cudaHostAlloc(seg=%d, %.1f MiB) failed: %s\n",
+                         s, (double)TKV_SEG_BYTES / 1048576.0, cudaGetErrorString(ce));
+            return false;
+        }
+        ce = cudaHostGetDevicePointer(&dptr, hptr, 0);
+        if (ce != cudaSuccess) {
+            cudaFreeHost(hptr);
+            std::fprintf(stderr, "[TKV-256K] cudaHostGetDevicePointer(seg=%d) failed: %s\n", s, cudaGetErrorString(ce));
+            return false;
+        }
+        m->tkv_seg_hptr[s] = hptr;
+        m->tkv_host_state.seg_dptr[s] = static_cast<uint8_t*>(dptr);
+        if (s + 1 > m->tkv_num_segs) m->tkv_num_segs = s + 1;
+        updated = true;
+    }
+    if (updated && m->d_tkv_state) {
+        cudaMemcpy(m->d_tkv_state, &m->tkv_host_state, sizeof(TkvDeviceState), cudaMemcpyHostToDevice);
+    }
+    return true;
+}
+
+static void tkv_free(magatama::Qwen35Model* m) {
+    if (!m) return;
+    auto& hs = m->tkv_host_state;
+    if (hs.k_vram) cudaFree(hs.k_vram);
+    if (hs.v_vram) cudaFree(hs.v_vram);
+    if (hs.ks_vram) cudaFree(hs.ks_vram);
+    if (hs.vs_vram) cudaFree(hs.vs_vram);
+    if (hs.k_min) cudaFree(hs.k_min);
+    if (hs.k_max) cudaFree(hs.k_max);
+    if (hs.k_mm_sc) cudaFree(hs.k_mm_sc);
+    if (hs.page_scores) cudaFree(hs.page_scores);
+    if (hs.page_to_slot) cudaFree(hs.page_to_slot);
+    if (hs.slot_to_page) cudaFree(hs.slot_to_page);
+    if (hs.ret_cursor) cudaFree(hs.ret_cursor);
+    if (hs.active_pages) cudaFree(hs.active_pages);
+    if (hs.active_slots) cudaFree(hs.active_slots);
+    if (hs.active_count) cudaFree(hs.active_count);
+    if (hs.miss_pages) cudaFree(hs.miss_pages);
+    if (hs.miss_slots) cudaFree(hs.miss_slots);
+    if (hs.miss_count) cudaFree(hs.miss_count);
+    if (m->d_tkv_state) cudaFree(m->d_tkv_state);
+    for (int s = 0; s < magatama::TKV_MAX_SEGS; ++s) {
+        if (m->tkv_seg_hptr[s]) {
+            cudaFreeHost(m->tkv_seg_hptr[s]);
+            m->tkv_seg_hptr[s] = nullptr;
+        }
+    }
+    std::memset(&hs, 0, sizeof(hs));
+    m->d_tkv_state = nullptr;
+    m->tiered_kv_active = false;
+    m->tkv_max_pages = 0;
+    m->tkv_num_segs = 0;
+    m->tkv_vram_bytes = 0;
+}
+
+static bool tkv_alloc_vram(magatama::Qwen35Model* m, int32_t max_ctx) {
+    using namespace magatama;
+    const int max_pages = (max_ctx + TKV_PAGE_SIZE - 1) / TKV_PAGE_SIZE;
+    if (max_pages <= 0 || max_pages > TKV_MAX_PAGES) {
+        std::fprintf(stderr, "[TKV-256K] max_ctx=%d requires %d pages (max supported: %d = 262,144 tok)\n",
+                     max_ctx, max_pages, TKV_MAX_PAGES);
+        return false;
+    }
+    auto& hs = m->tkv_host_state;
+    std::memset(&hs, 0, sizeof(hs));
+    hs.max_pages = max_pages;
+
+    const size_t kv_bytes = (size_t)TKV_NUM_FA_LAYERS * TKV_TOTAL_SLOTS * TKV_K_PAGE_BYTES;      // 48 MiB each
+    const size_t sc_bytes = (size_t)TKV_NUM_FA_LAYERS * TKV_TOTAL_SLOTS * TKV_KS_PAGE_BYTES;     // 1.5 MiB each
+    const size_t mm_bytes = (size_t)TKV_NUM_FA_LAYERS * max_pages * TKV_KV_HEADS * TKV_HEAD_DIM; // 32 MiB each @256k
+    const size_t ms_bytes = (size_t)TKV_NUM_FA_LAYERS * max_pages * TKV_KV_HEADS * sizeof(half); // 256 KiB @256k
+    const size_t p2s_bytes = (size_t)TKV_NUM_FA_LAYERS * max_pages * sizeof(int32_t);
+    const size_t s2p_bytes = (size_t)TKV_NUM_FA_LAYERS * TKV_RET_SLOTS * sizeof(int32_t);
+
+    auto ok = [](cudaError_t ce) { return ce == cudaSuccess; };
+    if (!ok(cudaMalloc(&hs.k_vram, kv_bytes)) ||
+        !ok(cudaMalloc(&hs.v_vram, kv_bytes)) ||
+        !ok(cudaMalloc(&hs.ks_vram, sc_bytes)) ||
+        !ok(cudaMalloc(&hs.vs_vram, sc_bytes)) ||
+        !ok(cudaMalloc(&hs.k_min, mm_bytes)) ||
+        !ok(cudaMalloc(&hs.k_max, mm_bytes)) ||
+        !ok(cudaMalloc(&hs.k_mm_sc, ms_bytes)) ||
+        !ok(cudaMalloc(&hs.page_scores, (size_t)max_pages * sizeof(float))) ||
+        !ok(cudaMalloc(&hs.page_to_slot, p2s_bytes)) ||
+        !ok(cudaMalloc(&hs.slot_to_page, s2p_bytes)) ||
+        !ok(cudaMalloc(&hs.ret_cursor, (size_t)TKV_NUM_FA_LAYERS * sizeof(int32_t))) ||
+        !ok(cudaMalloc(&hs.active_pages, (size_t)TKV_ACTIVE_MAX * sizeof(int32_t))) ||
+        !ok(cudaMalloc(&hs.active_slots, (size_t)TKV_ACTIVE_MAX * sizeof(int32_t))) ||
+        !ok(cudaMalloc(&hs.active_count, sizeof(int32_t))) ||
+        !ok(cudaMalloc(&hs.miss_pages, (size_t)TKV_TOP_K * sizeof(int32_t))) ||
+        !ok(cudaMalloc(&hs.miss_slots, (size_t)TKV_TOP_K * sizeof(int32_t))) ||
+        !ok(cudaMalloc(&hs.miss_count, sizeof(int32_t))) ||
+        !ok(cudaMalloc(&m->d_tkv_state, sizeof(TkvDeviceState)))) {
+        tkv_free(m);
+        return false;
+    }
+
+    m->tiered_kv_active = true;
+    m->tkv_max_pages = max_pages;
+    m->tkv_vram_bytes = kv_bytes * 2 + sc_bytes * 2 + mm_bytes * 2 + ms_bytes
+                      + (size_t)max_pages * sizeof(float) + p2s_bytes + s2p_bytes
+                      + sizeof(TkvDeviceState);
+    // Lazily allocate segment 0 immediately so the first 8,192 tokens are ready
+    if (!tkv_ensure_segments(m, 1)) {
+        tkv_free(m);
+        return false;
+    }
+    cudaMemcpy(m->d_tkv_state, &hs, sizeof(TkvDeviceState), cudaMemcpyHostToDevice);
+    std::fprintf(stderr,
+        "[TKV-256K] Page-Selective Tiered KV active: max_ctx=%d (%d pages) | VRAM=%.1f MiB (vs %.1f MiB dense) | Host-Pinned seg0=%.1f MiB (lazy up to %.1f MiB)\n",
+        max_ctx, max_pages, (double)m->tkv_vram_bytes / 1048576.0,
+        (double)max_ctx * 16896.0 / 1048576.0,
+        (double)TKV_SEG_BYTES / 1048576.0,
+        (double)((max_pages + TKV_SEG_PAGES - 1) / TKV_SEG_PAGES) * (double)TKV_SEG_BYTES / 1048576.0);
+    return true;
+}
+
+static void tkv_reset(magatama::Qwen35Model* m, cudaStream_t stream) {
+    using namespace magatama;
+    if (!m || !m->tiered_kv_active) return;
+    auto& hs = m->tkv_host_state;
+    const size_t kv_bytes = (size_t)TKV_NUM_FA_LAYERS * TKV_TOTAL_SLOTS * TKV_K_PAGE_BYTES;
+    const size_t sc_bytes = (size_t)TKV_NUM_FA_LAYERS * TKV_TOTAL_SLOTS * TKV_KS_PAGE_BYTES;
+    const size_t mm_bytes = (size_t)TKV_NUM_FA_LAYERS * m->tkv_max_pages * TKV_KV_HEADS * TKV_HEAD_DIM;
+    const size_t ms_bytes = (size_t)TKV_NUM_FA_LAYERS * m->tkv_max_pages * TKV_KV_HEADS * sizeof(half);
+    cudaMemsetAsync(hs.k_vram, 0, kv_bytes, stream);
+    cudaMemsetAsync(hs.v_vram, 0, kv_bytes, stream);
+    cudaMemsetAsync(hs.ks_vram, 0, sc_bytes, stream);
+    cudaMemsetAsync(hs.vs_vram, 0, sc_bytes, stream);
+    cudaMemsetAsync(hs.k_min, 0, mm_bytes, stream);
+    cudaMemsetAsync(hs.k_max, 0, mm_bytes, stream);
+    cudaMemsetAsync(hs.k_mm_sc, 0, ms_bytes, stream);
+    cudaMemsetAsync(hs.page_to_slot, 0xFF, (size_t)TKV_NUM_FA_LAYERS * m->tkv_max_pages * sizeof(int32_t), stream); // -1
+    cudaMemsetAsync(hs.slot_to_page, 0xFF, (size_t)TKV_NUM_FA_LAYERS * TKV_RET_SLOTS * sizeof(int32_t), stream);   // -1
+    cudaMemsetAsync(hs.ret_cursor, 0, (size_t)TKV_NUM_FA_LAYERS * sizeof(int32_t), stream);
+    cudaMemsetAsync(hs.active_count, 0, sizeof(int32_t), stream);
+    cudaMemsetAsync(hs.miss_count, 0, sizeof(int32_t), stream);
+}
+
 MGTM_API int32_t magatama_model_load_on_device(
     int32_t device_id,
     const char* mgtm_path,
@@ -2385,37 +2547,61 @@ MGTM_API int32_t magatama_model_load_on_device(
     size_t kv_scale_bytes = kv_scale_elems * sizeof(half);
     MGTM_LOAD_CUDA(cudaMalloc(&m->d_ssm_slab, ssm_elems * sizeof(half)), -14, "cudaMalloc(d_ssm_slab)");
     MGTM_LOAD_CUDA(cudaMalloc(&m->d_conv_slab, conv_elems * sizeof(float)), -14, "cudaMalloc(d_conv_slab)");
-    {
+    // Auto-enable Page-Selective Tiered KV (256k lossless Host-Pinned Q8_64 + VRAM Min/Max + Top-K)
+    // when max_ctx > 32768 or when dense VRAM KV allocation does not fit.
+    bool use_tiered = (max_ctx > 32768);
+    if (!use_tiered) {
         cudaError_t kv_err = cudaMalloc(&m->d_kv_slab, kv_bytes);
         if (kv_err == cudaSuccess) {
             kv_err = cudaMalloc(&m->d_kv_scale_slab, kv_scale_bytes);
         }
         if (kv_err != cudaSuccess) {
-            size_t free_b = 0, total_b = 0;
-            cudaMemGetInfo(&free_b, &total_b);
-            std::fprintf(stderr,
-                "[MGTM-LOAD] cudaMalloc(d_kv_slab) failed (%s): Q8_64 KV for max_ctx=%d requires %.1f MiB (16.5 KiB/tok), free VRAM=%.1f MiB / %.1f MiB. Lower --max-ctx to fit available VRAM.\n",
-                cudaGetErrorString(kv_err), max_ctx,
-                (double)(kv_bytes + kv_scale_bytes) / 1048576.0,
-                (double)free_b / 1048576.0,
-                (double)total_b / 1048576.0);
+            if (m->d_kv_slab) { cudaFree(m->d_kv_slab); m->d_kv_slab = nullptr; }
+            if (m->d_kv_scale_slab) { cudaFree(m->d_kv_scale_slab); m->d_kv_scale_slab = nullptr; }
+            cudaGetLastError();
+            if (max_ctx >= 4096) {
+                std::fprintf(stderr, "[TKV-256K] Dense KV (%.1f MiB) did not fit; falling back to Page-Selective Tiered KV.\n",
+                             (double)(kv_bytes + kv_scale_bytes) / 1048576.0);
+                use_tiered = true;
+            } else {
+                size_t free_b = 0, total_b = 0;
+                cudaMemGetInfo(&free_b, &total_b);
+                std::fprintf(stderr,
+                    "[MGTM-LOAD] cudaMalloc(d_kv_slab) failed (%s): Q8_64 KV for max_ctx=%d requires %.1f MiB (16.5 KiB/tok), free VRAM=%.1f MiB / %.1f MiB.\n",
+                    cudaGetErrorString(kv_err), max_ctx,
+                    (double)(kv_bytes + kv_scale_bytes) / 1048576.0,
+                    (double)free_b / 1048576.0,
+                    (double)total_b / 1048576.0);
+                magatama_model_free(m);
+                return -14;
+            }
+        }
+    }
+    if (use_tiered) {
+        if (!tkv_alloc_vram(m, max_ctx)) {
             magatama_model_free(m);
             return -14;
         }
+        m->kv_slab_bytes = 0;
+        m->kv_scale_slab_bytes = 0;
+        m->vram_state_kv_bytes = ssm_elems * sizeof(half) + conv_elems * sizeof(float) + m->tkv_vram_bytes;
+    } else {
+        m->kv_slab_bytes = kv_bytes;
+        m->kv_scale_slab_bytes = kv_scale_bytes;
+        m->vram_state_kv_bytes = ssm_elems * sizeof(half) + conv_elems * sizeof(float) + m->kv_slab_bytes + m->kv_scale_slab_bytes;
     }
-    m->kv_slab_bytes = kv_bytes;
-    m->kv_scale_slab_bytes = kv_scale_bytes;
-    m->vram_state_kv_bytes = ssm_elems * sizeof(half) + conv_elems * sizeof(float) + m->kv_slab_bytes + m->kv_scale_slab_bytes;
 
     int lin_idx = 0, full_idx = 0;
     size_t kv_per_layer = (size_t)max_ctx * 4 * 256;
     size_t kv_scale_per_layer = (size_t)max_ctx * 4 * 4;
     for (int l = 0; l < Qwen35Model::NUM_LAYERS; ++l) {
         if (m->layers[l].is_full_attn) {
-            m->layers[l].k_cache = m->d_kv_slab + (size_t)(full_idx * 2) * kv_per_layer;
-            m->layers[l].v_cache = m->d_kv_slab + (size_t)(full_idx * 2 + 1) * kv_per_layer;
-            m->layers[l].k_scale = m->d_kv_scale_slab + (size_t)(full_idx * 2) * kv_scale_per_layer;
-            m->layers[l].v_scale = m->d_kv_scale_slab + (size_t)(full_idx * 2 + 1) * kv_scale_per_layer;
+            if (!m->tiered_kv_active) {
+                m->layers[l].k_cache = m->d_kv_slab + (size_t)(full_idx * 2) * kv_per_layer;
+                m->layers[l].v_cache = m->d_kv_slab + (size_t)(full_idx * 2 + 1) * kv_per_layer;
+                m->layers[l].k_scale = m->d_kv_scale_slab + (size_t)(full_idx * 2) * kv_scale_per_layer;
+                m->layers[l].v_scale = m->d_kv_scale_slab + (size_t)(full_idx * 2 + 1) * kv_scale_per_layer;
+            }
             full_idx++;
         } else {
             m->layers[l].ssm_state  = m->d_ssm_slab  + (size_t)lin_idx * 32 * 128 * 128;
@@ -2580,6 +2766,9 @@ MGTM_API int32_t magatama_model_reset(void* handle) {
     if (m->d_kv_scale_slab && m->kv_scale_slab_bytes > 0) {
         check_ce(cudaMemsetAsync(m->d_kv_scale_slab, 0, m->kv_scale_slab_bytes, m->stream));
     }
+    if (m->tiered_kv_active) {
+        tkv_reset(m, m->stream);
+    }
     // Issue #162: backup ping-pong banks are never read before a snapshot writes them,
     // and subsequent work on m->stream is stream-ordered after cudaMemsetAsync (no host stall needed).
     m->dn_active_bank = 0;
@@ -2686,6 +2875,7 @@ MGTM_API void magatama_model_free(void* handle) {
     if (m->d_conv_slab) cudaFree(m->d_conv_slab);
     if (m->d_kv_slab) cudaFree(m->d_kv_slab);
     if (m->d_kv_scale_slab) cudaFree(m->d_kv_scale_slab);
+    tkv_free(m);
     if (m->d_ssm_backup) {
         if (m->backup_on_host) cudaFreeHost(m->d_ssm_backup);
         else cudaFree(m->d_ssm_backup);
@@ -2879,24 +3069,50 @@ static void record_forward_kernels(magatama::Qwen35Model* m, bool compute_logits
             }
             launch_linear_prequant(m, L.v_proj, m->d_v);
 
-            full_attn_qknorm_rope_cache_kernel<<<20, 256, 0, m->stream>>>(
-                m->d_qkv, m->d_k, m->d_v, L.q_norm, L.k_norm, L.k_cache, L.v_cache, L.k_scale, L.v_scale, m->d_pos
-            );
             int g_o = (L.o_proj.dtype == 10) ? 64 : 128;
-            if (m->max_ctx >= 512 && m->d_fa_part_o && m->d_fa_part_ml) {
-                // Issues #53, #154: FlashDecoding Split-KV (256 blocks across all SMs for 512..256K; degenerates to split0 for seq_len < 256)
-                full_attn_decode_splitk_kernel<<<dim3(16, Qwen35Model::FA_SPLIT_K), 32, 0, m->stream>>>(
-                    m->d_qkv, L.k_cache, L.v_cache, L.k_scale, L.v_scale, m->d_fa_part_o, m->d_fa_part_ml, m->d_pos
+            if (m->tiered_kv_active) {
+                const int fa_idx = l / 4;
+                tkv_qknorm_rope_cache_batch_kernel<<<dim3(20, 1), 256, 0, m->stream>>>(
+                    m->d_qkv, m->d_k, m->d_v, L.q_norm, L.k_norm, m->d_tkv_state, fa_idx, m->d_pos
+                );
+                tkv_update_page_mm_kernel<<<dim3(4, 1), 256, 0, m->stream>>>(
+                    m->d_tkv_state, fa_idx, m->d_pos, 1
+                );
+                tkv_score_pages_kernel<<<(m->tkv_max_pages + 3) / 4, 128, 0, m->stream>>>(
+                    m->d_qkv, m->d_tkv_state, fa_idx, m->d_pos, 1
+                );
+                tkv_select_topk_and_cache_kernel<<<1, 1, 0, m->stream>>>(
+                    m->d_tkv_state, fa_idx, m->d_pos, 1
+                );
+                tkv_gather_misses_kernel<<<TKV_TOP_K, 256, 0, m->stream>>>(
+                    m->d_tkv_state, fa_idx
+                );
+                tkv_attn_decode_splitk_kernel<<<dim3(16, Qwen35Model::FA_SPLIT_K), 32, 0, m->stream>>>(
+                    m->d_qkv, m->d_tkv_state, fa_idx, m->d_fa_part_o, m->d_fa_part_ml, m->d_pos
                 );
                 full_attn_decode_combine_kernel<<<16, 32, 0, m->stream>>>(
                     m->d_qkv, m->d_fa_part_o, m->d_fa_part_ml, Qwen35Model::FA_SPLIT_K,
                     reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_o
                 );
             } else {
-                full_attn_decode_kernel<<<16, 32, 0, m->stream>>>(
-                    m->d_qkv, L.k_cache, L.v_cache, L.k_scale, L.v_scale,
-                    reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_o, m->d_pos
+                full_attn_qknorm_rope_cache_kernel<<<20, 256, 0, m->stream>>>(
+                    m->d_qkv, m->d_k, m->d_v, L.q_norm, L.k_norm, L.k_cache, L.v_cache, L.k_scale, L.v_scale, m->d_pos
                 );
+                if (m->max_ctx >= 512 && m->d_fa_part_o && m->d_fa_part_ml) {
+                    // Issues #53, #154: FlashDecoding Split-KV (256 blocks across all SMs for 512..256K; degenerates to split0 for seq_len < 256)
+                    full_attn_decode_splitk_kernel<<<dim3(16, Qwen35Model::FA_SPLIT_K), 32, 0, m->stream>>>(
+                        m->d_qkv, L.k_cache, L.v_cache, L.k_scale, L.v_scale, m->d_fa_part_o, m->d_fa_part_ml, m->d_pos
+                    );
+                    full_attn_decode_combine_kernel<<<16, 32, 0, m->stream>>>(
+                        m->d_qkv, m->d_fa_part_o, m->d_fa_part_ml, Qwen35Model::FA_SPLIT_K,
+                        reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_o
+                    );
+                } else {
+                    full_attn_decode_kernel<<<16, 32, 0, m->stream>>>(
+                        m->d_qkv, L.k_cache, L.v_cache, L.k_scale, L.v_scale,
+                        reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_o, m->d_pos
+                    );
+                }
             }
             launch_linear_prequant(m, L.o_proj, m->d_proj);
         }
@@ -2938,6 +3154,7 @@ MGTM_API int32_t magatama_model_step(
     if (!handle || token_id < 0 || token_id >= Qwen35Model::VOCAB) return -1;
     auto* m = static_cast<Qwen35Model*>(handle);
     if (pos < 0 || pos >= m->max_ctx) return -2;
+    if (m->tiered_kv_active && !tkv_ensure_segments(m, pos + 1)) return -14;
 
     const bool want_logits = (compute_logits != 0);
     cudaGraphExec_t& exec_ref = want_logits ? m->graph_logits_exec : m->graph_nologits_exec;
@@ -3192,6 +3409,7 @@ MGTM_API size_t magatama_model_prefix_state_bytes(void* handle, int32_t prefix_l
     using namespace magatama;
     if (!handle) return 0;
     auto* m = static_cast<Qwen35Model*>(handle);
+    if (m->tiered_kv_active) return 0; // Skip duplicate host-RAM prefix cache in 256k tiered mode
     if (prefix_len < 0 || prefix_len > m->max_ctx) return 0;
     return 28311552ULL + 16896ULL * static_cast<size_t>(prefix_len);
 }
@@ -3583,6 +3801,47 @@ static void record_forward_batch_range(
                     reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_o,
                     m->d_pos, m->d_tree_ancestor_mask, M
                 );
+            } else if (m->tiered_kv_active) {
+                const int fa_idx = l / 4;
+                tkv_qknorm_rope_cache_batch_kernel<<<dim3(20, M), 256, 0, m->stream>>>(
+                    m->d_qkv, m->d_k, m->d_v, L.q_norm, L.k_norm, m->d_tkv_state, fa_idx, m->d_pos
+                );
+                tkv_update_page_mm_kernel<<<dim3(4, (M > 1) ? 2 : 1), 256, 0, m->stream>>>(
+                    m->d_tkv_state, fa_idx, m->d_pos, M
+                );
+                tkv_score_pages_kernel<<<(m->tkv_max_pages + 3) / 4, 128, 0, m->stream>>>(
+                    m->d_qkv, m->d_tkv_state, fa_idx, m->d_pos, M
+                );
+                tkv_select_topk_and_cache_kernel<<<1, 1, 0, m->stream>>>(
+                    m->d_tkv_state, fa_idx, m->d_pos, M
+                );
+                tkv_gather_misses_kernel<<<TKV_TOP_K, 256, 0, m->stream>>>(
+                    m->d_tkv_state, fa_idx
+                );
+                if (M >= 2) {
+                    const int fa_splits = (M >= 32) ? 2 : 4;
+                    if (M >= 4) {
+                        tkv_attn_batch_gqa_splitk_kernel<4><<<dim3(4, M / 4, fa_splits), 512, 0, m->stream>>>(
+                            m->d_qkv, m->d_tkv_state, fa_idx, m->d_fa_part_o, m->d_fa_part_ml, m->d_pos
+                        );
+                    } else {
+                        tkv_attn_batch_gqa_splitk_kernel<2><<<dim3(4, 1, fa_splits), 256, 0, m->stream>>>(
+                            m->d_qkv, m->d_tkv_state, fa_idx, m->d_fa_part_o, m->d_fa_part_ml, m->d_pos
+                        );
+                    }
+                    full_attn_decode_batch_combine_kernel<<<dim3(16, M), 32, 0, m->stream>>>(
+                        m->d_qkv, m->d_fa_part_o, m->d_fa_part_ml, fa_splits,
+                        reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_o
+                    );
+                } else {
+                    tkv_attn_decode_splitk_kernel<<<dim3(16, Qwen35Model::FA_SPLIT_K), 32, 0, m->stream>>>(
+                        m->d_qkv, m->d_tkv_state, fa_idx, m->d_fa_part_o, m->d_fa_part_ml, m->d_pos
+                    );
+                    full_attn_decode_combine_kernel<<<16, 32, 0, m->stream>>>(
+                        m->d_qkv, m->d_fa_part_o, m->d_fa_part_ml, Qwen35Model::FA_SPLIT_K,
+                        reinterpret_cast<int8_t*>(m->d_x_q8), m->d_x_s, g_o
+                    );
+                }
             } else {
                 full_attn_qknorm_rope_cache_batch_kernel<<<dim3(20, M), 256, 0, m->stream>>>(
                     m->d_qkv, m->d_k, m->d_v, L.q_norm, L.k_norm, L.k_cache, L.v_cache, L.k_scale, L.v_scale, m->d_pos
@@ -3812,6 +4071,7 @@ static int32_t step_batch_impl(
 
     auto* m = static_cast<Qwen35Model*>(handle);
     if (pos0 < 0 || pos0 + M > m->max_ctx) return -3;
+    if (m->tiered_kv_active && !tkv_ensure_segments(m, pos0 + M)) return -14;
 
     // Fast-path: M==1 with no hidden-state taps and no DeltaNet rollback capture uses M=1 graph
     if (M == 1 && !out_packet && m->num_taps == 0 && !m->d_dn_qkv_save) {
