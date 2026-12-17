@@ -500,6 +500,129 @@ void gemm_dp4a_l1_mr_kernel(
     }
 }
 
+// SMEM-tiled cooperative DP4A GEMM for fast Prefill (M in {16, 32, 64}).
+// 256 threads = 8 warps = 2 row-groups x 4 M-groups; ROW_BLK=8, M_BLK=32 -> 21.25 KiB SMEM
+// (<= 24 KiB/block for 2 blocks/SM on sm_75), acc[4][8] = 32 regs/thread -> 0-byte spill.
+template <QuantFmt FMT, int M_BLK, int ROW_BLK, int MIN_BLOCKS>
+__global__ __launch_bounds__(256, MIN_BLOCKS)
+void gemm_dp4a_smem_prefill_kernel(
+    const WeightView W,
+    const int4*  __restrict__ X_q8,
+    const float* __restrict__ X_s,
+    float*       __restrict__ Y_out,
+    int N,
+    int K
+) {
+    static_assert(ROW_BLK % 2 == 0 && M_BLK % 4 == 0, "ROW_BLK must be even and M_BLK divisible by 4");
+    constexpr int WARPS_PER_BLOCK = 8;
+    constexpr int R_PER_WARP      = ROW_BLK / 2;
+    constexpr int M_PER_WARP      = M_BLK / 4;
+    constexpr int GROUPS_PER_TILE = (FMT == QuantFmt::Q2_DP4A) ? 8 : 4;
+    constexpr int GROUP_SHIFT     = (FMT == QuantFmt::Q2_DP4A) ? 2 : 3;
+    constexpr int GROUP_MASK      = (1 << GROUP_SHIFT) - 1;
+
+    const int tid        = threadIdx.x;
+    const int warp_id    = tid >> 5;
+    const int lane       = tid & 31;
+    const int g_in_t     = lane >> GROUP_SHIFT;
+    const int row_grp    = warp_id >> 2; // 0..1
+    const int m_grp      = warp_id & 3;  // 0..3
+    const int r_base     = row_grp * R_PER_WARP;
+    const int m_base     = m_grp * M_PER_WARP;
+    const int block_row0 = blockIdx.x * ROW_BLK;
+    const int block_m0   = blockIdx.y * M_BLK;
+    if (block_row0 >= N) return;
+
+    const int K_tiles     = K >> 9;
+    const int x_stride_i4 = K >> 4;
+    const int sx_stride   = K_tiles * GROUPS_PER_TILE;
+
+    __shared__ int4  s_x[M_BLK][32];
+    __shared__ float s_sx[M_BLK][GROUPS_PER_TILE];
+    __shared__ int4  s_w[ROW_BLK][32];
+    __shared__ float s_sw[ROW_BLK][GROUPS_PER_TILE];
+
+    float acc[R_PER_WARP][M_PER_WARP];
+    #pragma unroll
+    for (int rl = 0; rl < R_PER_WARP; ++rl) {
+        #pragma unroll
+        for (int ml = 0; ml < M_PER_WARP; ++ml) {
+            acc[rl][ml] = 0.0f;
+        }
+    }
+
+    for (int kt = 0; kt < K_tiles; ++kt) {
+        // Cooperative load of X_q8 + X_s into SMEM
+        #pragma unroll
+        for (int m = warp_id; m < M_BLK; m += WARPS_PER_BLOCK) {
+            const int gm = block_m0 + m;
+            s_x[m][lane] = __ldg(X_q8 + (size_t)gm * x_stride_i4 + kt * 32 + lane);
+            if (lane < GROUPS_PER_TILE) {
+                s_sx[m][lane] = __ldg(X_s + (size_t)gm * sx_stride + kt * GROUPS_PER_TILE + lane);
+            }
+        }
+        // Cooperative load + unpack of W into SMEM (each row unpacked once per block)
+        #pragma unroll
+        for (int r = warp_id; r < ROW_BLK; r += WARPS_PER_BLOCK) {
+            const int row = block_row0 + r;
+            if (row < N) {
+                int32_t wv[4];
+                float   swv;
+                load_and_unpack_16w<FMT>(W, row, kt, lane, K_tiles, wv, swv);
+                s_w[r][lane] = make_int4(wv[0], wv[1], wv[2], wv[3]);
+                if ((lane & GROUP_MASK) == 0) {
+                    s_sw[r][g_in_t] = swv;
+                }
+            } else {
+                s_w[r][lane] = make_int4(0, 0, 0, 0);
+                if (lane < GROUPS_PER_TILE) {
+                    s_sw[r][lane] = 0.0f;
+                }
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int rl = 0; rl < R_PER_WARP; ++rl) {
+            const int r = r_base + rl;
+            const int4  wv = s_w[r][lane];
+            const float sw = s_sw[r][g_in_t];
+            #pragma unroll
+            for (int ml = 0; ml < M_PER_WARP; ++ml) {
+                const int m = m_base + ml;
+                const int4  xv = s_x[m][lane];
+                const float sx = s_sx[m][g_in_t];
+                int32_t d0 = __dp4a(wv.x, xv.x, 0);
+                int32_t d1 = __dp4a(wv.y, xv.y, 0);
+                d0 = __dp4a(wv.z, xv.z, d0);
+                d1 = __dp4a(wv.w, xv.w, d1);
+                const float scale = __fmul_rn(sw, sx);
+                acc[rl][ml] = __fmaf_rn(__int2float_rn(d0 + d1), scale, acc[rl][ml]);
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int rl = 0; rl < R_PER_WARP; ++rl) {
+        const int row = block_row0 + r_base + rl;
+        if (row < N) {
+            #pragma unroll
+            for (int ml = 0; ml < M_PER_WARP; ++ml) {
+                float val = acc[rl][ml];
+                #pragma unroll
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                    val = __fadd_rn(val, __shfl_down_sync(0xffffffffu, val, offset));
+                }
+                if (lane == 0) {
+                    const int gm = block_m0 + m_base + ml;
+                    Y_out[(size_t)gm * N + row] = val;
+                }
+            }
+        }
+    }
+}
+
 // Issue #155: allow 12 blocks/SM (48 warps/SM) on >=1536-thread/SM GPUs (sm_61/86/89), keep 8 on sm_75.
 inline int get_m1_min_blocks() {
     int dev = 0;
@@ -567,6 +690,16 @@ inline void launch_gemm_dp4a_v4(
             W, X_q8, X_s, Y_out, N, K
         );
     };
+    auto launch_smem_prefill = [&](auto m_blk_tag, auto row_blk_tag, auto min_blk_tag) {
+        constexpr int MB_K = decltype(m_blk_tag)::value;
+        constexpr int RB_K = decltype(row_blk_tag)::value;
+        constexpr int MINB = decltype(min_blk_tag)::value;
+        dim3 grid((N + RB_K - 1) / RB_K, M / MB_K);
+        dim3 block(256);
+        gemm_dp4a_smem_prefill_kernel<FMT, MB_K, RB_K, MINB><<<grid, block, 0, stream>>>(
+            W, X_q8, X_s, Y_out, N, K
+        );
+    };
 
     switch (M) {
         case 1: {
@@ -604,7 +737,9 @@ inline void launch_gemm_dp4a_v4(
         case 2:  launch_l1_mr(std::integral_constant<int,2>{}, std::integral_constant<int,2>{},  std::integral_constant<int,8>{}); break;
         case 4:  launch_l1_mr(std::integral_constant<int,4>{}, std::integral_constant<int,4>{},  std::integral_constant<int,6>{}); break;
         case 8:  launch_l1_mr(std::integral_constant<int,4>{}, std::integral_constant<int,8>{},  std::integral_constant<int,4>{}); break;
-        case 16: launch_l1_mr(std::integral_constant<int,4>{}, std::integral_constant<int,16>{}, std::integral_constant<int,2>{}); break;
+        case 16: launch_smem_prefill(std::integral_constant<int,16>{}, std::integral_constant<int,8>{}, std::integral_constant<int,3>{}); break;
+        case 32: launch_smem_prefill(std::integral_constant<int,32>{}, std::integral_constant<int,8>{}, std::integral_constant<int,2>{}); break;
+        case 64: launch_smem_prefill(std::integral_constant<int,32>{}, std::integral_constant<int,8>{}, std::integral_constant<int,2>{}); break;
         default: break;
     }
 }

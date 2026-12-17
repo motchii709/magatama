@@ -79,6 +79,7 @@ struct ChatCompletionRequest {
     int32_t top_k = 0;
     uint64_t seed = 0;
     bool stream = false;
+    bool stream_include_usage = false;
     bool has_temperature = false;
     bool has_top_p = false;
     bool has_top_k = false;
@@ -309,6 +310,23 @@ inline bool parse_chat_completion_request(const std::string& body, ChatCompletio
             }
         } else if (k == "stream") {
             if (!cur.parse_null() && !cur.parse_bool(out.stream)) return false;
+        } else if (k == "stream_options") {
+            if (!cur.parse_null()) {
+                if (!cur.consume('{')) return false;
+                if (!cur.consume('}')) {
+                    std::string sk;
+                    while (cur.p < cur.end) {
+                        if (!cur.parse_string(sk) || !cur.consume(':')) return false;
+                        if (sk == "include_usage") {
+                            if (!cur.parse_null() && !cur.parse_bool(out.stream_include_usage)) return false;
+                        } else {
+                            if (!cur.skip_value()) return false;
+                        }
+                        if (cur.consume('}')) break;
+                        if (!cur.consume(',')) return false;
+                    }
+                }
+            }
         } else if (k == "messages") {
             if (!cur.consume('[')) return false;
             if (!cur.consume(']')) {
@@ -424,7 +442,8 @@ inline std::string build_chat_completion_json(
     const std::string& content,
     int32_t prompt_tokens,
     int32_t completion_tokens,
-    const std::string& finish_reason)
+    const std::string& finish_reason,
+    int32_t cached_tokens = 0)
 {
     return std::string("{\"id\":\"") + json_escape(id) +
         "\",\"object\":\"chat.completion\",\"created\":" + std::to_string(created) +
@@ -433,7 +452,25 @@ inline std::string build_chat_completion_json(
         json_escape(content) + "\"},\"finish_reason\":\"" + json_escape(finish_reason) +
         "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
         ",\"completion_tokens\":" + std::to_string(completion_tokens) +
-        ",\"total_tokens\":" + std::to_string(prompt_tokens + completion_tokens) + "}}";
+        ",\"total_tokens\":" + std::to_string(prompt_tokens + completion_tokens) +
+        ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(cached_tokens) + "}}}";
+}
+
+inline std::string build_sse_usage_chunk(
+    const std::string& id,
+    int64_t created,
+    const std::string& model,
+    int32_t prompt_tokens,
+    int32_t completion_tokens,
+    int32_t cached_tokens = 0)
+{
+    return std::string("data: {\"id\":\"") + json_escape(id) +
+        "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
+        ",\"model\":\"" + json_escape(model) +
+        "\",\"choices\":[],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
+        ",\"completion_tokens\":" + std::to_string(completion_tokens) +
+        ",\"total_tokens\":" + std::to_string(prompt_tokens + completion_tokens) +
+        ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(cached_tokens) + "}}}\n\n";
 }
 
 inline std::string build_sse_chunk(

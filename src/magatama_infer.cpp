@@ -6,6 +6,7 @@
 #include "magatama_spec_sched.hpp"
 #include "magatama_suffix_drafter.hpp"
 #include "mgtm_http.hpp"
+#include "mgtm_prefix_cache.hpp"
 #include "mgtm_unicode_tables.hpp"
 
 #include <algorithm>
@@ -1072,6 +1073,8 @@ static void print_usage(const char* prog) {
         "  --serve                Start OpenAI-compatible HTTP server (/v1/chat/completions)\n"
         "  --host <addr>          HTTP bind address for --serve (default: 127.0.0.1)\n"
         "  --port <port>          HTTP listen port for --serve (default: 8080)\n"
+        "  --prefix-cache-slots <N> Host-RAM LRU prefix cache slots for --serve (default: 8, 0 disables)\n"
+        "  --prefix-cache-mb <M>  Host-RAM LRU prefix cache memory cap in MiB (default: 1024)\n"
         "  --bench                Print detailed prefill/decode benchmark breakdown\n"
         "  --print-ids            Print generated token IDs after output\n"
         "  --tokenize-only        Print encoded token IDs and round-trip decode, then exit\n",
@@ -1124,6 +1127,8 @@ int main(int argc, char** argv) {
     bool serve_mode    = false;
     std::string serve_host = "127.0.0.1";
     int32_t serve_port = 8080;
+    int32_t prefix_cache_slots = 8;
+    int32_t prefix_cache_mb    = 1024;
     bool bench_mode    = false;
     bool print_ids     = false;
     bool tokenize_only = false;
@@ -1241,6 +1246,22 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "[ERROR] Invalid port for %s: %s\n", a.c_str(), val.c_str()); return 1;
             }
             serve_port = (int32_t)v;
+        } else if (a == "--prefix-cache-slots" && i + 1 < args.size()) {
+            const std::string& val = args[++i];
+            char* endp = nullptr; errno = 0;
+            long v = std::strtol(val.c_str(), &endp, 10);
+            if (errno != 0 || !endp || *endp != '\0' || v < 0 || v > INT_MAX) {
+                std::fprintf(stderr, "[ERROR] Invalid integer for %s: %s\n", a.c_str(), val.c_str()); return 1;
+            }
+            prefix_cache_slots = (int32_t)v;
+        } else if (a == "--prefix-cache-mb" && i + 1 < args.size()) {
+            const std::string& val = args[++i];
+            char* endp = nullptr; errno = 0;
+            long v = std::strtol(val.c_str(), &endp, 10);
+            if (errno != 0 || !endp || *endp != '\0' || v < 0 || v > INT_MAX) {
+                std::fprintf(stderr, "[ERROR] Invalid integer for %s: %s\n", a.c_str(), val.c_str()); return 1;
+            }
+            prefix_cache_mb = (int32_t)v;
         } else if (a == "--bench") {
             bench_mode = true;
         } else if (a == "--print-ids") {
@@ -1490,12 +1511,13 @@ int main(int argc, char** argv) {
         const bool need_m = (spec_mode == magatama::SpecMode::DSPARK || spec_mode == magatama::SpecMode::DFLY);
         magatama_dflash_warmup(handle, dflash_handle, need_m ? 1 : 0);
     }
-    // Pre-capture CUDA Graph instances for batch verification + prefill M in {1, 2, 4, 8, 16}
+    // Pre-capture CUDA Graph instances for batch verification + prefill M in {1, 2, 4, 8, 16[, 32, 64]}
     // with both want_logits=1 and want_logits=0 (Issues #23, #24, #153), and warn on failure (Issue #128).
+    // Cap at 0x1F (M<=16) when dflash_handle is active so d_tap_buf (MAX_BATCH=16) is never exceeded.
     {
         auto t_w0 = Clock::now();
         const bool is_spec = (spec_mode != magatama::SpecMode::BASELINE);
-        const int32_t m_mask = 0x1F; // {1,2,4,8,16} so prefill never lazily captures on first request
+        const int32_t m_mask = dflash_handle ? 0x1F : 0x7F;
         const int32_t l_mask = 0x3;  // both want_logits=1 (bit0) and want_logits=0 (bit1)
         int32_t w_rc = magatama_model_warmup_graphs(handle, m_mask, l_mask, is_spec ? 1 : 0);
         double w_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_w0).count();
@@ -1537,20 +1559,26 @@ int main(int argc, char** argv) {
     };
     const int32_t primary_eos_id = eos_ids.front();
 
-    // Shared batched prefill helper: advances `pos` across `ids` and outputs first predicted token
-    auto run_prefill_ids = [&](const std::vector<int32_t>& ids, int32_t& pos_io, int32_t& out_first_tok, double* out_gpu_ms) -> int32_t {
-        static const int32_t kC[5] = {16, 8, 4, 2, 1};
-        int32_t n = (int32_t)ids.size();
-        if (n <= 0 || pos_io + n >= max_ctx) return -1;
-        int32_t dummy[16];
+    // Shared batched prefill helper (compute_logits=0 only): advances `pos` across `n` tokens
+    auto run_prefill_no_logits = [&](const int32_t* ids_ptr, int32_t n, int32_t& pos_io, double* out_gpu_ms) -> int32_t {
+        static const int32_t kC[7] = {64, 32, 16, 8, 4, 2, 1};
+        const int32_t max_chunk = dflash_handle ? 16 : 64;
+        if (n <= 0) {
+            if (out_gpu_ms) *out_gpu_ms = 0.0;
+            return 0;
+        }
+        if (pos_io + n >= max_ctx) return -1;
+        int32_t dummy[64];
         int32_t idx = 0;
         double gpu_ms = 0.0;
-        while (idx < n - 1) {
-            int32_t rem = (n - 1) - idx;
+        while (idx < n) {
+            int32_t rem = n - idx;
             int32_t chunk = 1;
-            for (int c = 0; c < 5; ++c) { if (kC[c] <= rem) { chunk = kC[c]; break; } }
+            for (int c = 0; c < 7; ++c) {
+                if (kC[c] <= rem && kC[c] <= max_chunk) { chunk = kC[c]; break; }
+            }
             float ms = 0.0f;
-            int32_t err = magatama_model_step_batch(handle, &ids[(size_t)idx], chunk, pos_io, 0, dummy, &ms);
+            int32_t err = magatama_model_step_batch(handle, ids_ptr + idx, chunk, pos_io, 0, dummy, &ms);
             if (err != 0) return err;
             if (dflash_handle) {
                 err = magatama_dflash_ingest_ctx(handle, dflash_handle, chunk, pos_io);
@@ -1559,6 +1587,19 @@ int main(int argc, char** argv) {
             gpu_ms += (double)ms;
             idx += chunk;
             pos_io += chunk;
+        }
+        if (out_gpu_ms) *out_gpu_ms = gpu_ms;
+        return 0;
+    };
+
+    // Shared batched prefill helper: advances `pos` across `ids` and outputs first predicted token
+    auto run_prefill_ids = [&](const std::vector<int32_t>& ids, int32_t& pos_io, int32_t& out_first_tok, double* out_gpu_ms) -> int32_t {
+        int32_t n = (int32_t)ids.size();
+        if (n <= 0 || pos_io + n >= max_ctx) return -1;
+        double gpu_ms = 0.0;
+        if (n > 1) {
+            int32_t err = run_prefill_no_logits(ids.data(), n - 1, pos_io, &gpu_ms);
+            if (err != 0) return err;
         }
         {
             float ms = 0.0f;
@@ -2055,7 +2096,34 @@ int main(int argc, char** argv) {
         size_t slash = model_name.find_last_of("/\\");
         if (slash != std::string::npos) model_name = model_name.substr(slash + 1);
         uint64_t req_counter = 0;
-        std::vector<int32_t> fed_ids;  // Issue #150: tokens materialized in KV + DeltaNet state for prefix reuse
+        std::vector<int32_t> fed_ids;  // Issue #150: tokens materialized in KV + DeltaNet state for Tier-0 prefix reuse
+        magatama::PrefixCache prefix_cache(
+            (size_t)(prefix_cache_slots > 0 ? prefix_cache_slots : 0),
+            (size_t)(prefix_cache_mb > 0 ? prefix_cache_mb : 0) * 1024ULL * 1024ULL
+        );
+        auto export_prefix_checkpoint = [&](const std::vector<int32_t>& prefix_tokens) {
+            if (!prefix_cache.enabled() || prefix_tokens.empty()) return;
+            if (prefix_cache.has_exact(prefix_tokens)) return;
+            const int32_t plen = (int32_t)prefix_tokens.size();
+            const size_t t_bytes = magatama_model_prefix_state_bytes(handle, plen);
+            if (t_bytes == 0) return;
+            const size_t d_bytes = dflash_handle ? magatama_dflash_kv_bytes(dflash_handle, plen) : 0;
+            const size_t total_entry_bytes = prefix_tokens.size() * sizeof(int32_t) + t_bytes + d_bytes;
+            if (total_entry_bytes > prefix_cache.max_bytes()) return;
+
+            std::vector<uint8_t> t_buf(t_bytes);
+            if (magatama_model_export_prefix_state(handle, plen, t_buf.data(), t_buf.size()) != 0) {
+                return;
+            }
+            std::vector<uint8_t> d_buf;
+            if (dflash_handle && d_bytes > 0) {
+                d_buf.resize(d_bytes);
+                if (magatama_dflash_export_kv(dflash_handle, plen, d_buf.data(), d_buf.size()) != 0) {
+                    return;
+                }
+            }
+            prefix_cache.put(prefix_tokens, std::move(t_buf), std::move(d_buf));
+        };
         // Issue #168: Per-message token cache across multi-turn --serve requests.
         std::unordered_map<std::string, std::vector<int32_t>> msg_tok_cache;
         auto encode_msg_cached = [&](const std::string& segment) -> const std::vector<int32_t>& {
@@ -2100,6 +2168,7 @@ int main(int argc, char** argv) {
 
                 // Encode per-message with cache (Issue #168) so multi-turn histories avoid O(history) BPE re-encoding.
                 std::vector<int32_t> ids;
+                int32_t sys_end_len = 0;
                 {
                     bool has_client_system = false;
                     for (const auto& m : creq.messages) {
@@ -2108,6 +2177,7 @@ int main(int argc, char** argv) {
                     if (!system_prompt.empty() && !has_client_system) {
                         const auto& seg = encode_msg_cached("<|im_start|>system\n" + system_prompt + "<|im_end|>\n");
                         ids.insert(ids.end(), seg.begin(), seg.end());
+                        sys_end_len = (int32_t)ids.size();
                     }
                     bool merged_default_system = false;
                     for (const auto& m : creq.messages) {
@@ -2121,6 +2191,9 @@ int main(int argc, char** argv) {
                         }
                         const auto& seg = encode_msg_cached(seg_str);
                         ids.insert(ids.end(), seg.begin(), seg.end());
+                        if (role == "system") {
+                            sys_end_len = (int32_t)ids.size();
+                        }
                     }
                     const auto& tail_seg = encode_msg_cached(no_think ? "<|im_start|>assistant\n<think>\n\n</think>\n\n" : "<|im_start|>assistant\n");
                     ids.insert(ids.end(), tail_seg.begin(), tail_seg.end());
@@ -2132,12 +2205,51 @@ int main(int argc, char** argv) {
                 }
 
                 const bool req_use_spec = (spec_mode != magatama::SpecMode::BASELINE && creq.temperature <= 0.0f);
-                // Issue #150: DeltaNet is recurrent and cannot be rolled back, so reuse KV + DeltaNet state
-                // only when the whole cached sequence is a strict prefix of this prompt (non-drafter path).
-                const bool reuse = !req_use_spec && !dflash_handle && !mtp_handle && !eagle3_handle &&
-                                   !fed_ids.empty() && fed_ids.size() < ids.size() &&
-                                   std::equal(fed_ids.begin(), fed_ids.end(), ids.begin());
-                if (!reuse) {
+                // Tier-0 (live GPU fed_ids strict prefix, non-drafter path only) vs.
+                // Tier-1 (Host-RAM LRU PrefixCache longest strict prefix, works with or without drafters).
+                const bool tier0_ok = !req_use_spec && !dflash_handle && !mtp_handle && !eagle3_handle &&
+                                      !fed_ids.empty() && fed_ids.size() < ids.size() &&
+                                      std::equal(fed_ids.begin(), fed_ids.end(), ids.begin());
+                const int32_t tier0_len = tier0_ok ? (int32_t)fed_ids.size() : 0;
+
+                const magatama::PrefixSlot* tier1_slot = prefix_cache.enabled()
+                    ? prefix_cache.find_best_strict_prefix(ids)
+                    : nullptr;
+                const int32_t tier1_len = (tier1_slot && (!dflash_handle || !tier1_slot->dflash_kv.empty()))
+                    ? (int32_t)tier1_slot->tokens.size()
+                    : 0;
+
+                int32_t cached_tokens = 0;
+                int32_t cur_pos = 0;
+                double restore_ms = 0.0;
+                if (tier0_len >= tier1_len && tier0_len > 0) {
+                    cached_tokens = tier0_len;
+                    cur_pos = tier0_len;
+                } else if (tier1_len > 0) {
+                    auto t_res0 = Clock::now();
+                    fed_ids.clear();
+                    int32_t imp_rc = magatama_model_import_prefix_state(
+                        handle, tier1_len, tier1_slot->target_state.data(), tier1_slot->target_state.size());
+                    if (imp_rc == 0 && dflash_handle) {
+                        imp_rc = magatama_dflash_import_kv(
+                            dflash_handle, tier1_len, tier1_slot->dflash_kv.data(), tier1_slot->dflash_kv.size());
+                    }
+                    restore_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_res0).count();
+                    if (imp_rc == 0) {
+                        if (mtp_handle)    magatama_mtp_sync_kv_pos(mtp_handle, 0);
+                        if (eagle3_handle) magatama_eagle3_sync_kv_pos(eagle3_handle, 0);
+                        cached_tokens = tier1_len;
+                        cur_pos = tier1_len;
+                        fed_ids.assign(ids.begin(), ids.begin() + tier1_len);
+                    } else {
+                        int32_t reset_rc = magatama_model_reset(handle);
+                        if (reset_rc != 0) {
+                            writer.send_json(500, "Internal Server Error", "{\"error\":{\"message\":\"Model state reset failed\"}}");
+                            return;
+                        }
+                        reset_drafters();
+                    }
+                } else {
                     fed_ids.clear();
                     int32_t reset_rc = magatama_model_reset(handle);
                     if (reset_rc != 0) {
@@ -2161,17 +2273,37 @@ int main(int argc, char** argv) {
                     return;
                 }
 
-                // Prefill only tokens not already materialized by prefix reuse.
-                int32_t cur_pos = reuse ? (int32_t)fed_ids.size() : 0;
+                // Prefill only tokens not already materialized by prefix reuse, checkpointing system prompt & full prompt.
+                auto t_pf0 = Clock::now();
+                if (prefix_cache.enabled() && sys_end_len >= 64 &&
+                    cur_pos < sys_end_len && sys_end_len < (int32_t)ids.size()) {
+                    std::vector<int32_t> sys_prefix(ids.begin(), ids.begin() + sys_end_len);
+                    if (!prefix_cache.has_exact(sys_prefix)) {
+                        int32_t sys_err = run_prefill_no_logits(
+                            ids.data() + cur_pos, sys_end_len - cur_pos, cur_pos, nullptr);
+                        if (sys_err != 0) {
+                            fed_ids.clear();
+                            writer.send_json(500, "Internal Server Error", "{\"error\":{\"message\":\"Prefill failed\"}}");
+                            return;
+                        }
+                        export_prefix_checkpoint(sys_prefix);
+                    }
+                }
                 int32_t next_tok = -1;
-                std::vector<int32_t> suffix(ids.begin() + (reuse ? (ptrdiff_t)fed_ids.size() : 0), ids.end());
+                std::vector<int32_t> suffix(ids.begin() + cur_pos, ids.end());
                 int32_t err = run_prefill_ids(suffix, cur_pos, next_tok, nullptr);
                 if (err != 0) {
                     fed_ids.clear();
                     writer.send_json(500, "Internal Server Error", "{\"error\":{\"message\":\"Prefill failed\"}}");
                     return;
                 }
-                fed_ids.insert(fed_ids.end(), suffix.begin(), suffix.end());
+                fed_ids = ids;
+                double prefill_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_pf0).count();
+
+                if (prefix_cache.enabled() && ids.size() >= 64 &&
+                    ids.size() > (size_t)cached_tokens + 32 && !prefix_cache.has_exact(ids)) {
+                    export_prefix_checkpoint(ids);
+                }
 
                 std::string comp_id = "chatcmpl-mgtm-" + std::to_string(++req_counter);
                 int64_t created = (int64_t)std::time(nullptr);
@@ -2247,26 +2379,36 @@ int main(int argc, char** argv) {
                     if (!client_gone) {
                         const std::string fr = (gen_err != 0) ? "error" : finish_reason;
                         writer.send_str(sse_fmt.format("", fr));
+                        if (creq.stream_include_usage) {
+                            writer.send_str(magatama::http::build_sse_usage_chunk(
+                                comp_id, created, creq.model, (int32_t)ids.size(), comp_tokens, cached_tokens));
+                        }
                         writer.send_str("data: [DONE]\n\n");
                     }
                 } else if (gen_err != 0) {
                     writer.send_json(500, "Internal Server Error", "{\"error\":{\"message\":\"Decode failed\"}}");
                 } else {
                     std::string resp = magatama::http::build_chat_completion_json(
-                        comp_id, creq.model, created, full_text, (int32_t)ids.size(), comp_tokens, finish_reason);
+                        comp_id, creq.model, created, full_text, (int32_t)ids.size(), comp_tokens, finish_reason, cached_tokens);
                     writer.send_json(200, "OK", resp);
                 }
+
+                const double cache_pct = ids.empty() ? 0.0 : (100.0 * (double)cached_tokens / (double)ids.size());
+                std::printf("[SERVE] cached=%d/%d (%.1f%%) restore=%.1fms prefill=%.1fms gen=%d\n",
+                            cached_tokens, (int32_t)ids.size(), cache_pct, restore_ms, prefill_ms, comp_tokens);
+                std::fflush(stdout);
             });
         cleanup_all();
         return (srv_rc == 0) ? 0 : 1;
     }
 
-    // Batched Prefill: greedy chunking over {16, 8, 4, 2, 1}
+    // Batched Prefill: greedy chunking over {64, 32, 16, 8, 4, 2, 1} (capped to <=16 when DFlash is active)
     // compute_logits=0 for [0 .. n_prompt-2], compute_logits=1 for final token [n_prompt-1]
-    static const int32_t kChunks[5] = {16, 8, 4, 2, 1};
+    static const int32_t kChunks[7] = {64, 32, 16, 8, 4, 2, 1};
+    const int32_t max_prefill_chunk = dflash_handle ? 16 : 64;
     double prefill_gpu_ms = 0.0;
     int32_t first_tok = -1;
-    int32_t dummy_out[16];
+    int32_t dummy_out[64];
     int prefill_calls = 0;
 
     auto t_pf0 = Clock::now();
@@ -2274,8 +2416,8 @@ int main(int argc, char** argv) {
     while (pos < n_prompt - 1) {
         int32_t rem = (n_prompt - 1) - pos;
         int32_t chunk = 1;
-        for (int c = 0; c < 5; ++c) {
-            if (kChunks[c] <= rem) { chunk = kChunks[c]; break; }
+        for (int c = 0; c < 7; ++c) {
+            if (kChunks[c] <= rem && kChunks[c] <= max_prefill_chunk) { chunk = kChunks[c]; break; }
         }
         float step_ms = 0.0f;
         rc = magatama_model_step_batch(handle, &prompt_ids[(size_t)pos], chunk, pos, 0, dummy_out, &step_ms);

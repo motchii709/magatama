@@ -207,8 +207,8 @@ __global__ void fp16_matvec_ab_batch_kernel(
     }
 }
 
-// Issue #178: Parallelize 4-tap conv1d + SiLU over (channel, t) with 512 blocks when M > 1.
-// Launch with <<<channels/256, 256>>> for M==1, or <<<channels/16, dim3(16, M)>>> for 1 < M <= 16.
+// Issue #178 + Prefill M<=64: Parallelize 4-tap conv1d + SiLU over (channel, t) in tiles of 16.
+// Launch with <<<channels/256, 256>>> for M==1, or <<<channels/16, dim3(16, min(M, 16))>>> for 1 < M <= 64.
 __global__ void deltanet_conv_silu_batch_kernel(
     float* __restrict__ qkv,           // [M, 8192]
     const half* __restrict__ conv_w,   // [8192, 4]
@@ -219,9 +219,9 @@ __global__ void deltanet_conv_silu_batch_kernel(
     int M
 ) {
     const int lc = threadIdx.x;
-    const int t  = threadIdx.y;
+    const int lt = threadIdx.y;
     const int c  = blockIdx.x * blockDim.x + lc;
-    if (c >= channels || t >= M) return;
+    if (c >= channels) return;
     const size_t layer_off = (size_t)lin_idx * ((size_t)channels * 4);
     float*       st_in  = d_dn_ptrs[2] + layer_off + (size_t)c * 4;
     float*       st_out = d_dn_ptrs[3] + layer_off + (size_t)c * 4;
@@ -239,25 +239,44 @@ __global__ void deltanet_conv_silu_batch_kernel(
         st_out[0] = s0; st_out[1] = s1; st_out[2] = s2; st_out[3] = s3;
         return;
     }
-    __shared__ float sh_qkv[16][16];
-    const float raw_val = qkv[(size_t)t * channels + c];
-    sh_qkv[t][lc] = raw_val;
-    if (raw_qkv_save) raw_qkv_save[(size_t)t * channels + c] = raw_val;
-    __syncthreads();
-    const float s0 = (t >= 3) ? sh_qkv[t - 3][lc] : st_in[t + 1];
-    const float s1 = (t >= 2) ? sh_qkv[t - 2][lc] : st_in[t + 2];
-    const float s2 = (t >= 1) ? sh_qkv[t - 1][lc] : st_in[3];
-    const float s3 = raw_val;
-    const float v = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
-    qkv[(size_t)t * channels + c] = v / (1.0f + expf(-v));
-    const bool ckpt_m0 = (st_in != st_out);
-    // Ensure t=0..2 have finished reading st_in before t=0 checkpoints st_in or t=M-1 writes st_out.
-    __syncthreads();
-    if (t == 0 && ckpt_m0) {
-        st_in[0] = s0; st_in[1] = s1; st_in[2] = s2; st_in[3] = s3;
+    __shared__ float sh_qkv[19][16];
+    if (lt == 0) {
+        sh_qkv[0][lc] = st_in[1];
+        sh_qkv[1][lc] = st_in[2];
+        sh_qkv[2][lc] = st_in[3];
     }
-    if (t == M - 1) {
-        st_out[0] = s0; st_out[1] = s1; st_out[2] = s2; st_out[3] = s3;
+    const bool ckpt_m0 = (st_in != st_out);
+    for (int t0 = 0; t0 < M; t0 += 16) {
+        const int t = t0 + lt;
+        const bool active = (t < M);
+        float raw_val = 0.0f;
+        if (active) {
+            raw_val = qkv[(size_t)t * channels + c];
+            sh_qkv[3 + lt][lc] = raw_val;
+            if (raw_qkv_save) raw_qkv_save[(size_t)t * channels + c] = raw_val;
+        }
+        __syncthreads();
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+        if (active) {
+            s0 = sh_qkv[lt + 0][lc];
+            s1 = sh_qkv[lt + 1][lc];
+            s2 = sh_qkv[lt + 2][lc];
+            const float v = s0 * w0 + s1 * w1 + s2 * w2 + raw_val * w3;
+            qkv[(size_t)t * channels + c] = v / (1.0f + expf(-v));
+        }
+        __syncthreads();
+        if (t == 0 && ckpt_m0) {
+            st_in[0] = s0; st_in[1] = s1; st_in[2] = s2; st_in[3] = raw_val;
+        }
+        if (t == M - 1) {
+            st_out[0] = s0; st_out[1] = s1; st_out[2] = s2; st_out[3] = raw_val;
+        }
+        if (t0 + 16 < M) {
+            if (lt < 3) {
+                sh_qkv[lt][lc] = sh_qkv[16 + lt][lc];
+            }
+            __syncthreads();
+        }
     }
 }
 
@@ -752,6 +771,227 @@ __global__ void full_attn_decode_batch_kernel(
         mgtm_quant_q8_elem(o6, inv_sc), mgtm_quant_q8_elem(o7, inv_sc)
     );
     char4* out4 = reinterpret_cast<char4*>(x_q8 + m * 4096 + qh * 256);
+    out4[lane * 2] = c0;
+    out4[lane * 2 + 1] = c1;
+}
+
+// Issue #177: GQA KV4-Sharing + Dynamic Split-K Batch Full Attention Stage 1
+// M_TILE=4 (M>=4): 512 threads = 16 warps (4 Q-heads x 4 tokens), TK=16 -> 8.5 KiB SMEM, 0-byte spill.
+// M_TILE=2 (M==2): 256 threads =  8 warps (4 Q-heads x 2 tokens), TK=8  -> 4.25 KiB SMEM, 0-byte spill.
+// Grid: dim3(4, M / M_TILE, FA_BATCH_SPLIT_K) where FA_BATCH_SPLIT_K = (M >= 32) ? 2 : 4.
+template <int M_TILE>
+__global__ __launch_bounds__((M_TILE == 4) ? 512 : 256, 2)
+void full_attn_decode_batch_gqa_splitk_kernel(
+    const float*  __restrict__ q_and_gate, // [M, 16, 2, 256]
+    const int8_t* __restrict__ k_cache,    // [max_ctx, 4, 256] Q8
+    const int8_t* __restrict__ v_cache,    // [max_ctx, 4, 256] Q8
+    const half*   __restrict__ k_scale,    // [max_ctx, 4, 4]
+    const half*   __restrict__ v_scale,    // [max_ctx, 4, 4]
+    float*        __restrict__ part_o,     // [M * 16 * num_splits, 256]
+    float*        __restrict__ part_ml,    // [M * 16 * num_splits, 2]
+    const int32_t* __restrict__ d_pos
+) {
+    static_assert(M_TILE == 2 || M_TILE == 4, "M_TILE must be 2 or 4");
+    constexpr int TK = (M_TILE == 4) ? 16 : 8;
+
+    const int tid     = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+    const int grp     = lane >> 3;
+    const int kh      = blockIdx.x;
+    const int m_base  = blockIdx.y * M_TILE;
+    const int sp      = blockIdx.z;
+    const int nsp     = gridDim.z;
+
+    const int q_local = warp_id & 3;
+    const int m_local = warp_id >> 2;
+    const int qh      = kh * 4 + q_local;
+    const int m       = m_base + m_local;
+
+    const int pos0      = *d_pos;
+    const int seq_len_m = pos0 + m + 1;
+    const int max_seq   = pos0 + m_base + M_TILE;
+    const int slot      = (m * 16 + qh) * nsp + sp;
+
+    // CUDA-Graph-safe dynamic Split-K: for max_seq < 256, sp==0 runs all [0, max_seq) bit-exact
+    int t_start, t_end;
+    if (max_seq < 256) {
+        t_start = (sp == 0) ? 0 : max_seq;
+        t_end   = max_seq;
+    } else {
+        const int chunk = (max_seq + nsp - 1) / nsp;
+        t_start = sp * chunk;
+        t_end   = min(max_seq, t_start + chunk);
+    }
+
+    if (t_start >= t_end) {
+        if (lane == 0) {
+            part_ml[(size_t)slot * 2]     = -1e30f;
+            part_ml[(size_t)slot * 2 + 1] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ uint2 s_k[TK][32];
+    __shared__ uint2 s_v[TK][32];
+    __shared__ float s_ks[TK][4];
+    __shared__ float s_vs[TK][4];
+
+    const float4* qg4 = reinterpret_cast<const float4*>(q_and_gate + (size_t)m * 8192 + qh * 512);
+    const float4 qv0 = __ldg(qg4 + lane * 2);
+    const float4 qv1 = __ldg(qg4 + lane * 2 + 1);
+    const float scale = 0.0625f;
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+    for (int t_tile = t_start; t_tile < t_end; t_tile += TK) {
+        const int t_load = t_tile + warp_id;
+        if (t_load < t_end) {
+            const size_t base = ((size_t)t_load * 4 + kh) * 256;
+            s_k[warp_id][lane] = __ldg(reinterpret_cast<const uint2*>(k_cache + base) + lane);
+            s_v[warp_id][lane] = __ldg(reinterpret_cast<const uint2*>(v_cache + base) + lane);
+            if (lane < 4) {
+                const size_t sc_off = ((size_t)t_load * 4 + kh) * 4 + lane;
+                s_ks[warp_id][lane] = __half2float(__ldg(k_scale + sc_off));
+                s_vs[warp_id][lane] = __half2float(__ldg(v_scale + sc_off));
+            }
+        }
+        __syncthreads();
+
+        const int tile_len = min(TK, t_end - t_tile);
+        for (int k_idx = 0; k_idx < tile_len; ++k_idx) {
+            if (t_tile + k_idx >= seq_len_m) break;
+            const uint2 ku = s_k[k_idx][lane];
+            const float k_sc = s_ks[k_idx][grp];
+            const float4 k0 = mgtm_unpack_s8x4_f4(ku.x);
+            const float4 k1 = mgtm_unpack_s8x4_f4(ku.y);
+
+            float dot = (qv0.x * k0.x + qv0.y * k0.y + qv0.z * k0.z + qv0.w * k0.w
+                       + qv1.x * k1.x + qv1.y * k1.y + qv1.z * k1.z + qv1.w * k1.w) * k_sc;
+            dot = warp_reduce_sum(dot);
+            const float score = __shfl_sync(0xffffffffu, dot, 0) * scale;
+
+            const float m_new = fmaxf(m_max, score);
+            const float exp_old = expf(m_max - m_new);
+            const float exp_new = expf(score - m_new);
+
+            const uint2 vu = s_v[k_idx][lane];
+            const float v_sc = s_vs[k_idx][grp];
+            const float ev = exp_new * v_sc;
+            const float4 v0 = mgtm_unpack_s8x4_f4(vu.x);
+            const float4 v1 = mgtm_unpack_s8x4_f4(vu.y);
+
+            a0 = a0 * exp_old + ev * v0.x;
+            a1 = a1 * exp_old + ev * v0.y;
+            a2 = a2 * exp_old + ev * v0.z;
+            a3 = a3 * exp_old + ev * v0.w;
+            a4 = a4 * exp_old + ev * v1.x;
+            a5 = a5 * exp_old + ev * v1.y;
+            a6 = a6 * exp_old + ev * v1.z;
+            a7 = a7 * exp_old + ev * v1.w;
+            l_sum = l_sum * exp_old + exp_new;
+            m_max = m_new;
+        }
+        __syncthreads();
+    }
+
+    float4* po4 = reinterpret_cast<float4*>(part_o + (size_t)slot * 256);
+    po4[lane * 2]     = make_float4(a0, a1, a2, a3);
+    po4[lane * 2 + 1] = make_float4(a4, a5, a6, a7);
+    if (lane == 0) {
+        part_ml[(size_t)slot * 2]     = (l_sum > 0.0f) ? m_max : -1e30f;
+        part_ml[(size_t)slot * 2 + 1] = l_sum;
+    }
+}
+
+// Issue #177: Batch Full Attention Split-K Stage 2 Combine + Sigmoid Gate + Q8 Quant
+// Grid: dim3(16, M), Block: 32 threads (0 __syncthreads())
+__global__ void full_attn_decode_batch_combine_kernel(
+    const float* __restrict__ q_and_gate, // [M, 16, 2, 256]
+    const float* __restrict__ part_o,     // [M * 16 * num_splits, 256]
+    const float* __restrict__ part_ml,    // [M * 16 * num_splits, 2]
+    int num_splits,
+    int8_t* __restrict__ x_q8,            // [M, 4096]
+    float* __restrict__ x_s,              // [M, 4096 / group_size]
+    int group_size
+) {
+    const int qh   = blockIdx.x;
+    const int m    = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int ng   = 4096 / group_size;
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+    for (int sp = 0; sp < num_splits; ++sp) {
+        const int slot = (m * 16 + qh) * num_splits + sp;
+        const float ls = __ldg(part_ml + (size_t)slot * 2 + 1);
+        if (ls <= 0.0f) continue;
+        const float ms = __ldg(part_ml + (size_t)slot * 2);
+        const float4* po4 = reinterpret_cast<const float4*>(part_o + (size_t)slot * 256);
+        const float4 p0 = __ldg(po4 + lane * 2);
+        const float4 p1 = __ldg(po4 + lane * 2 + 1);
+
+        const float m_new = fmaxf(m_max, ms);
+        const float w_old = (l_sum > 0.0f) ? expf(m_max - m_new) : 0.0f;
+        const float w_new = expf(ms - m_new);
+        a0 = a0 * w_old + p0.x * w_new;
+        a1 = a1 * w_old + p0.y * w_new;
+        a2 = a2 * w_old + p0.z * w_new;
+        a3 = a3 * w_old + p0.w * w_new;
+        a4 = a4 * w_old + p1.x * w_new;
+        a5 = a5 * w_old + p1.y * w_new;
+        a6 = a6 * w_old + p1.z * w_new;
+        a7 = a7 * w_old + p1.w * w_new;
+        l_sum = l_sum * w_old + ls * w_new;
+        m_max = m_new;
+    }
+
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    const float4* qg4 = reinterpret_cast<const float4*>(q_and_gate + (size_t)m * 8192 + qh * 512);
+    const float4 gv0 = __ldg(qg4 + 64 + lane * 2);
+    const float4 gv1 = __ldg(qg4 + 64 + lane * 2 + 1);
+    float o0 = (a0 * inv_l) / (1.0f + expf(-gv0.x));
+    float o1 = (a1 * inv_l) / (1.0f + expf(-gv0.y));
+    float o2 = (a2 * inv_l) / (1.0f + expf(-gv0.z));
+    float o3 = (a3 * inv_l) / (1.0f + expf(-gv0.w));
+    float o4 = (a4 * inv_l) / (1.0f + expf(-gv1.x));
+    float o5 = (a5 * inv_l) / (1.0f + expf(-gv1.y));
+    float o6 = (a6 * inv_l) / (1.0f + expf(-gv1.z));
+    float o7 = (a7 * inv_l) / (1.0f + expf(-gv1.w));
+
+    float amax = fmaxf(
+        fmaxf(fmaxf(fabsf(o0), fabsf(o1)), fmaxf(fabsf(o2), fabsf(o3))),
+        fmaxf(fmaxf(fabsf(o4), fabsf(o5)), fmaxf(fabsf(o6), fabsf(o7)))
+    );
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    if (group_size == 128) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+    }
+    const float sc = fmaxf(amax / 127.0f, 1e-8f);
+    if (group_size == 128) {
+        if ((lane & 15) == 0) x_s[m * ng + qh * 2 + (lane >> 4)] = sc;
+    } else {
+        if ((lane & 7) == 0) x_s[m * ng + qh * 4 + (lane >> 3)] = sc;
+    }
+
+    const float inv_sc = 1.0f / sc;
+    char4 c0 = make_char4(
+        mgtm_quant_q8_elem(o0, inv_sc), mgtm_quant_q8_elem(o1, inv_sc),
+        mgtm_quant_q8_elem(o2, inv_sc), mgtm_quant_q8_elem(o3, inv_sc)
+    );
+    char4 c1 = make_char4(
+        mgtm_quant_q8_elem(o4, inv_sc), mgtm_quant_q8_elem(o5, inv_sc),
+        mgtm_quant_q8_elem(o6, inv_sc), mgtm_quant_q8_elem(o7, inv_sc)
+    );
+    char4* out4 = reinterpret_cast<char4*>(x_q8 + (size_t)m * 4096 + qh * 256);
     out4[lane * 2] = c0;
     out4[lane * 2 + 1] = c1;
 }

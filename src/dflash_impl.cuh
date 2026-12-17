@@ -249,6 +249,79 @@ MGTM_API int32_t magatama_dflash_get_kv_pos(void* dflash_handle) {
     return static_cast<DFlashDrafter*>(dflash_handle)->kv_len;
 }
 
+MGTM_API size_t magatama_dflash_kv_bytes(void* dflash_handle, int32_t prefix_len) {
+    using namespace magatama;
+    if (!dflash_handle || prefix_len < 0) return 0;
+    auto* df = static_cast<DFlashDrafter*>(dflash_handle);
+    if (prefix_len > df->max_ctx) return 0;
+    const size_t num_subslabs = (size_t)DFlashDrafter::NUM_LAYERS * 2ULL;
+    const size_t tok_bytes = (size_t)DFlashDrafter::KV_HEADS * DFlashDrafter::HEAD_DIM * sizeof(half);
+    return num_subslabs * (size_t)prefix_len * tok_bytes;
+}
+
+MGTM_API int32_t magatama_dflash_export_kv(
+    void* dflash_handle,
+    int32_t prefix_len,
+    void* host_dst,
+    size_t dst_bytes
+) {
+    using namespace magatama;
+    if (!dflash_handle) return -1;
+    auto* df = static_cast<DFlashDrafter*>(dflash_handle);
+    if (!df->d_kv_slab || !df->target_ref) return -1;
+    if (prefix_len < 0 || prefix_len > df->max_ctx) return -2;
+    if (prefix_len == 0) return 0;
+    const size_t need = magatama_dflash_kv_bytes(dflash_handle, prefix_len);
+    if (!host_dst || dst_bytes < need) return -3;
+
+    const size_t num_subslabs = (size_t)DFlashDrafter::NUM_LAYERS * 2ULL;
+    const size_t tok_bytes    = (size_t)DFlashDrafter::KV_HEADS * DFlashDrafter::HEAD_DIM * sizeof(half);
+    const size_t width_bytes  = (size_t)prefix_len * tok_bytes;
+    const size_t dev_pitch    = (size_t)df->max_ctx * tok_bytes;
+    cudaStream_t stream       = df->target_ref->stream;
+
+    if (cudaMemcpy2DAsync(host_dst, width_bytes, df->d_kv_slab, dev_pitch,
+                          width_bytes, num_subslabs, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+        return -4;
+    }
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+        return -5;
+    }
+    return 0;
+}
+
+MGTM_API int32_t magatama_dflash_import_kv(
+    void* dflash_handle,
+    int32_t prefix_len,
+    const void* host_src,
+    size_t src_bytes
+) {
+    using namespace magatama;
+    if (!dflash_handle) return -1;
+    auto* df = static_cast<DFlashDrafter*>(dflash_handle);
+    if (!df->d_kv_slab || !df->target_ref) return -1;
+    if (prefix_len < 0 || prefix_len > df->max_ctx) return -2;
+    if (prefix_len == 0) {
+        df->kv_len = 0;
+        return 0;
+    }
+    const size_t need = magatama_dflash_kv_bytes(dflash_handle, prefix_len);
+    if (!host_src || src_bytes < need) return -3;
+
+    const size_t num_subslabs = (size_t)DFlashDrafter::NUM_LAYERS * 2ULL;
+    const size_t tok_bytes    = (size_t)DFlashDrafter::KV_HEADS * DFlashDrafter::HEAD_DIM * sizeof(half);
+    const size_t width_bytes  = (size_t)prefix_len * tok_bytes;
+    const size_t dev_pitch    = (size_t)df->max_ctx * tok_bytes;
+    cudaStream_t stream       = df->target_ref->stream;
+
+    if (cudaMemcpy2DAsync(df->d_kv_slab, dev_pitch, host_src, width_bytes,
+                          width_bytes, num_subslabs, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        return -4;
+    }
+    df->kv_len = prefix_len;
+    return 0;
+}
+
 MGTM_API int32_t magatama_dflash_load(
     void* target_handle,
     const char* dflash_mgtm_path,

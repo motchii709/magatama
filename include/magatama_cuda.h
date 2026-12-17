@@ -140,7 +140,7 @@ MGTM_API int32_t magatama_model_step(
     float* out_step_ms
 );
 
-// Shared batched step (M in {1, 2, 4, 8, 16}) for fast Prefill & Speculative Verify
+// Shared batched step (M in {1, 2, 4, 8, 16, 32, 64}; M > 16 requires compute_logits == 0) for fast Prefill & Speculative Verify
 MGTM_API int32_t magatama_model_step_batch(
     void* handle,
     const int32_t* token_ids,
@@ -206,9 +206,14 @@ MGTM_API int32_t magatama_model_rollback_deltanet(void* handle, int32_t accepted
 // Returns 1 if VRAM Ping-Pong double-buffering (0ms rollback) is active, 0 if host fallback, <0 on error
 MGTM_API int32_t magatama_model_is_deltanet_pingpong(void* handle);
 
-// Pre-capture & instantiate CUDA Graph instances for batch verification M in {1, 2, 4, 8, 16}.
-// m_mask bitmask: bit0=M1, bit1=M2, bit2=M4, bit3=M8, bit4=M16 (0 => default {2,4,8,16} = 0x1E).
-// logits_mask: bit0=want_logits(1), bit1=want_logits(0) (0 => default want_logits=1 only).
+// Prefix state (DeltaNet SSM+Conv + Q8_64 KV cache) export / import for prompt prefix caching
+MGTM_API size_t  magatama_model_prefix_state_bytes(void* handle, int32_t prefix_len);
+MGTM_API int32_t magatama_model_export_prefix_state(void* handle, int32_t prefix_len, void* host_dst, size_t dst_bytes);
+MGTM_API int32_t magatama_model_import_prefix_state(void* handle, int32_t prefix_len, const void* host_src, size_t src_bytes);
+
+// Pre-capture & instantiate CUDA Graph instances for batch verification/prefill M in {1, 2, 4, 8, 16, 32, 64}.
+// m_mask bitmask: bit0=M1, bit1=M2, bit2=M4, bit3=M8, bit4=M16, bit5=M32, bit6=M64 (0 => default {2,4,8,16} = 0x1E).
+// logits_mask: bit0=want_logits(1), bit1=want_logits(0) (0 => default want_logits=1 only; M=32/64 always capture want_logits=0 only).
 // prepare_spec_buffers: non-zero pre-allocates DeltaNet ping-pong/rollback buffers & captures rollback graph.
 MGTM_API int32_t magatama_model_warmup_graphs(
     void* handle,
@@ -284,6 +289,9 @@ MGTM_API int32_t magatama_dflash_warmup(
     void* dflash_handle,
     int32_t has_margins
 );
+MGTM_API size_t  magatama_dflash_kv_bytes(void* dflash_handle, int32_t prefix_len);
+MGTM_API int32_t magatama_dflash_export_kv(void* dflash_handle, int32_t prefix_len, void* host_dst, size_t dst_bytes);
+MGTM_API int32_t magatama_dflash_import_kv(void* dflash_handle, int32_t prefix_len, const void* host_src, size_t src_bytes);
 
 // Native CUDA EAGLE-3 Compatible Drafter (3-layer hidden tap + Top-K draft vocab + d2t)
 MGTM_API int32_t magatama_eagle3_load(
